@@ -27,18 +27,21 @@ use super::{
 /// LAN-only 票据对局域网配对依然有效。
 const INVITE_ONLINE_WAIT: Duration = Duration::from_secs(5);
 
-/// join 拨号后等待 PairAccept/PairReject 的限时：对端静默丢弃（如邀请无效）
+/// join 拨号后等待 PairPending/PairReject 的限时：对端静默丢弃（如邀请无效）
 /// 时拨号方不能无限挂起。测试构建缩短到 2s，超时路径可低成本回归。
 #[cfg(not(test))]
 const JOIN_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
-const JOIN_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const JOIN_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// PIN 路径等待应答限时 8s：host 对无效邀请静默（防探测），不能干等票据的 30s。
 #[cfg(not(test))]
 const NEARBY_REPLY_TIMEOUT: Duration = Duration::from_secs(8);
 #[cfg(test)]
-const NEARBY_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const NEARBY_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// PairPending starts a separate window covering the host's 120-second decision deadline.
+const PAIR_DECISION_REPLY_TIMEOUT: Duration = Duration::from_secs(125);
 
 /// PIN 路径的快速失败文案：host 静默（错 PIN / 邀请过期 / 旧版本 host）时统一使用。
 const NEARBY_SILENT_REASON: &str =
@@ -64,6 +67,8 @@ fn parse_transport_addrs(direct_addrs: &[String], relay: Option<&str>) -> Vec<Tr
 /// device_name/node_id 同时供 pending_pair_info（B1：设备管理窗重开时恢复
 /// 确认弹窗的只读快照）读取。
 pub(super) struct PendingPair {
+    pub(super) request_id: String,
+    pub(super) deadline: tokio::time::Instant,
     pub(super) device_name: String,
     pub(super) node_id: String,
     pub(super) decision_tx: oneshot::Sender<bool>,
@@ -141,6 +146,7 @@ impl DeviceLinkRegistry {
     /// 作废当前邀请并 emit PairInviteState{None, None}。
     pub(crate) fn cancel_invite(&self) -> Result<(), String> {
         self.inner.invites.lock_recover("invites").cancel();
+        self.inner.pending_pair.lock_recover("pending").take();
         self.emit(
             EVENT_PAIR_INVITE_STATE,
             &PairInviteState {
@@ -154,16 +160,21 @@ impl DeviceLinkRegistry {
     }
 
     /// 用户对 pending 配对请求的决定。无 pending 时报错。
-    pub(crate) fn respond_pair(&self, accept: bool) -> Result<(), String> {
-        let pending = self.inner.pending_pair.lock_recover("pending").take();
-        match pending {
-            Some(pending) => {
-                // Err（接收方已不在）只可能是流程竞态，忽略——连接侧按拒绝处理
-                let _ = pending.decision_tx.send(accept);
-                Ok(())
-            }
-            None => Err("当前没有待确认的配对请求".to_string()),
+    pub(crate) fn respond_pair(&self, request_id: &str, accept: bool) -> Result<(), String> {
+        let mut pending = self.inner.pending_pair.lock_recover("pending");
+        let matches = pending.as_ref().is_some_and(|slot| {
+            slot.request_id == request_id && tokio::time::Instant::now() < slot.deadline
+        });
+        let expired = || "该配对请求已失效".to_string();
+        if !matches {
+            return Err(expired());
         }
+        pending
+            .take()
+            .ok_or_else(expired)?
+            .decision_tx
+            .send(accept)
+            .map_err(|_| expired())
     }
 
     /// 当前待确认配对请求的只读快照（v0.9.2 B1）：pair-request 事件是
@@ -175,7 +186,11 @@ impl DeviceLinkRegistry {
             .pending_pair
             .lock_recover("pending")
             .as_ref()
+            .filter(|slot| {
+                tokio::time::Instant::now() < slot.deadline && !slot.decision_tx.is_closed()
+            })
             .map(|slot| PairRequested {
+                request_id: slot.request_id.clone(),
                 device_name: slot.device_name.clone(),
                 fingerprint: endpoint_id_from_hex(&slot.node_id)
                     .map(|id| fingerprint_hex(id.as_bytes()))
@@ -284,7 +299,7 @@ impl DeviceLinkRegistry {
         }
         let mut reader = FrameReader::new(&mut recv);
         // 等应答限时：对端可能静默丢弃（无邀请/封禁期），不能无限挂起
-        let reply = match tokio::time::timeout(reply_timeout, reader.read_message()).await {
+        let first = match tokio::time::timeout(reply_timeout, reader.read_message()).await {
             Ok(Ok((msg, _))) => msg,
             Ok(Err(e)) => {
                 return fail(match silent_reason {
@@ -294,13 +309,33 @@ impl DeviceLinkRegistry {
             }
             Err(_) => return fail(timeout_reason.to_string()),
         };
+        let reply = match first {
+            LanMessage::PairPending => {
+                match tokio::time::timeout(PAIR_DECISION_REPLY_TIMEOUT, reader.read_message()).await
+                {
+                    Ok(Ok((msg, _))) => msg,
+                    Ok(Err(e)) => return fail(format!("对方已断开：{e}")),
+                    Err(_) => return fail("等待对方确认配对超时".into()),
+                }
+            }
+            LanMessage::PairReject { .. } => first,
+            _ => return fail("对方响应异常".into()),
+        };
         let node_hex = hex_encode_32(conn.remote_id().as_bytes());
         match reply {
             LanMessage::PairAccept {
+                version: LAN_PROTOCOL_VERSION,
                 device_name: host_name,
                 ..
             } => {
-                // 记录对端元数据（地址线索来自票据）
+                // Open and send the session opener before persisting the pairing.
+                let (mut session_send, session_recv) = match conn.open_bi().await {
+                    Ok(pair) => pair,
+                    Err(e) => return fail(format!("对方已断开：{e}")),
+                };
+                if let Err(e) = send_stream_opener(&mut session_send).await {
+                    return fail(format!("对方已断开：{e}"));
+                }
                 if let Err(reason) = self.inner.store.upsert_paired_device(
                     &node_hex,
                     &host_name,
@@ -316,15 +351,7 @@ impl DeviceLinkRegistry {
                 }
                 // 重新配对成功：解除此前的「显式断开」标记
                 self.clear_disconnected(&node_hex);
-                drop((send, recv)); // 关配对流（FIN），随后开第二条（会话）流
-                                    // 拨号方开第二条流（会话流），并立即发首发帧让对端 accept_bi 解除挂起
-                let (mut session_send, session_recv) = match conn.open_bi().await {
-                    Ok(pair) => pair,
-                    Err(e) => return fail(format!("对方已断开：{e}")),
-                };
-                if let Err(e) = send_stream_opener(&mut session_send).await {
-                    return fail(format!("对方已断开：{e}"));
-                }
+                drop((send, recv));
                 let dead_rx = Self::watch_conn_death(conn.clone());
                 self.clone()
                     .run_session(
@@ -343,7 +370,7 @@ impl DeviceLinkRegistry {
                     PairRejectReason::InviteInvalid => "邀请已失效，请让对方重新生成".to_string(),
                     PairRejectReason::Declined => "对方拒绝了配对请求".to_string(),
                     PairRejectReason::VersionMismatch => {
-                        "对方 iPaste 版本过旧，请双方升级到 v0.9+".to_string()
+                        "设备同步协议不兼容，请将两台设备都升级后重试".to_string()
                     }
                     PairRejectReason::Unknown => "配对失败".to_string(),
                 };

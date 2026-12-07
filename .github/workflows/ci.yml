@@ -103,7 +103,7 @@ jobs:
           ls -la "$dest"
 
       - name: Generate TS bindings
-        run: cargo test --manifest-path src-tauri/Cargo.toml export_bindings
+        run: npm run gen:types
 
       - name: Check generated bindings freshness
         run: git diff --exit-code -- src/types/generated
@@ -115,7 +115,7 @@ jobs:
         run: npm run lint:rust
 
       - name: Rust check
-        run: cargo check --manifest-path src-tauri/Cargo.toml
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml

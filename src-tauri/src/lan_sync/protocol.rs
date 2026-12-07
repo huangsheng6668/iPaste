@@ -1,13 +1,13 @@
-//! 协议 v5 消息定义（线格式：明文 JSON header，传输加密由 iroh QUIC TLS 承担）。
+//! 协议 v6 消息定义（线格式：明文 JSON header，传输加密由 iroh QUIC TLS 承担）。
 //!
 //! 帧布局见 frame.rs：`[u32 header_len LE][JSON][u32 payload_len LE][payload]`。
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) const LAN_PROTOCOL_VERSION: u32 = 5;
+pub(crate) const LAN_PROTOCOL_VERSION: u32 = 6;
 pub(crate) const LAN_MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 pub(crate) const LAN_BATCH_MAX_ITEMS: u32 = 10_000;
-pub(crate) const IPASTE_ALPN: &[u8] = b"ipaste/sync/5";
+pub(crate) const IPASTE_ALPN: &[u8] = b"ipaste/sync/6";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +32,8 @@ pub(crate) enum LanMessage {
         device_name: String,
         invite_secret: String,
     },
+    /// A verified invite is waiting for host approval.
+    PairPending,
     /// 配对接受：回本端设备名与指纹短码（对端 UI 展示）。
     PairAccept {
         version: u32,
@@ -44,6 +46,10 @@ pub(crate) enum LanMessage {
     },
     Ping,
     Pong,
+    PeerAddresses {
+        relay_url: Option<String>,
+        direct_addrs: Vec<String>,
+    },
     ClipPush {
         clip_type: String,
         empty: bool,
@@ -156,6 +162,16 @@ mod tests {
     #[test]
     fn payload_limit_unchanged() {
         assert_eq!(LAN_MAX_PAYLOAD, 8 * 1024 * 1024);
-        assert_eq!(LAN_PROTOCOL_VERSION, 5);
+    }
+
+    #[test]
+    fn v6_uses_a_new_alpn_and_roundtrips_new_frames() {
+        assert_eq!(LAN_PROTOCOL_VERSION, 6);
+        assert_eq!(IPASTE_ALPN, b"ipaste/sync/6");
+        roundtrip(LanMessage::PairPending);
+        roundtrip(LanMessage::PeerAddresses {
+            relay_url: Some("https://relay.example.com".into()),
+            direct_addrs: vec!["192.168.1.10:4000".into()],
+        });
     }
 }

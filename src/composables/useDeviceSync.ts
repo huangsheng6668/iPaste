@@ -19,9 +19,10 @@ import type { NearbyDevicesChanged } from "../types/generated/NearbyDevicesChang
 import type { PairInviteState } from "../types/generated/PairInviteState";
 import type { PairJoinFailed } from "../types/generated/PairJoinFailed";
 import type { PairRequested } from "../types/generated/PairRequested";
+import type { PairResolved } from "../types/generated/PairResolved";
 
 /**
- * 跨设备同步面板状态（v5 iroh）：设备列表 + 邀请/加入配对流 + 配对确认。
+ * 跨设备同步面板状态：设备列表 + 邀请/加入配对流 + 配对确认。
  * 仅在 lan-sync 窗口的组件 setup 内使用；非 Tauri 环境所有动作静默为空。
  */
 export function useDeviceSync() {
@@ -113,14 +114,27 @@ export function useDeviceSync() {
     }
   };
 
-  const respondPair = (accept: boolean) => {
+  let pairRevision = 0;
+  const respondPair = (requestId: string, accept: boolean) => {
+    if (pairRequest.value?.requestId !== requestId) return;
+    const revision = ++pairRevision;
     pairRequest.value = null;
     pairError.value = null;
-    void ipasteApi.pairingRespond(accept).catch((unknownError: unknown) => {
+    void ipasteApi.pairingRespond(requestId, accept).catch((unknownError: unknown) => {
       // 应答命令失败（如 120s 自动拒绝后请求已不存在）：错误串就地上浮到
       // 面板配对区展示，而不是被 void 静默吞掉。
-      pairError.value = errorMessage(unknownError);
+      if (revision === pairRevision) pairError.value = errorMessage(unknownError);
     });
+  };
+
+  const refreshPair = async () => {
+    const revision = ++pairRevision;
+    try {
+      const pending = await ipasteApi.pairingPending();
+      if (revision === pairRevision) pairRequest.value = pending;
+    } catch (unknownError) {
+      console.warn("[ipaste] pairing_pending query failed:", unknownError);
+    }
   };
 
   const disconnect = (nodeId: string) => ipasteApi.deviceDisconnect(nodeId).then(refresh);
@@ -161,10 +175,16 @@ export function useDeviceSync() {
       }),
     );
     unlistenFns.push(
-      await subscribe<PairRequested>(IPASTE_EVENTS.pairRequest, (request) => {
+      await subscribe<PairResolved>(IPASTE_EVENTS.pairResolved, ({ requestId }) => {
+        if (pairRequest.value?.requestId === requestId) pairRequest.value = null;
+        void refreshPair();
+      }),
+    );
+    unlistenFns.push(
+      await subscribe<PairRequested>(IPASTE_EVENTS.pairRequest, () => {
         // 新请求到达时清除上一轮应答的残留错误（B2）。
         pairError.value = null;
-        pairRequest.value = request;
+        void refreshPair();
       }),
     );
     unlistenFns.push(
@@ -175,15 +195,10 @@ export function useDeviceSync() {
     );
     // 面板重开时恢复后端尚未超时作废的待确认配对请求（B1b）：lan-sync 窗口
     // 是瞬态窗，请求到达时窗口多半已重建；120s 时限仍由后端权威掌控。
-    try {
-      const pending = await ipasteApi.pairingPending();
-      if (pending) pairRequest.value = pending;
-    } catch (unknownError) {
-      // 查询失败仅跳过恢复；后续新请求仍经事件正常到达。
-      console.warn("[ipaste] pairing_pending query failed:", unknownError);
-    }
+    await refreshPair();
   });
   onUnmounted(() => {
+    pairRevision += 1;
     unlistenFns.forEach((fn) => fn());
     unlistenFns = [];
   });

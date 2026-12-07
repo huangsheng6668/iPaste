@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
+use iroh::endpoint::{Connection, RecvStream, SendStream, Side, VarInt};
 use iroh::{EndpointAddr, RelayUrl, TransportAddr};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -119,7 +119,7 @@ impl DeviceLinkRegistry {
                 gen: self.next_gen(),
                 control_tx: None,
                 status: DeviceOnline::Connecting,
-                batch_busy: false,
+                connection: None,
                 task: Some(task),
             },
         );
@@ -225,8 +225,7 @@ impl DeviceLinkRegistry {
     }
 
     /// 组装 EndpointAddr（直连 + 中继）并拨号；成功后由调用方开会话流。
-    /// 对端元数据回写跳过（iroh 连接信息取不到对端新地址，保留 store 里
-    /// 票据/历史线索即可——brief 允许）。
+    /// Use saved candidates for the first dial; the trusted session refreshes them.
     async fn dial(
         &self,
         node_id: &str,
@@ -310,22 +309,39 @@ impl DeviceLinkRegistry {
             }
             use std::collections::hash_map::Entry;
             match links.entry(node_hex.clone()) {
-                // 已有登记：收编（旧 control_tx 在赋值时 drop → 旧会话收到 None 干净关闭；
-                // 旧重拨任务保留，不 abort）。批量忙标记随收编复位——旧通道的
-                // 批量（若有）已随旧会话死亡，新通道上必然无批量在途。
+                // Close the old connection even if a writer job still owns its queue.
                 Entry::Occupied(mut occupied) => {
                     let handle = occupied.get_mut();
+                    if let (Some(old), Some(new)) = (&handle.connection, &conn) {
+                        // When both peers dial, both keep the connection initiated
+                        // by the lower endpoint ID instead of closing each other's link.
+                        let preferred_side =
+                            if self.inner.endpoint.id().as_bytes() < new.remote_id().as_bytes() {
+                                Side::Client
+                            } else {
+                                Side::Server
+                            };
+                        if old.close_reason().is_none()
+                            && old.side() == preferred_side
+                            && new.side() != preferred_side
+                        {
+                            new.close(VarInt::from_u32(0), b"duplicate-session");
+                            return my_gen;
+                        }
+                    }
                     handle.gen = my_gen;
                     handle.control_tx = Some(control_tx);
                     handle.status = DeviceOnline::Connected;
-                    handle.batch_busy = false;
+                    if let Some(old) = std::mem::replace(&mut handle.connection, conn.clone()) {
+                        old.close(VarInt::from_u32(0), b"session-replaced");
+                    }
                 }
                 Entry::Vacant(vacant) => {
                     vacant.insert(LinkHandle {
                         gen: my_gen,
                         control_tx: Some(control_tx),
                         status: DeviceOnline::Connected,
-                        batch_busy: false,
+                        connection: conn.clone(),
                         task: None,
                     });
                 }
@@ -346,16 +362,10 @@ impl DeviceLinkRegistry {
             store: self.inner.store.clone(),
             peer_node_id: node_hex.clone(),
             peer_device_name,
-            // 本机身份（origin 自环防御基准）+ registry 级 recent 单例 +
-            // auto 轻提示开关（每次会话建立时重读设置，改动即时生效于新会话）。
+            // 本机身份（origin 自环防御基准）+ registry 级 recent 单例。
             local_node_id: hex_encode_32(self.inner.endpoint.id().as_bytes()),
             recent: self.inner.recent.clone(),
-            auto_notify: self
-                .inner
-                .store
-                .auto_push_settings()
-                .map(|settings| settings.notify)
-                .unwrap_or(false),
+            endpoint: conn.as_ref().map(|_| self.inner.endpoint.clone()),
             // 追加复制会话状态（与 watcher 共享同一实例）：auto 接收据此跳过
             // 剪贴板写，防对端内容被 merge 进本地追加缓冲。
             append_copy_state: self.inner.append_state.clone(),
@@ -375,6 +385,7 @@ impl DeviceLinkRegistry {
                     if task_alive {
                         // 有重拨任务接管：登记保留，状态置 Offline，任务继续循环
                         handle.control_tx = None;
+                        handle.connection = None;
                         handle.status = DeviceOnline::Offline;
                     } else {
                         remove_entry = true; // 无接管任务：移除登记，稍后按需重起

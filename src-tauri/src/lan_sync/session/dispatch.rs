@@ -1,17 +1,14 @@
 //! 会话内入站帧分发（Task 33 从 lan_sync/session.rs 拆出）：
 //! 单个帧的分类处理与批次状态维护；会话生命周期与事件出口留在 mod.rs。
 
-use std::sync::Arc;
+use tokio::sync::mpsc;
 
-use tokio::io::AsyncWrite;
-
-use crate::lan_sync::frame::FrameWriter;
-use crate::lan_sync::protocol::{LanMessage, LAN_BATCH_MAX_ITEMS};
+use crate::lan_sync::protocol::{LanMessage, LAN_BATCH_MAX_ITEMS, LAN_MAX_PAYLOAD};
 
 use super::apply::apply_received;
 use super::{
-    emit_category_received, emit_clip_receive_failed, read_current_payload, SessionCtx,
-    MAX_CATEGORY_COLOR_LEN, MAX_CATEGORY_NAME_LEN,
+    emit_category_received, emit_clip_receive_failed, read_current_payload, OutboundFrame,
+    SessionCtx, MAX_CATEGORY_COLOR_LEN, MAX_CATEGORY_NAME_LEN,
 };
 
 /// 单条接收的阻塞段（SQLite 事务 + 图片落盘 + 系统剪贴板 IPC）移出读任务的
@@ -80,17 +77,12 @@ pub(super) fn validate_category_meta(
 
 /// 处理一条入站帧。返回 `false` 表示该帧要求结束会话（对端 Disconnect / 回写失败）。
 ///
-/// 由会话的**读任务**逐条调用（读到即原地处理）；`write_half` 是与主循环共享的
-/// 写半（仅回 `ClipResponse`/`Pong` 时短暂加锁）。
-pub(super) async fn handle_frame<W>(
+pub(super) async fn handle_frame(
     frame: (LanMessage, Option<Vec<u8>>),
     ctx: &SessionCtx,
-    write_half: &Arc<tokio::sync::Mutex<FrameWriter<W>>>,
+    replies: &mpsc::Sender<OutboundFrame>,
     batch: &mut Option<BatchState>,
-) -> bool
-where
-    W: AsyncWrite + Unpin,
-{
+) -> bool {
     match frame {
         (
             LanMessage::CategoryBatchStart {
@@ -152,10 +144,7 @@ where
                     match batch.as_mut() {
                         // 批量中：静默逐条落库（顺序预排），结束时统一 emit。
                         // 批量（分组发送）恒手动路径：auto=false、无 origin。
-                        // 守卫 `!auto`：发送侧虽有批量忙标记防 auto 帧插入批量
-                        //（registry），此处再兜底——即使 auto 帧因任何原因混进
-                        // 批量中段，也绝不被折叠进打开的分组（那会污染对端用户
-                        // 分拣的分组），一律走下面的单条路径按 auto 语义处理。
+                        // Even a misbehaving peer cannot fold auto pushes into a category.
                         Some(b) if !auto => {
                             let order = Some(b.base_order + b.next_index);
                             b.next_index += 1;
@@ -197,33 +186,27 @@ where
                 }
             }
         }
-        (LanMessage::ClipRequest, _) => match read_current_payload() {
-            Ok(Some((ct, data))) => {
-                let empty = false;
-                let msg = LanMessage::ClipResponse {
-                    clip_type: ct,
-                    empty,
-                    category_name: None,
-                    category_color: None,
-                    display_name: None,
-                };
-                let mut wh = write_half.lock().await;
-                if wh.write_message(&msg, Some(&data)).await.is_err() {
-                    return false;
+        (LanMessage::ClipRequest, _) => {
+            let (clip_type, payload) = match tokio::task::spawn_blocking(read_current_payload).await
+            {
+                Ok(Ok(Some((clip_type, data)))) if data.len() <= LAN_MAX_PAYLOAD => {
+                    (clip_type, Some(data))
                 }
+                _ => ("text".into(), None),
+            };
+            let msg = LanMessage::ClipResponse {
+                clip_type,
+                empty: payload.is_none(),
+                category_name: None,
+                category_color: None,
+                display_name: None,
+            };
+            // Never wait for the writer: it may be finishing a batch to a peer that
+            // is itself sending a batch and needs us to keep draining the stream.
+            if replies.try_send((msg, payload)).is_err() {
+                return false;
             }
-            Ok(None) | Err(_) => {
-                let msg = LanMessage::ClipResponse {
-                    clip_type: "text".into(),
-                    empty: true,
-                    category_name: None,
-                    category_color: None,
-                    display_name: None,
-                };
-                let mut wh = write_half.lock().await;
-                let _ = wh.write_message(&msg, None).await;
-            }
-        },
+        }
         (
             LanMessage::ClipResponse {
                 clip_type,
@@ -259,11 +242,36 @@ where
                 }
             }
         }
-        // 心跳：收到 Ping 立即回 Pong（持锁写半，与控制写互斥但不长期争用）。
         (LanMessage::Ping, _) => {
-            let mut wh = write_half.lock().await;
-            if wh.write_message(&LanMessage::Pong, None).await.is_err() {
-                return false;
+            let _ = replies.try_send((LanMessage::Pong, None));
+        }
+        (
+            LanMessage::PeerAddresses {
+                relay_url,
+                direct_addrs,
+            },
+            None,
+        ) => {
+            let relay_url = relay_url
+                .filter(|url| url.len() <= 2048)
+                .and_then(|url| url.parse::<iroh::RelayUrl>().ok())
+                .map(|url| url.to_string());
+            let direct_addrs: Vec<_> = direct_addrs
+                .iter()
+                .take(8)
+                .filter_map(|addr| addr.parse::<std::net::SocketAddr>().ok())
+                .filter(|addr| {
+                    addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
+                })
+                .map(|addr| addr.to_string())
+                .collect();
+            let (store, node_id) = (ctx.store.clone(), ctx.peer_node_id.clone());
+            let result = tokio::task::spawn_blocking(move || {
+                store.update_peer_addresses(&node_id, relay_url.as_deref(), &direct_addrs)
+            })
+            .await;
+            if let Ok(Err(reason)) = result {
+                eprintln!("[lan-sync] Failed to save peer addresses: {reason}");
             }
         }
         // Pong：对端对我方 Ping 的应答，无需处理（无超时判定——连接死亡由

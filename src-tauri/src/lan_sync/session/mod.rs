@@ -1,4 +1,4 @@
-//! v5 明文会话层：泛型于 `AsyncRead`/`AsyncWrite` 的双工帧循环。
+//! v6 明文会话层：泛型于 `AsyncRead`/`AsyncWrite` 的双工帧循环。
 //!
 //! 传输安全由 iroh QUIC TLS 承担（线格式即明文 JSON header + payload，见
 //! frame.rs）；本文件只负责「读任务 + 控制主循环」的会话编排与入站帧处理。
@@ -30,6 +30,22 @@ mod tests;
 
 use self::dispatch::{handle_frame, BatchState};
 
+type OutboundFrame = (LanMessage, Option<Vec<u8>>);
+
+/// Report frames written even if the session is cancelled partway through a job.
+struct CategoryProgress {
+    written: Vec<bool>,
+    result: Option<tokio::sync::oneshot::Sender<Vec<bool>>>,
+}
+
+impl Drop for CategoryProgress {
+    fn drop(&mut self) {
+        if let Some(result) = self.result.take() {
+            let _ = result.send(std::mem::take(&mut self.written));
+        }
+    }
+}
+
 /// 会话心跳间隔：到点发一帧 Ping 保活（中继/NAT 路径的中间设备会掐空闲流）。
 const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -50,9 +66,7 @@ pub(crate) struct SessionCtx {
     /// 最近接收哈希滑窗（共享 registry 级单例）：auto 路径登记，发送侧
     /// 扇出经同一实例防回推。
     pub recent: Arc<RecentReceived>,
-    /// auto 接收的轻提示开关（settings.auto_push.notify）：仅控制 auto 成功后
-    /// 是否 emit deviceClipReceived；诊断事件不受此开关影响。
-    pub auto_notify: bool,
+    pub endpoint: Option<iroh::Endpoint>,
     /// 追加复制会话状态（与 clipboard watcher 共享同一实例）：活跃期间
     /// auto 接收跳过剪贴板写（见 append_session_active）。
     pub append_copy_state: Arc<Mutex<AppendCopyState>>,
@@ -128,26 +142,8 @@ fn image_data_url(bytes: &Option<Vec<u8>>) -> Result<String, String> {
 /// 防已配对对端灌超长字符串污染本地 DB 与 UI 事件流。
 pub(crate) const MAX_CATEGORY_NAME_LEN: usize = 80;
 pub(crate) const MAX_CATEGORY_COLOR_LEN: usize = 32;
-/// 会话主循环：在「控制指令」「读任务结束信号」「连接死亡」「心跳」之间 `select!`。
-///
-/// **架构**：两条并行路径共享同一连接——
-/// - **读任务**：独立 `tokio::spawn`，反复 `read_message` 并**原地处理**每一条入站帧
-///   （`handle_frame`）。`read_message` 内部走 `AsyncReadExt::read_exact`，tokio 官方
-///   明确它在 `select!` 里**不 cancellation-safe**，故绝不能放进 select 分支。读任务
-///   退出（读到 Disconnect / EOF / 读错）时经 `Notify` 通知主循环。
-/// - **主循环（本函数）**：只处理本地控制指令（`control_rx`）、读任务的结束信号、
-///   registry 侧的连接死亡通知（`dead`）与心跳定时器，四者都 cancel-safe
-///   （`mpsc::Receiver::recv` / `Notify::notified` / `oneshot::Receiver` / `sleep`）。
-///
-/// **为什么不再用「帧 mpsc」把帧从读任务转发给主循环**：早期实现让读任务把帧经
-/// `mpsc` 送给主循环、主循环在「control_rx + frame_rx」两个 receiver 之间 select。
-/// 实测在 host 全链路（start_host → accept → 配对 → 会话）里，一旦对端（guest 的
-/// 会话循环）并发运行，host 主循环 park 后就**再也唤不醒**——frame_rx 的 send 唤不醒、
-/// 心跳定时器唤不醒、连 control_rx 也唤不醒（host 点「断开」因此无响应）；而直连
-/// `run_session_loop` 的单测却一切正常。把帧处理下沉到读任务、彻底取消帧通道后，
-/// 主循环不再依赖任何「跨任务 receiver 唤醒」来处理入站帧，该现象消失。
-/// `write_half` 经 `tokio::sync::Mutex` 在两条路径间共享（写操作互斥；帧处理只在回
-/// `ClipResponse`/`Pong` 时短暂持锁，不与控制写长期争用）。
+/// The reader drains incoming frames independently of the single writer. A whole
+/// category is one writer job, so neither another push nor a reply can split it.
 pub(crate) async fn run_session_loop<R, W>(
     read: R,
     write: W,
@@ -158,119 +154,139 @@ pub(crate) async fn run_session_loop<R, W>(
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    use iroh::Watcher as _;
+
     let peer_label = ctx.peer_device_name.clone();
     eprintln!("[lan-sync] 会话开始：{peer_label}");
-
+    let mut addresses = ctx.endpoint.as_ref().map(iroh::Endpoint::watch_addr);
+    let initial = addresses.as_mut().map(|watch| watch.get());
     let mut reader = FrameReader::new(read);
-    let writer = Arc::new(tokio::sync::Mutex::new(FrameWriter::new(write)));
-    // 读任务结束信号：读到 Disconnect / EOF / 读错时通知主循环。
-    let peer_gone = Arc::new(tokio::sync::Notify::new());
-
-    // 读任务：循环读帧并原地处理。处理要求结束会话（对端 Disconnect / 回写失败）
-    // 或读错时退出，并通知主循环。批态 BatchState 仅帧处理使用，读任务独占。
-    let read_ctx = ctx; // move 进读任务
-    let read_write = writer.clone();
-    let read_signal = peer_gone.clone();
-    let read_task = tokio::spawn(async move {
-        // 接收侧整组传输状态：None = 未在批量中（逐条行为）。
+    let mut writer = FrameWriter::new(write);
+    let (replies, mut reply_rx) = mpsc::channel(4);
+    // JoinSet aborts the reader even when the registry cancels the whole session task.
+    let mut reader_task = tokio::task::JoinSet::new();
+    reader_task.spawn(async move {
         let mut batch: Option<BatchState> = None;
-        loop {
-            match reader.read_message().await {
-                Ok(frame) => {
-                    // false = 对端 Disconnect / 回写失败：结束读任务。
-                    if !handle_frame(frame, &read_ctx, &read_write, &mut batch).await {
-                        break;
-                    }
-                }
-                Err(_) => {
-                    // EOF / 流错误：读任务退出，通知主循环（对端断开）。
-                    break;
-                }
+        while let Ok(frame) = reader.read_message().await {
+            if !handle_frame(frame, &ctx, &replies, &mut batch).await {
+                break;
             }
         }
-        read_signal.notify_one();
     });
 
-    // 心跳：固定 30s 日程发一帧 Ping。用 interval 而非循环内 sleep——后者每轮
-    // 迭代都重建 30s 睡眠，任何控制消息到达都会把心跳计时器重置，收发频繁时
-    // 心跳会被无限推迟（正好是该保活的连接最先被饿死）。interval 的固定日程
-    // 同时保证定期唤醒 select!，避免因漏注册 waker 而长期沉睡（v4 曾以此 1s
-    // 空唤醒自愈过 park 问题）。错过的 tick 不补发（Delay）：只要「大约每 30s
-    // 一跳」，不要卡顿后的突发连跳。
-    let mut heartbeat = tokio::time::interval_at(
-        tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
-        HEARTBEAT_INTERVAL,
-    );
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    loop {
-        tokio::select! {
-            biased;
-            // 本地控制指令；None = 所有 sender dropped（如 registry 关闭）= 干净关闭。
-            control = control_rx.recv() => {
-                match control {
-                Some(ControlMsg::BatchStart { category_name, category_color, item_count }) => {
-                    let msg = LanMessage::CategoryBatchStart { category_name, category_color, item_count };
-                    let mut wh = writer.lock().await;
-                    if wh.write_message(&msg, None).await.is_err() {
-                        break;
+    let write_loop = async {
+        if let Some(addr) = initial {
+            writer.write_message(&address_message(addr), None).await?;
+        }
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+            HEARTBEAT_INTERVAL,
+        );
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                control = control_rx.recv() => match control {
+                    Some(ControlMsg::SendCategory { category_name, category_color, items, written }) => {
+                        let mut progress = CategoryProgress {
+                            written: vec![false; items.len()],
+                            result: Some(written),
+                        };
+                        send_category(&mut writer, category_name, category_color, &items, &mut progress.written).await?;
+                    }
+                    Some(ControlMsg::SendClip { clip_type, payload, category_name, category_color, display_name, auto, origin_node_id }) => {
+                        let msg = LanMessage::ClipPush {
+                            clip_type, empty: payload.is_empty(), category_name, category_color,
+                            display_name, auto, origin_node_id,
+                        };
+                        writer.write_message(&msg, Some(&payload)).await?;
+                    }
+                    Some(ControlMsg::RequestClip) => {
+                        writer.write_message(&LanMessage::ClipRequest, None).await?;
+                    }
+                    None => {
+                        return writer.write_message(&LanMessage::Disconnect, None).await;
+                    }
+                },
+                reply = reply_rx.recv() => {
+                    let Some((msg, payload)) = reply else { return Ok(()) };
+                    writer.write_message(&msg, payload.as_deref()).await?;
+                }
+                addr = async {
+                    match &mut addresses {
+                        Some(watch) => watch.updated().await.ok(),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(addr) = addr {
+                        writer.write_message(&address_message(addr), None).await?;
+                    } else {
+                        addresses = None;
                     }
                 }
-                Some(ControlMsg::BatchEnd) => {
-                    let mut wh = writer.lock().await;
-                    if wh.write_message(&LanMessage::CategoryBatchEnd, None).await.is_err() {
-                        break;
-                    }
-                }
-                Some(ControlMsg::SendClip { clip_type, payload, category_name, category_color, display_name, auto, origin_node_id }) => {
-                    let empty = payload.is_empty();
-                    // auto/origin_node_id 透传（Spec 2 捕获即自动同步由后续任务
-                    // 在构造 ControlMsg 时填写）；手动发送恒为非自动、无 origin。
-                    let msg = LanMessage::ClipPush {
-                        clip_type,
-                        empty,
-                        category_name,
-                        category_color,
-                        display_name,
-                        auto,
-                        origin_node_id,
-                    };
-                    let mut wh = writer.lock().await;
-                    if wh.write_message(&msg, if empty { None } else { Some(&payload) }).await.is_err() {
-                        break;
-                    }
-                }
-                Some(ControlMsg::RequestClip) => {
-                    let mut wh = writer.lock().await;
-                    if wh.write_message(&LanMessage::ClipRequest, None).await.is_err() {
-                        break;
-                    }
-                }
-                // 本地主动断开（registry drop 控制通道）：尽力发一帧 Disconnect，随即退出。
-                None => {
-                    let mut wh = writer.lock().await;
-                    let _ = wh.write_message(&LanMessage::Disconnect, None).await;
-                    break;
-                }
-                }
-            },
-            // 读任务结束 = 对端断开（Disconnect 帧 / EOF / 读错）。
-            // 会话级状态清理（DeviceStatusChanged）由 Task 7 的 registry 承担，
-            // 这里只结束循环。
-            _ = peer_gone.notified() => break,
-            // registry 侧连接死亡（conn.closed() watcher）：立即结束。
-            _ = &mut dead => break,
-            // 心跳：到点发一帧 Ping（固定日程，见上）。
-            _ = heartbeat.tick() => {
-                let mut wh = writer.lock().await;
-                if wh.write_message(&LanMessage::Ping, None).await.is_err() {
-                    break;
+                _ = heartbeat.tick() => {
+                    writer.write_message(&LanMessage::Ping, None).await?;
                 }
             }
         }
+    };
+    // Cancellation ends the entire stream, never a partial frame followed by another job.
+    tokio::select! {
+        _ = reader_task.join_next() => {},
+        _ = &mut dead => {},
+        _ = write_loop => {},
     }
-
-    // 主循环退出：中止读任务（若它仍在阻塞读），避免悬挂。
-    read_task.abort();
     eprintln!("[lan-sync] 会话结束：{peer_label}");
+}
+
+fn address_message(addr: iroh::EndpointAddr) -> LanMessage {
+    LanMessage::PeerAddresses {
+        relay_url: addr.relay_urls().next().map(ToString::to_string),
+        direct_addrs: addr.ip_addrs().take(8).map(ToString::to_string).collect(),
+    }
+}
+
+async fn send_category<W: AsyncWrite + Unpin>(
+    writer: &mut FrameWriter<W>,
+    category_name: String,
+    category_color: String,
+    items: &[crate::models::CategoryItem],
+    written: &mut [bool],
+) -> Result<(), String> {
+    writer
+        .write_message(
+            &LanMessage::CategoryBatchStart {
+                category_name,
+                category_color: Some(category_color),
+                item_count: items.len() as u32,
+            },
+            None,
+        )
+        .await?;
+    for (item, ok) in items.iter().zip(written) {
+        let clip_type = item.clip_type.clone();
+        let text = item.text.clone();
+        let content_type = clip_type.clone();
+        let payload = tokio::task::spawn_blocking(move || {
+            crate::lan_sync::registry::build_send_payload(&content_type, &text)
+        })
+        .await;
+        let Ok(Ok(payload)) = payload else { continue };
+        if payload.is_empty() || payload.len() > crate::lan_sync::protocol::LAN_MAX_PAYLOAD {
+            continue;
+        }
+        let msg = LanMessage::ClipPush {
+            clip_type,
+            empty: false,
+            category_name: None,
+            category_color: None,
+            display_name: item.display_name.clone(),
+            auto: false,
+            origin_node_id: None,
+        };
+        writer.write_message(&msg, Some(&payload)).await?;
+        *ok = true;
+    }
+    writer
+        .write_message(&LanMessage::CategoryBatchEnd, None)
+        .await
 }

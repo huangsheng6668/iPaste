@@ -8,8 +8,8 @@ defineProps<{
 }>();
 
 const emit = defineEmits<{
-  accept: [];
-  reject: [];
+  accept: [requestId: string];
+  reject: [requestId: string];
 }>();
 </script>
 
@@ -34,14 +34,14 @@ const emit = defineEmits<{
         <button
           type="button"
           class="lan-button lan-button-primary"
-          @click="emit('accept')"
+          @click="emit('accept', request.requestId)"
         >
           {{ t("deviceSync.pair.accept") }}
         </button>
         <button
           type="button"
           class="lan-button"
-          @click="emit('reject')"
+          @click="emit('reject', request.requestId)"
         >
           {{ t("deviceSync.pair.decline") }}
         </button>

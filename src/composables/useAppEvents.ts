@@ -124,38 +124,34 @@ export async function useAppEvents(store: IpasteStore): Promise<void> {
     }
   });
 
-  // 跨设备同步：收到对端剪贴板/整组时提示并刷新列表——同步落库发生在 Rust
-  // 侧，前端 store 不会自动感知，需像 panelVisibilityChanged 一样主动 load
-  //（v4 行为恢复）。pairJoinFailed 等配对失败反馈由 lan-sync 窗口的
-  // useDeviceSync 就地展示，主窗口不重复 toast；配对请求本身例外，见下方
-  // pairRequest 监听。
-  //
-  // 批量同步（整组推送）会为每条目各发一个 deviceClipReceived：逐个直接
-  // load() 就是 N 次并发全量快照 IPC + N 次全量数组替换 + N 次整列表重
-  // 渲染，且互相 race。改为 250ms 合并窗口 + in-flight 复用：一个窗口
-  // 只拉一次，进行中的加载被后续事件复用。
+  // Batch content events are coalesced, but an event during a load still needs
+  // a follow-up snapshot: it may have committed after the in-flight query.
   let deviceSyncReloadTimer: number | null = null;
-  let deviceSyncLoad: Promise<void> | null = null;
+  let deviceSyncLoading = false;
+  let deviceSyncDirty = false;
 
   function scheduleDeviceSyncReload() {
-    if (deviceSyncReloadTimer !== null) return;
+    deviceSyncDirty = true;
+    if (deviceSyncReloadTimer !== null || deviceSyncLoading) return;
     deviceSyncReloadTimer = window.setTimeout(() => {
       deviceSyncReloadTimer = null;
-      if (deviceSyncLoad) return;
-      deviceSyncLoad = store.load().finally(() => {
-        deviceSyncLoad = null;
+      deviceSyncDirty = false;
+      deviceSyncLoading = true;
+      void store.load().finally(() => {
+        deviceSyncLoading = false;
+        if (deviceSyncDirty) scheduleDeviceSyncReload();
       });
     }, 250);
   }
 
+  await subscribe(IPASTE_EVENTS.deviceContentChanged, scheduleDeviceSyncReload);
+
   await subscribe<DeviceClipReceived>(IPASTE_EVENTS.deviceClipReceived, () => {
     ui.pushToast(t("deviceSync.clipReceived"));
-    scheduleDeviceSyncReload();
   });
 
   await subscribe<DeviceCategoryReceived>(IPASTE_EVENTS.deviceCategoryReceived, () => {
     ui.pushToast(t("deviceSync.categoryReceived"));
-    scheduleDeviceSyncReload();
   });
 
   // 跨设备接收失败（含 auto 剪贴板写失败诊断）：仅 console.warn 静默记录——

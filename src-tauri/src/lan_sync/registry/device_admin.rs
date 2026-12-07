@@ -4,6 +4,7 @@
 
 use crate::models::{AutoSyncMode, DeviceInfo, DeviceOnline};
 use crate::util::LockRecover;
+use iroh::endpoint::VarInt;
 
 use super::{DeviceLinkRegistry, LinkHandle};
 
@@ -47,14 +48,16 @@ impl DeviceLinkRegistry {
             .collect()
     }
 
-    /// 断开某设备的链路：登记移除（control_tx drop → 会话发 Disconnect 帧干净退出）
-    /// + abort 重拨任务。
+    /// 移除登记、关闭当前连接并中止重拨任务。
     fn kill_link(&self, node_id: &str) {
         let removed = {
             let mut links = self.inner.links.lock_recover("links");
             links.remove(node_id)
         };
         if let Some(handle) = removed {
+            if let Some(conn) = handle.connection {
+                conn.close(VarInt::from_u32(0), b"link-closed");
+            }
             if let Some(task) = &handle.task {
                 task.abort();
             }
@@ -131,8 +134,11 @@ impl DeviceLinkRegistry {
             let mut links = self.inner.links.lock_recover("links");
             links.drain().map(|(_, handle)| handle).collect()
         };
-        // control_tx 随 handle drop → 各会话收到 None 干净关闭；任务 abort 停止重拨
+        self.inner.pending_pair.lock_recover("pending").take();
         for handle in handles {
+            if let Some(conn) = handle.connection {
+                conn.close(VarInt::from_u32(0), b"shutdown");
+            }
             if let Some(task) = handle.task {
                 task.abort();
             }

@@ -7,7 +7,9 @@ use super::dispatch::{handle_frame, validate_category_meta};
 
 use super::apply::append_session_active;
 use super::*;
-use crate::events::{EVENT_DEVICE_CATEGORY_RECEIVED, EVENT_DEVICE_CLIP_RECEIVED};
+use crate::events::{
+    EVENT_DEVICE_CATEGORY_RECEIVED, EVENT_DEVICE_CLIP_RECEIVED, EVENT_DEVICE_CONTENT_CHANGED,
+};
 use crate::lan_sync::autopush::RecentReceived;
 use crate::lan_sync::NoopEventSink;
 use crate::store::test_support::temp_store;
@@ -23,7 +25,7 @@ fn test_ctx() -> SessionCtx {
         peer_device_name: "peer-device".to_string(),
         local_node_id: "aa".repeat(32),
         recent: Arc::new(RecentReceived::new()),
-        auto_notify: false,
+        endpoint: None,
         append_copy_state: Arc::new(Mutex::new(AppendCopyState::default())),
     }
 }
@@ -66,7 +68,7 @@ fn apply_ctx(
         peer_device_name: "peer-device".to_string(),
         local_node_id: local_node_id.to_string(),
         recent: recent.clone(),
-        auto_notify: false,
+        endpoint: None,
         append_copy_state: Arc::new(Mutex::new(AppendCopyState::default())),
     }
 }
@@ -242,9 +244,7 @@ async fn auto_frame_mid_batch_never_joins_category_batch() {
     open_recv_gate(&store);
     let recent = Arc::new(RecentReceived::new());
     let ctx = apply_ctx(&sink, &store, &"aa".repeat(32), &recent);
-    let (_client, server) = duplex(4096);
-    let (_read_half, write_half) = tokio::io::split(server);
-    let writer = Arc::new(tokio::sync::Mutex::new(FrameWriter::new(write_half)));
+    let (writer, _replies) = mpsc::channel(4);
 
     let clip_push = |auto: bool, payload: Vec<u8>| {
         (
@@ -414,23 +414,36 @@ fn apply_received_auto_skips_clipboard_write_during_append_session() {
         0,
         "auto_notify 关闭：不逐条提示"
     );
+    assert_eq!(count_events(&sink, EVENT_DEVICE_CONTENT_CHANGED), 1);
+    store.update_auto_push_settings(true, true).unwrap();
+    assert!(apply_received(
+        &ctx,
+        &store,
+        "text",
+        b"received after settings changed",
+        None,
+        None,
+        None,
+        None,
+        false,
+        true,
+        None,
+    ));
+    assert_eq!(count_events(&sink, EVENT_DEVICE_CONTENT_CHANGED), 2);
+    assert_eq!(count_events(&sink, EVENT_DEVICE_CLIP_RECEIVED), 1);
 }
 
 /// 收到 Ping：handle_frame 立即在共享写半上回一帧 Pong（会话继续存活）。
 #[tokio::test]
 async fn ping_frame_replies_pong() {
-    // duplex 一侧模拟对端（读回 Pong），另一侧拆成读/写两半喂 handle_frame。
-    let (client, server) = duplex(4096);
-    let (_read_half, write_half) = tokio::io::split(server);
-    let writer = Arc::new(tokio::sync::Mutex::new(FrameWriter::new(write_half)));
+    let (writer, mut replies) = mpsc::channel(4);
 
     let ctx = test_ctx();
     let mut batch = None;
     let alive = handle_frame((LanMessage::Ping, None), &ctx, &writer, &mut batch).await;
     assert!(alive, "Ping 不应结束会话");
 
-    let mut client_reader = FrameReader::new(client);
-    let (msg, payload) = client_reader.read_message().await.unwrap();
+    let (msg, payload) = replies.try_recv().unwrap();
     assert_eq!(msg, LanMessage::Pong);
     assert_eq!(payload, None);
 }
@@ -438,9 +451,7 @@ async fn ping_frame_replies_pong() {
 /// 会话期收到 PairRequest：忽略（会话继续），不回写任何帧。
 #[tokio::test]
 async fn pair_request_in_session_is_ignored() {
-    let (_client, server) = duplex(4096);
-    let (_read_half, write_half) = tokio::io::split(server);
-    let writer = Arc::new(tokio::sync::Mutex::new(FrameWriter::new(write_half)));
+    let (writer, _replies) = mpsc::channel(4);
 
     let ctx = test_ctx();
     let mut batch = None;
@@ -459,9 +470,7 @@ async fn pair_request_in_session_is_ignored() {
 /// 对端 Disconnect：handle_frame 返回 false 结束会话。
 #[tokio::test]
 async fn disconnect_frame_ends_session() {
-    let (_client, server) = duplex(4096);
-    let (_read_half, write_half) = tokio::io::split(server);
-    let writer = Arc::new(tokio::sync::Mutex::new(FrameWriter::new(write_half)));
+    let (writer, _replies) = mpsc::channel(4);
 
     let ctx = test_ctx();
     let mut batch = None;

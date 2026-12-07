@@ -121,8 +121,8 @@ export const en = {
   "category.changeColor": "Change color",
   "category.delete": "Delete category",
   "category.sendTo": "Send to device",
-  "category.sent": "Sent {sent} item(s) from {name}",
-  "category.sendPartial": "Sent {sent} item(s), {failed} failed",
+  "category.sent": "Submitted {sent} from {name} for sync",
+  "category.sendPartial": "Submitted {sent} for sync, {failed} failed",
 
   "clip.expand": "Preview",
   "clip.recognizeText": "Recognize text",
@@ -503,8 +503,8 @@ export const en = {
   "deviceSync.send.loading": "Loading…",
   "deviceSync.send.currentHint": "Sends whatever is in the system clipboard right now.",
   "deviceSync.send.sending": "Sending…",
-  "deviceSync.send.currentSentTo": "Sent the current clipboard to {target}",
-  "deviceSync.send.sentTo": "Sent {count} item(s) to {target}",
-  "deviceSync.send.partial": "Sent {sent}, {failed} failed",
+  "deviceSync.send.currentSentTo": "Clipboard queued for {target}",
+  "deviceSync.send.sentTo": "Queued {count} item(s) for {target}",
+  "deviceSync.send.partial": "Queued {sent}, {failed} failed",
   "deviceSync.send.categoryEmpty": "No categories yet",
 } as const;

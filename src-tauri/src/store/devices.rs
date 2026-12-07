@@ -75,8 +75,9 @@ impl Store {
             Some(None) => {
                 conn.execute(
                     "UPDATE paired_devices
-                     SET device_name = ?2, relay_url = ?3, direct_addrs = ?4, last_seen_at = ?5
-                     WHERE node_id = ?1",
+                     SET device_name = ?2, relay_url = COALESCE(?3, relay_url),
+                         direct_addrs = COALESCE(NULLIF(?4, '[]'), direct_addrs), last_seen_at = ?5
+                     WHERE node_id = ?1 AND revoked_at IS NULL",
                     params![
                         node_id,
                         device_name,
@@ -147,24 +148,26 @@ impl Store {
         Ok(())
     }
 
-    /// 更新已配对设备的元数据（名称/中继/直连线索）；不插入新行、不改动撤销态
-    /// 与 last_seen_at（在线心跳由 `touch_last_seen` 单独维护）。
-    // clippy 门禁豁免：保留实现（诊断/平台能力预留），当前无调用方。
-    #[allow(dead_code)]
-    pub(crate) fn update_peer_meta(
+    /// Keep the last usable candidates when the peer doesn't currently have
+    /// a relay or direct address. Never create or modify a revoked record.
+    pub(crate) fn update_peer_addresses(
         &self,
         node_id: &str,
-        device_name: &str,
         relay_url: Option<&str>,
         direct_addrs: &[String],
     ) -> Result<(), String> {
+        let relay_url = relay_url.filter(|url| !url.is_empty());
+        if relay_url.is_none() && direct_addrs.is_empty() {
+            return Ok(());
+        }
         let conn = self.connect()?;
         let addrs_json = serde_json::to_string(direct_addrs).map_err(|e| e.to_string())?;
         conn.execute(
             "UPDATE paired_devices
-             SET device_name = ?2, relay_url = ?3, direct_addrs = ?4
-             WHERE node_id = ?1",
-            params![node_id, device_name, relay_url, addrs_json],
+             SET relay_url = COALESCE(?2, relay_url),
+                 direct_addrs = COALESCE(NULLIF(?3, '[]'), direct_addrs)
+             WHERE node_id = ?1 AND revoked_at IS NULL",
+            params![node_id, relay_url, addrs_json],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -336,21 +339,21 @@ mod tests {
     }
 
     #[test]
-    fn update_peer_meta_updates_existing_row_only() {
+    fn update_peer_addresses_updates_existing_row_only() {
         let store = temp_store();
         // 行不存在：静默无效果，不插入
         store
-            .update_peer_meta(&node(5), "Ghost", None, &[])
+            .update_peer_addresses(&node(5), Some("https://ghost"), &[])
             .unwrap();
         assert!(store.list_paired_devices().unwrap().is_empty());
         store
             .upsert_paired_device(&node(5), "Old", Some("https://old"), &[])
             .unwrap();
         store
-            .update_peer_meta(&node(5), "New", Some("https://new"), &["10.0.0.2:9".into()])
+            .update_peer_addresses(&node(5), Some("https://new"), &["10.0.0.2:9".into()])
             .unwrap();
         let d = store.get_paired_device(&node(5)).unwrap().unwrap();
-        assert_eq!(d.device_name, "New");
+        assert_eq!(d.device_name, "Old");
         assert_eq!(d.relay_url.as_deref(), Some("https://new"));
         assert_eq!(d.direct_addrs, vec!["10.0.0.2:9".to_string()]);
         assert_eq!(
@@ -358,6 +361,21 @@ mod tests {
             AutoSyncMode::TextOnly,
             "元数据更新不动同步偏好"
         );
+        store.update_peer_addresses(&node(5), None, &[]).unwrap();
+        store
+            .upsert_paired_device(&node(5), "Old", None, &[])
+            .unwrap();
+        let after_empty = store.get_paired_device(&node(5)).unwrap().unwrap();
+        assert_eq!(after_empty.relay_url, d.relay_url);
+        assert_eq!(after_empty.direct_addrs, d.direct_addrs);
+        store.revoke_device(&node(5)).unwrap();
+        store
+            .update_peer_addresses(&node(5), Some("https://ignored"), &["10.0.0.3:9".into()])
+            .unwrap();
+        let revoked = store.get_paired_device(&node(5)).unwrap().unwrap();
+        assert_eq!(revoked.relay_url, d.relay_url);
+        assert_eq!(revoked.direct_addrs, d.direct_addrs);
+        assert!(revoked.revoked_at.is_some());
     }
 }
 

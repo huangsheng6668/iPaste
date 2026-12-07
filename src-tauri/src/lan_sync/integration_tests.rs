@@ -1,4 +1,4 @@
-//! 跨设备同步 v5 集成测试：同进程双 endpoint（QUIC 回环、RelayMode::Disabled）。
+//! 跨设备同步 v6 集成测试：同进程双 endpoint（QUIC 回环、RelayMode::Disabled）。
 //!
 //! 覆盖 Task 7 `DeviceLinkRegistry` 的全链路语义：票据配对（pair-request →
 //! respond_pair(true) → 双向信任落库 → 双端 Connected）、发送与接收侧真实落库、
@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::events::{
     EVENT_DEVICE_CATEGORY_RECEIVED, EVENT_DEVICE_CLIP_RECEIVED, EVENT_DEVICE_STATUS_CHANGED,
-    EVENT_PAIR_INVITE_STATE, EVENT_PAIR_JOIN_FAILED, EVENT_PAIR_REQUEST,
+    EVENT_PAIR_INVITE_STATE, EVENT_PAIR_JOIN_FAILED, EVENT_PAIR_REQUEST, EVENT_PAIR_RESOLVED,
 };
 use crate::lan_sync::registry::DeviceLinkRegistry;
 use crate::lan_sync::LanEventSink;
@@ -131,7 +131,12 @@ async fn pair_over_loopback(
         "A 应收到配对请求，实际事件：{:?}",
         event_names(sink_a)
     );
-    a.respond_pair(true).expect("同意配对");
+    tokio::time::sleep(
+        crate::lan_sync::registry::pairing::JOIN_REPLY_TIMEOUT + Duration::from_millis(100),
+    )
+    .await;
+    a.respond_pair(&a.pending_pair_info().unwrap().request_id, true)
+        .expect("同意配对");
 
     assert!(
         wait_until(WAIT, || {
@@ -419,6 +424,143 @@ async fn send_category_delivers_batch_to_paired_device() {
     assert_eq!(renamed, 1, "display_name 应随整组发送送达");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_category_jobs_and_single_push_do_not_mix() {
+    let source = temp_store();
+    let dest = temp_store();
+    let sink_a = sink();
+    let sink_b = sink();
+    let a = DeviceLinkRegistry::start_for_test(source.clone(), sink_a.clone())
+        .await
+        .unwrap();
+    let b = DeviceLinkRegistry::start_for_test(dest.clone(), sink_b.clone())
+        .await
+        .unwrap();
+    pair_over_loopback(&a, &sink_a, &b, &sink_b).await;
+    for name in ["Batch A", "Batch B"] {
+        for index in 0..8 {
+            let content = format!("{name}:{index}");
+            source
+                .insert_received_category_item(
+                    "text".into(),
+                    hash_text(&content),
+                    content.clone(),
+                    content,
+                    name.into(),
+                    None,
+                    None,
+                    Some(index),
+                )
+                .unwrap();
+        }
+    }
+    let categories = source.list_categories().unwrap();
+    let (one, history, two) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            a.send_category(None, &categories[0].id),
+            a.send_raw(None, "text", b"standalone", None, None, None),
+            a.send_category(None, &categories[1].id),
+        )
+    })
+    .await
+    .unwrap();
+    for batch in [one, two] {
+        let (_, written, failed) = batch.unwrap();
+        assert_eq!((written, failed), (8, 0));
+    }
+    assert_eq!(history.unwrap(), 1);
+    assert!(
+        wait_until(WAIT, || count_events(
+            &sink_b,
+            EVENT_DEVICE_CATEGORY_RECEIVED
+        ) == 2
+            && count_events(&sink_b, EVENT_DEVICE_CLIP_RECEIVED) == 1)
+        .await
+    );
+    let conn = dest.connect().unwrap();
+    for category in dest.list_categories().unwrap() {
+        let items = dest
+            .list_category_items_for_category_with_conn(&conn, &category.id)
+            .unwrap();
+        let contents: Vec<_> = items.into_iter().map(|item| item.text).collect();
+        assert_eq!(
+            contents,
+            (0..8)
+                .map(|i| format!("{}:{i}", category.name))
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(dest.list_categories().unwrap().len(), 2);
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM clips WHERE text='standalone'",
+            [],
+            |row| row.get::<_, u32>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_peers_save_addresses_and_either_can_restart() {
+    let (store_a, store_b) = (temp_store(), temp_store());
+    let (sink_a, sink_b) = (sink(), sink());
+    let (key_a, key_b) = (iroh::SecretKey::generate(), iroh::SecretKey::generate());
+    let start = DeviceLinkRegistry::start_for_test_with_key;
+    let a = start(store_a.clone(), sink_a.clone(), key_a.clone())
+        .await
+        .unwrap();
+    let b = start(store_b.clone(), sink_b.clone(), key_b.clone())
+        .await
+        .unwrap();
+    let (_, node_b, node_a) = pair_over_loopback(&a, &sink_a, &b, &sink_b).await;
+    let has_address = |store: &Store, id: &str, direct: &[String]| {
+        store
+            .get_paired_device(id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.direct_addrs.iter().any(|addr| direct.contains(addr)))
+    };
+    let connected = |r: &DeviceLinkRegistry| {
+        r.device_infos()
+            .first()
+            .is_some_and(|info| info.online == DeviceOnline::Connected)
+    };
+    assert!(
+        wait_until(WAIT, || has_address(
+            &store_a,
+            &node_b,
+            &b.direct_addrs_for_test()
+        ) && has_address(
+            &store_b,
+            &node_a,
+            &a.direct_addrs_for_test()
+        ))
+        .await
+    );
+
+    a.close_endpoint_for_test().await;
+    let a = start(store_a.clone(), sink(), key_a).await.unwrap();
+    assert!(
+        wait_until(WAIT, || connected(&a)
+            && connected(&b)
+            && has_address(&store_b, &node_a, &a.direct_addrs_for_test()))
+        .await
+    );
+
+    b.close_endpoint_for_test().await;
+    let b = start(store_b, sink(), key_b).await.unwrap();
+    assert!(
+        wait_until(WAIT, || connected(&a)
+            && connected(&b)
+            && has_address(&store_a, &node_b, &b.direct_addrs_for_test()))
+        .await
+    );
+    a.close_endpoint_for_test().await;
+    b.close_endpoint_for_test().await;
+}
+
 /// 撤销后的设备持**有效**票据再次拨入（F2）：host 侧不得弹配对请求
 ///（无 pair-request 事件）、不回任何帧（拨号方只能等到自己的超时）——
 /// 静默拒绝 doctrine（spec §3），弹窗 + 可区分拒绝会构成信任态预言机。
@@ -504,7 +646,8 @@ async fn rejoin_still_trusted_host_completes_via_first_frame_routing() {
         "仍信任的对端持 PairRequest 拨入应进配对门；A 事件：{:?}",
         event_names(&sink_a)
     );
-    a.respond_pair(true).expect("同意重配对");
+    a.respond_pair(&a.pending_pair_info().unwrap().request_id, true)
+        .expect("同意重配对");
 
     // 双侧各一条 Connected（B 的信任行由 PairAccept 路径重建）
     assert!(
@@ -576,7 +719,8 @@ async fn disconnected_device_rejoins_via_fresh_invite_and_redial_connects() {
         "被显式断开的对端持有效邀请拨入应进配对门；A 事件：{:?}",
         event_names(&sink_a)
     );
-    a.respond_pair(true).expect("同意重配对");
+    a.respond_pair(&a.pending_pair_info().unwrap().request_id, true)
+        .expect("同意重配对");
 
     // 双方回到 Connected = 配对门的 clear_disconnected 已执行（A1 复验放行）
     assert!(
@@ -890,7 +1034,12 @@ async fn join_nearby_with_correct_pin_pairs() {
         "PIN 应触发 host 确认弹窗；A 事件：{:?}",
         event_names(&sink_a)
     );
-    a.respond_pair(true).expect("同意配对");
+    tokio::time::sleep(
+        crate::lan_sync::registry::pairing::NEARBY_REPLY_TIMEOUT + Duration::from_millis(100),
+    )
+    .await;
+    a.respond_pair(&a.pending_pair_info().unwrap().request_id, true)
+        .expect("同意配对");
     assert!(
         wait_until(WAIT, || {
             let da = a.device_infos();
@@ -928,6 +1077,11 @@ async fn join_nearby_with_wrong_pin_fails_fast_and_is_silent_on_host() {
 
     let joiner = b.clone();
     let task = tokio::spawn(async move { joiner.join_nearby(&id, wrong).await });
+    assert!(tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
     assert!(
         wait_until(WAIT, || count_events(&sink_b, EVENT_PAIR_JOIN_FAILED) >= 1).await,
         "错 PIN 应快速失败；B 事件：{:?}",
@@ -946,7 +1100,94 @@ async fn join_nearby_with_wrong_pin_fails_fast_and_is_silent_on_host() {
         reason.contains("PIN"),
         "应给出可行动的 PIN 提示，实际：{reason}"
     );
-    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_pair_closes_dialog_and_does_not_add_host_trust() {
+    use crate::lan_sync::frame::{FrameReader, FrameWriter};
+    use crate::lan_sync::protocol::{LanMessage, IPASTE_ALPN, LAN_PROTOCOL_VERSION};
+    use crate::lan_sync::ticket::PairTicket;
+    use iroh::{endpoint::presets, Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr};
+
+    let host_sink = sink();
+    let host = DeviceLinkRegistry::start_for_test(temp_store(), host_sink.clone())
+        .await
+        .unwrap();
+    let guest = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    for approve_before_cancel in [false, true] {
+        let ticket = PairTicket::decode(&host.create_invite().await.unwrap()).unwrap();
+        let addr = EndpointAddr::from_parts(
+            EndpointId::from_bytes(&ticket.endpoint_id).unwrap(),
+            ticket
+                .direct_addrs
+                .iter()
+                .map(|addr| TransportAddr::Ip(addr.parse().unwrap())),
+        );
+        let conn = guest.connect(addr, IPASTE_ALPN).await.unwrap();
+        let (send, recv) = conn.open_bi().await.unwrap();
+        let mut writer = FrameWriter::new(send);
+        let mut reader = FrameReader::new(recv);
+        writer
+            .write_message(
+                &LanMessage::PairRequest {
+                    version: LAN_PROTOCOL_VERSION,
+                    device_name: "guest".into(),
+                    invite_secret: ticket
+                        .invite_secret
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(WAIT, reader.read_message())
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            LanMessage::PairPending
+        );
+        assert!(wait_until(WAIT, || host.pending_pair_info().is_some()).await);
+        let request_id = host.pending_pair_info().unwrap().request_id;
+        if approve_before_cancel {
+            host.respond_pair(&request_id, true).unwrap();
+            assert!(matches!(
+                tokio::time::timeout(WAIT, reader.read_message())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                LanMessage::PairAccept { .. }
+            ));
+            assert!(
+                host.device_infos().is_empty(),
+                "approval without session must not add trust"
+            );
+        }
+        conn.close(0u32.into(), b"cancelled");
+        assert!(
+            wait_until(WAIT, || host_sink
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(event, value)| event == EVENT_PAIR_RESOLVED
+                    && value["requestId"] == request_id))
+            .await
+        );
+        assert!(host.pending_pair_info().is_none());
+        assert!(host.respond_pair(&request_id, true).is_err());
+        assert!(host.device_infos().is_empty());
+    }
+    guest.close().await;
+    host.close_endpoint_for_test().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

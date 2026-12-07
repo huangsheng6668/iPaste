@@ -98,7 +98,7 @@ describe("SendSection 发送剪贴板", () => {
     expect(deviceSendClipMock).toHaveBeenCalledWith(null, { kind: "current" });
     const status = wrapper.find(".lan-send-status");
     expect(status.exists()).toBe(true);
-    expect(status.text()).toBe("Sent the current clipboard to All online devices");
+    expect(status.text()).toBe("Clipboard queued for All online devices");
     expect(status.attributes("role")).toBe("status");
     wrapper.unmount();
   });
@@ -120,7 +120,7 @@ describe("SendSection 发送剪贴板", () => {
 
     expect(deviceSendItemsMock).toHaveBeenCalledWith(null, ["clip-1", "clip-2"]);
     expect(wrapper.find(".lan-send-status").text()).toBe(
-      "Sent 2 item(s) to All online devices",
+      "Queued 2 item(s) for All online devices",
     );
     wrapper.unmount();
   });
@@ -136,7 +136,7 @@ describe("SendSection 发送剪贴板", () => {
   });
 
   it("发送失败时就地显示错误，不再静默", async () => {
-    deviceSendClipMock.mockRejectedValueOnce({ code: "internal", message: "没有在线的目标设备" });
+    deviceSendClipMock.mockRejectedValueOnce({ code: "internal", message: "目标会话已关闭，未能加入发送队列" });
     const wrapper = mountSection();
     await flushPromises();
 
@@ -146,7 +146,7 @@ describe("SendSection 发送剪贴板", () => {
     const status = wrapper.find(".lan-send-status");
     expect(status.classes()).toContain("lan-send-status-error");
     expect(status.attributes("role")).toBe("alert");
-    expect(status.text()).toBe("没有在线的目标设备");
+    expect(status.text()).toBe("目标会话已关闭，未能加入发送队列");
     wrapper.unmount();
   });
 
@@ -161,7 +161,7 @@ describe("SendSection 发送剪贴板", () => {
     await wrapper.find("button.lan-button-primary").trigger("click");
     await flushPromises();
 
-    expect(wrapper.find(".lan-send-status").text()).toBe("Sent 1, 1 failed");
+    expect(wrapper.find(".lan-send-status").text()).toBe("Queued 1, 1 failed");
     wrapper.unmount();
   });
 });

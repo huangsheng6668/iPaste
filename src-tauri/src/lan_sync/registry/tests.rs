@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::events::{
     EVENT_DEVICE_CATEGORY_SENT, EVENT_DEVICE_STATUS_CHANGED, EVENT_PAIR_INVITE_STATE,
-    EVENT_PAIR_JOIN_FAILED, EVENT_PAIR_REQUEST,
+    EVENT_PAIR_JOIN_FAILED,
 };
 use crate::lan_sync::frame::{read_message_with_raw, PrefixedFrame};
 use crate::lan_sync::pair_guard::GLOBAL_KEY;
@@ -77,7 +77,7 @@ fn fake_connected_link(registry: &DeviceLinkRegistry, node_id: &str) -> mpsc::Re
             gen: registry.next_gen(),
             control_tx: Some(tx),
             status: DeviceOnline::Connected,
-            batch_busy: false,
+            connection: None,
             task: None,
         },
     );
@@ -368,8 +368,7 @@ async fn verified_pair_request_clears_guard_and_proceeds() {
 #[tokio::test]
 async fn respond_pair_without_pending_errors() {
     let (registry, _sink) = test_registry().await;
-    let err = registry.respond_pair(true).expect_err("无 pending 应报错");
-    assert!(err.contains("当前没有待确认的配对请求"), "实际错误：{err}");
+    assert!(registry.respond_pair("missing", true).is_err());
 }
 
 /// respond_pair：take 语义——决定送达 oneshot，第二次调用报错。
@@ -378,16 +377,40 @@ async fn respond_pair_resolves_pending_once() {
     let (registry, _sink) = test_registry().await;
     let (decision_tx, decision_rx) = oneshot::channel();
     *registry.inner.pending_pair.lock().unwrap() = Some(PendingPair {
+        request_id: "current".into(),
+        deadline: tokio::time::Instant::now() + super::PAIR_CONFIRM_TIMEOUT,
         device_name: "MBP".into(),
         node_id: hex32(1),
         decision_tx,
     });
-    registry.respond_pair(true).expect("第一次应成功");
+    assert!(registry.respond_pair("stale", true).is_err());
+    registry
+        .respond_pair("current", true)
+        .expect("第一次应成功");
     assert_eq!(decision_rx.await, Ok(true));
     assert!(
-        registry.respond_pair(true).is_err(),
+        registry.respond_pair("current", true).is_err(),
         "pending 已消费，第二次报错"
     );
+}
+
+#[tokio::test]
+async fn expired_pair_cannot_be_approved_even_before_cleanup_runs() {
+    let (registry, _) = test_registry().await;
+    let (decision_tx, mut decision_rx) = oneshot::channel();
+    *registry.inner.pending_pair.lock().unwrap() = Some(PendingPair {
+        request_id: "expired".into(),
+        deadline: tokio::time::Instant::now(),
+        device_name: "peer".into(),
+        node_id: hex32(1),
+        decision_tx,
+    });
+    assert!(registry.pending_pair_info().is_none());
+    assert!(registry.respond_pair("expired", true).is_err());
+    assert!(matches!(
+        decision_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
 }
 
 /// device_infos：store 行 + links 状态合成；撤销恒 Offline。
@@ -465,7 +488,27 @@ async fn send_category_empty_category_errors() {
         .send_category(Some(&hex32(1)), &category.id)
         .await
         .expect_err("空分组应报错");
-    assert_eq!(err, "该分组没有可发送的条目");
+    assert!(err.contains("分组为空"));
+}
+
+#[tokio::test]
+async fn send_raw_returns_error_if_every_online_queue_is_closed() {
+    let (registry, _) = test_registry().await;
+    let target = hex32(1);
+    drop(fake_connected_link(&registry, &target));
+    assert!(registry
+        .send_raw(Some(&target), "text", b"hello", None, None, None)
+        .await
+        .is_err());
+    let mut open = fake_connected_link(&registry, &hex32(2));
+    assert_eq!(
+        registry
+            .send_raw(None, "text", b"hello", None, None, None)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(matches!(open.try_recv(), Ok(ControlMsg::SendClip { .. })));
 }
 
 /// send_category：装配 + 分发 + 汇总事件（用伪造 link 通道验证控制指令序列）。
@@ -509,61 +552,27 @@ async fn send_category_dispatches_batch_messages() {
     drop(conn);
 
     let mut rx = fake_connected_link(&registry, &hex32(1));
-    let (name, sent, failed) = registry
-        .send_category(Some(&hex32(1)), &cat_id)
-        .await
-        .expect("整组发送成功");
-    assert_eq!(name, "工作");
-    assert_eq!(sent, 2, "两条全部送达");
-    assert_eq!(failed, 0);
-
-    // 控制指令序列：BatchStart → SendClip × 2 → BatchEnd。
-    // 两条 SendClip 的相对顺序由分组内 sort_order 决定（后插入的在最上），
-    // 断言按内容集合而非固定顺序。
-    let msgs: Vec<ControlMsg> = {
-        let mut collected = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            collected.push(msg);
-        }
-        collected
+    let target = hex32(1);
+    let queued = async {
+        let Some(ControlMsg::SendCategory {
+            category_name,
+            items,
+            written,
+            ..
+        }) = rx.recv().await
+        else {
+            panic!("expected a single category job");
+        };
+        assert_eq!(category_name, "工作");
+        assert_eq!(items.len(), 2);
+        assert!(items
+            .iter()
+            .any(|item| item.text == "第二条" && item.display_name.as_deref() == Some("改名")));
+        assert!(rx.try_recv().is_err());
+        written.send(vec![true, true]).unwrap();
     };
-    assert_eq!(msgs.len(), 4, "BatchStart + 2×SendClip + BatchEnd");
-    assert!(
-        matches!(&msgs[0], ControlMsg::BatchStart { category_name, item_count, .. }
-            if category_name == "工作" && *item_count == 2)
-    );
-    let sent_payloads: Vec<(Vec<u8>, Option<String>)> = msgs[1..3]
-        .iter()
-        .filter_map(|msg| match msg {
-            ControlMsg::SendClip {
-                payload,
-                display_name,
-                category_name,
-                category_color,
-                ..
-            } => {
-                assert_eq!(category_name.as_deref(), Some("工作"));
-                assert_eq!(category_color.as_deref(), Some("#0D9488"));
-                Some((payload.clone(), display_name.clone()))
-            }
-            _ => None,
-        })
-        .collect();
-    let as_text = |entry: &(Vec<u8>, Option<String>)| {
-        (
-            String::from_utf8_lossy(&entry.0).to_string(),
-            entry.1.clone(),
-        )
-    };
-    let mut got: Vec<(String, Option<String>)> = sent_payloads.iter().map(as_text).collect();
-    got.sort();
-    let mut want = vec![
-        ("第一条".to_string(), None),
-        ("第二条".to_string(), Some("改名".to_string())),
-    ];
-    want.sort();
-    assert_eq!(got, want);
-    assert!(matches!(msgs[3], ControlMsg::BatchEnd));
+    let (result, ()) = tokio::join!(registry.send_category(Some(&target), &cat_id), queued);
+    assert_eq!(result.unwrap(), ("工作".into(), 2, 0));
 
     // 汇总事件：DeviceCategorySent 携带 node_id / 组名 / 计数
     let events = find_events(&sink, EVENT_DEVICE_CATEGORY_SENT);
@@ -622,7 +631,7 @@ async fn link_task_skips_dial_when_inbound_session_live() {
             gen: registry.next_gen(),
             control_tx: Some(tx),
             status: DeviceOnline::Connected,
-            batch_busy: false,
+            connection: None,
             task: None,
         },
     );
@@ -991,39 +1000,41 @@ async fn join_fails_fast_when_target_locally_revoked() {
 }
 
 /// join 应答等待超时（F5）：对端校验通过但停在用户确认（无人应答）时，
-/// join 不得无限挂起——JOIN_REPLY_TIMEOUT（测试构建 2s）后返回
-/// 「等待对方响应超时」并 emit join-failed；host 侧的 120s 用户确认
-/// 限时远晚于 join 超时，保证先在拨号方触发。
+/// A peer that doesn't send even PairPending must hit the first-response timeout.
 #[tokio::test]
 async fn join_reply_wait_times_out() {
-    let (host, host_sink) = test_registry().await;
+    use crate::lan_sync::protocol::IPASTE_ALPN;
+    use iroh::{endpoint::presets, Endpoint, RelayMode};
+
     let (joiner, sink) = test_registry().await;
-    // host 生成有效邀请：对端 PairRequest 校验通过 → 走到用户确认等待
-    //（连接保持打开、不回帧），拨号方只能靠自己的 30s 超时收场
-    let (_, secret) = host.inner.invites.lock().unwrap().create();
-    let addr = host.inner.endpoint.addr();
-    let direct_addrs: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
-    assert!(!direct_addrs.is_empty(), "回环端点应有直连地址");
+    let host = Endpoint::builder(presets::Minimal)
+        .alpns(vec![IPASTE_ALPN.to_vec()])
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
     let ticket = PairTicket {
         version: 1,
-        endpoint_id: *host.inner.endpoint.id().as_bytes(),
+        endpoint_id: *host.id().as_bytes(),
         relay_url: None,
-        direct_addrs,
-        invite_secret: secret,
-    };
-    let err = joiner
-        .join(&ticket.encode())
+        direct_addrs: host.addr().ip_addrs().map(ToString::to_string).collect(),
+        invite_secret: [0; 16],
+    }
+    .encode();
+    let silent_host = tokio::spawn(async move {
+        let conn = host.accept().await.unwrap().await.unwrap();
+        let (_send, _recv) = conn.accept_bi().await.unwrap();
+        conn.closed().await;
+    });
+    let err = tokio::time::timeout(Duration::from_secs(6), joiner.join(&ticket))
         .await
-        .expect_err("对端不回帧时应超时失败");
+        .unwrap()
+        .expect_err("silent peer must time out");
     assert_eq!(err, "等待对方响应超时");
     let events = find_events(&sink, EVENT_PAIR_JOIN_FAILED);
-    assert_eq!(events.len(), 1, "超时失败应 emit join-failed");
-    assert_eq!(events[0]["reason"].as_str(), Some("等待对方响应超时"));
-    // host 确实停在用户确认（而不是提前断开）：已弹出配对请求事件
-    assert!(
-        !find_events(&host_sink, EVENT_PAIR_REQUEST).is_empty(),
-        "host 应已进入用户确认等待（连接保持打开）"
-    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["reason"].as_str(), Some(err.as_str()));
+    silent_host.abort();
 }
 
 /// try_send_auto：队列满时计数丢弃、不阻塞（容量 1 塞满后第二条失败 → 计数 +1）。
@@ -1032,18 +1043,18 @@ fn try_send_auto_counts_drop_when_channel_full() {
     let (tx, _rx) = mpsc::channel(1);
     let dropped = AtomicU64::new(0);
     assert!(
-        try_send_auto(&tx, ControlMsg::BatchEnd, &dropped),
+        try_send_auto(&tx, ControlMsg::RequestClip, &dropped),
         "首条应入队"
     );
     assert_eq!(dropped.load(Ordering::Relaxed), 0);
     // 容量已满：同步返回失败并计数，绝不等待容量（fire-and-forget 保证）
     assert!(
-        !try_send_auto(&tx, ControlMsg::BatchEnd, &dropped),
+        !try_send_auto(&tx, ControlMsg::RequestClip, &dropped),
         "满队应丢弃"
     );
     assert_eq!(dropped.load(Ordering::Relaxed), 1, "丢弃计数 +1");
     assert!(
-        !try_send_auto(&tx, ControlMsg::BatchEnd, &dropped),
+        !try_send_auto(&tx, ControlMsg::RequestClip, &dropped),
         "继续满队仍丢弃"
     );
     assert_eq!(dropped.load(Ordering::Relaxed), 2, "计数持续累计");
@@ -1056,7 +1067,7 @@ fn try_send_auto_counts_drop_when_session_closed() {
     drop(rx);
     let dropped = AtomicU64::new(0);
     assert!(
-        !try_send_auto(&tx, ControlMsg::BatchEnd, &dropped),
+        !try_send_auto(&tx, ControlMsg::RequestClip, &dropped),
         "死通道应丢弃"
     );
     assert_eq!(dropped.load(Ordering::Relaxed), 1, "丢弃计数 +1");
@@ -1112,61 +1123,6 @@ async fn fan_out_auto_short_circuits_before_payload_build() {
         .await
         .expect("recent 命中应短路返回 Ok");
     assert!(rx.try_recv().is_err(), "recent 命中：无投递");
-}
-
-/// 批量互斥（Critical 发送侧）：链路的批量标记置位期间，fan_out_auto 跳过
-/// 该链路并按丢弃计数；标记清除后恢复投递。标记的置/清由 send_category
-/// 在 BatchStart 入队前 / BatchEnd 入队后完成（此处直接操纵登记模拟中段）。
-#[tokio::test]
-async fn fan_out_auto_skips_link_with_batch_in_flight() {
-    let (registry, _sink) = test_registry().await;
-    let store = &registry.inner.store;
-    store.update_auto_push_settings(true, false).unwrap();
-    store
-        .upsert_paired_device(&hex32(1), "MBP", None, &[])
-        .unwrap();
-    store
-        .set_auto_sync_mode(&hex32(1), AutoSyncMode::All)
-        .unwrap();
-    let mut rx = fake_connected_link(&registry, &hex32(1));
-
-    // 模拟整组发送中段：BatchStart 已入队、BatchEnd 未入队
-    registry
-        .inner
-        .links
-        .lock()
-        .unwrap()
-        .get_mut(&hex32(1))
-        .unwrap()
-        .batch_busy = true;
-    let clip = text_clip("text", "hash-busy", "during batch");
-    registry.fan_out_auto(&clip).await.unwrap();
-    assert!(rx.try_recv().is_err(), "批量进行中的链路不得收到 auto 推送");
-    assert_eq!(
-        registry.inner.auto_dropped.load(Ordering::Relaxed),
-        1,
-        "忙碌跳过应计入 auto_dropped"
-    );
-
-    // 批量结束（标记清除）：恢复投递
-    registry
-        .inner
-        .links
-        .lock()
-        .unwrap()
-        .get_mut(&hex32(1))
-        .unwrap()
-        .batch_busy = false;
-    registry.fan_out_auto(&clip).await.unwrap();
-    assert!(
-        matches!(rx.try_recv(), Ok(ControlMsg::SendClip { auto, .. }) if auto),
-        "标记清除后应恢复 auto 投递"
-    );
-    assert_eq!(
-        registry.inner.auto_dropped.load(Ordering::Relaxed),
-        1,
-        "恢复投递不再计数"
-    );
 }
 
 /// fan_out_auto 投递：在线目标按每设备偏好过滤；SendClip 携带 auto=true +

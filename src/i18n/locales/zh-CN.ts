@@ -121,8 +121,8 @@ export const zhCN = {
   "category.changeColor": "修改颜色",
   "category.delete": "删除分类",
   "category.sendTo": "发送到设备",
-  "category.sent": "已发送「{name}」{sent} 条",
-  "category.sendPartial": "已发送 {sent} 条，{failed} 条失败",
+  "category.sent": "已提交「{name}」{sent} 条待同步",
+  "category.sendPartial": "已提交 {sent} 条待同步，{failed} 条失败",
 
   "clip.expand": "预览",
   "clip.recognizeText": "识别文字",
@@ -503,8 +503,8 @@ export const zhCN = {
   "deviceSync.send.loading": "加载中…",
   "deviceSync.send.currentHint": "发送系统剪贴板中当前的内容。",
   "deviceSync.send.sending": "发送中…",
-  "deviceSync.send.currentSentTo": "已发送当前剪贴板到 {target}",
-  "deviceSync.send.sentTo": "已发送 {count} 条到 {target}",
-  "deviceSync.send.partial": "已发送 {sent} 条，{failed} 条失败",
+  "deviceSync.send.currentSentTo": "当前剪贴板已加入发往 {target} 的队列",
+  "deviceSync.send.sentTo": "已将 {count} 条加入发往 {target} 的队列",
+  "deviceSync.send.partial": "已排队 {sent} 条，{failed} 条失败",
   "deviceSync.send.categoryEmpty": "暂无分类",
 } as const;

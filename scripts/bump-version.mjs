@@ -11,6 +11,7 @@ const files = {
   packageLock: "package-lock.json",
   tauriConfig: "src-tauri/tauri.conf.json",
   cargoToml: "src-tauri/Cargo.toml",
+  cargoLock: "src-tauri/Cargo.lock",
 };
 
 const versionPattern =
@@ -64,6 +65,15 @@ async function getCurrentBranch() {
   }
 }
 
+function updateCargoLock(cargoLock, version) {
+  // Change only the root package entry, without resolving any dependencies.
+  const rootVersion = /^(\[\[package\]\]\r?\nname = "ipaste"\r?\nversion = ")[^"]+("\r?$)/m;
+  if (!rootVersion.test(cargoLock)) {
+    throw new Error(`未能在 ${files.cargoLock} 中找到 ipaste 的版本字段`);
+  }
+  return cargoLock.replace(rootVersion, (_match, prefix, suffix) => `${prefix}${version}${suffix}`);
+}
+
 async function main() {
   const packageJson = await readJson(files.packageJson);
   const currentVersion = packageJson.version;
@@ -86,6 +96,7 @@ async function main() {
     return;
   }
 
+  const cargoLock = updateCargoLock(await readFile(files.cargoLock, "utf8"), nextVersion);
   packageJson.version = nextVersion;
   await writeJson(files.packageJson, packageJson);
 
@@ -96,6 +107,7 @@ async function main() {
   await writeJson(files.tauriConfig, tauriConfig);
 
   await updateCargoToml(nextVersion);
+  await writeFile(files.cargoLock, cargoLock);
 
   const currentBranch = await getCurrentBranch();
 
@@ -104,7 +116,7 @@ async function main() {
   console.log("");
   console.log("接下来可以这样提交并触发 release actions：");
   console.log("");
-  console.log("  git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml");
+  console.log("  git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock");
   console.log(`  git commit -m "chore: release v${nextVersion}"`);
   console.log(`  git tag v${nextVersion}`);
   console.log(`  git push origin ${currentBranch}`);

@@ -1,4 +1,4 @@
-//! lan_sync 模块根：v5 明文协议（iroh QUIC TLS 承担传输加密）。
+//! lan_sync 模块根：v6 明文协议（iroh QUIC TLS 承担传输加密）。
 //!
 //! v4 TCP 会话状态机（LanSessionManager/LanRole/LanStatus 等）已在协议 v5
 //! 迁移中移除；会话编排由 DeviceLinkRegistry（iroh 端点 + 连接登记）承担，
@@ -14,7 +14,7 @@ mod integration_tests;
 pub(crate) mod pair_guard; // 配对防爆破（registry 配对门消费）
 pub(crate) mod protocol;
 pub(crate) mod registry; // DeviceLinkRegistry：iroh 端点 + 每设备连接管理（命令层消费）
-pub(crate) mod session; // v5 泛型明文会话循环（registry 接线）
+pub(crate) mod session;
 pub(crate) mod ticket; // 配对票据 + 一次性邀请登记 // 双 endpoint 全链路集成测试（QUIC 回环，Task 9）
 
 pub use registry::DeviceLinkRegistry;
@@ -98,15 +98,13 @@ pub(crate) enum ClipSource {
 /// 会话循环（session.rs）消费。
 #[derive(Debug)]
 pub(crate) enum ControlMsg {
-    /// 开始分组批量发送：session loop 先写 `CategoryBatchStart` 帧，随后
-    /// 逐条 `SendClip`，最后 `BatchEnd` 写 `CategoryBatchEnd` 帧。
-    BatchStart {
+    /// One job owns the outgoing stream until the category batch is complete.
+    SendCategory {
         category_name: String,
-        category_color: Option<String>,
-        item_count: u32,
+        category_color: String,
+        items: std::sync::Arc<[crate::models::CategoryItem]>,
+        written: tokio::sync::oneshot::Sender<Vec<bool>>,
     },
-    /// 结束分组批量发送。
-    BatchEnd,
     SendClip {
         clip_type: String,
         payload: Vec<u8>,

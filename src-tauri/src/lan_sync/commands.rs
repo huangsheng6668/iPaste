@@ -1,4 +1,4 @@
-//! 跨设备同步命令层（v5）：设备管理 + 票据配对 + 定向发送。
+//! 跨设备同步命令层：设备管理 + 票据配对 + 定向发送。
 //!
 //! v4 的 TCP 会话命令（lan_create_session/lan_join_by_address/lan_send_clip 等）
 //! 已随协议 v5 移除；本模块把 DeviceLinkRegistry（iroh 端点 + 连接登记）暴露为
@@ -153,9 +153,13 @@ pub(crate) async fn pairing_join_nearby(
 
 /// 对待确认的配对请求作出决定（host 侧）。
 #[tauri::command]
-pub(crate) fn pairing_respond(app: AppHandle, accept: bool) -> Result<(), AppError> {
+pub(crate) fn pairing_respond(
+    app: AppHandle,
+    request_id: String,
+    accept: bool,
+) -> Result<(), AppError> {
     app.device_registry()?
-        .respond_pair(accept)
+        .respond_pair(&request_id, accept)
         .map_err(AppError::internal)
 }
 
@@ -235,7 +239,7 @@ pub(crate) struct DeviceSendItemsResult {
 /// 逐条装配 + 逐条发送，不套 `BatchStart…BatchEnd`：多选的是彼此无关的历史
 /// 片段，接收端不该把它们折进同一个分组（分组语义只属于
 /// `device_send_category`）。单条装配失败（图片文件丢失等）跳过并计入
-/// `failed`，不中断其余条目；目标全部离线属于动作级错误，直接回传由前端提示。
+/// `failed`，不中断其余条目。`sent` 只计至少有一个目标接受入队的条目。
 #[tauri::command]
 pub(crate) async fn device_send_items(
     app: AppHandle,
@@ -270,10 +274,11 @@ pub(crate) async fn device_send_items(
             )
             .await
         {
-            // 至少一个目标入队成功即算已发送（与整组发送的 delivered_any 口径一致）。
-            Ok(delivered) if delivered > 0 => sent += 1,
-            Ok(_) => failed += 1,
-            Err(reason) => return Err(AppError::internal(reason)),
+            Ok(_) => sent += 1,
+            Err(reason) => {
+                eprintln!("[lan-sync] 条目 {id} 未入队：{reason}");
+                failed += 1;
+            }
         }
     }
     Ok(DeviceSendItemsResult { sent, failed })
@@ -288,8 +293,7 @@ pub(crate) struct DeviceSendCategoryResult {
     pub(crate) failed: u32,
 }
 
-/// 整组发送某分组：registry 组装 `BatchStart → SendClip × N → BatchEnd` 并
-/// 逐目标 emit `DeviceCategorySent` 汇总事件；这里只回传聚合计数。
+/// 整组发送某分组：每个会话作为一个任务处理，返回本地写流的聚合计数。
 #[tauri::command]
 pub(crate) async fn device_send_category(
     app: AppHandle,

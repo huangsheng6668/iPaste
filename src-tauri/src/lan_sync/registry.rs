@@ -1,7 +1,7 @@
 //! DeviceLinkRegistry：iroh Endpoint 生命周期 + 每设备连接管理（spec §5）。
 //!
 //! 职责：
-//! - 持有 iroh `Endpoint`（协议 v5 的唯一传输），入站连接按**首帧**分流
+//! - 持有 iroh `Endpoint`（设备同步的唯一传输），入站连接按**首帧**分流
 //!   （`PairRequest` → 票据配对门（不看信任态，v0.9.2 A2）；其余 → 会话流，
 //!   信任与「显式断开」门由 run_session 的登记前复验把关（v0.9.2 A1））。
 //! - 已配对设备各一条后台重拨任务（link_task）：拨号 → 会话 → 断开 → 指数退避重拨。
@@ -37,7 +37,7 @@ use crate::events::{
 };
 use crate::lan_sync::autopush::RecentReceived;
 use crate::lan_sync::discovery::Discovery;
-use crate::lan_sync::frame::{read_message_with_raw, FrameWriter, PrefixedFrame};
+use crate::lan_sync::frame::{read_message_with_raw, FrameReader, FrameWriter, PrefixedFrame};
 use crate::lan_sync::pair_guard::{PairGuard, GLOBAL_KEY};
 use crate::lan_sync::protocol::{
     LanMessage, PairRejectReason, IPASTE_ALPN, LAN_MAX_PAYLOAD, LAN_PROTOCOL_VERSION,
@@ -51,7 +51,7 @@ use crate::util::LockRecover;
 
 mod device_admin;
 mod link;
-mod pairing;
+pub(super) mod pairing;
 mod sender;
 
 #[cfg(test)]
@@ -122,18 +122,13 @@ struct Inner {
     gen: AtomicU64,
 }
 
-/// 单设备链路登记。`control_tx` 是该设备**当前会话**的控制通道所有权：
-/// 条目被移除/替换时 sender 被 drop，会话循环收到 `None` 即干净关闭（发 Disconnect 帧）。
+/// 单设备链路登记。控制通道负责排队，连接句柄用于立即断开正在传输的会话。
 struct LinkHandle {
     gen: u64,
     /// `None` = 无活跃会话（重拨任务在退避/拨号中，或已被撤销清理）。
     control_tx: Option<mpsc::Sender<ControlMsg>>,
     status: DeviceOnline,
-    /// 整组批量（BatchStart…BatchEnd）正在经该链路发送：send_category 在
-    /// 入队 BatchStart 前置位、BatchEnd 入队后清除；fan_out_auto 在 links 锁内
-    /// 据此跳过忙碌链路——auto 帧绝不插进批量中段（对端会把中段帧折叠进
-    /// 打开的分组，污染用户分拣的分组内容）。
-    batch_busy: bool,
+    connection: Option<Connection>,
     /// 该设备重拨任务（link_task）的句柄；配对/入站建立的会话为 `None`
     /// （会话结束后由 registry 重新起任务接管重拨）。abort(&self) 不需要所有权。
     task: Option<tokio::task::JoinHandle<()>>,
@@ -173,8 +168,17 @@ impl DeviceLinkRegistry {
         store: Store,
         sink: Arc<dyn LanEventSink>,
     ) -> Result<Arc<Self>, String> {
+        Self::start_for_test_with_key(store, sink, SecretKey::generate()).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_for_test_with_key(
+        store: Store,
+        sink: Arc<dyn LanEventSink>,
+        key: SecretKey,
+    ) -> Result<Arc<Self>, String> {
         let endpoint = Endpoint::builder(presets::Minimal)
-            .secret_key(SecretKey::generate())
+            .secret_key(key)
             .alpns(vec![IPASTE_ALPN.to_vec()])
             .relay_mode(RelayMode::Disabled)
             .bind()
@@ -441,10 +445,6 @@ impl DeviceLinkRegistry {
             return;
         }
         let mut send = send;
-        if version != LAN_PROTOCOL_VERSION {
-            reply_reject(&mut send, PairRejectReason::VersionMismatch).await;
-            return;
-        }
         // 防爆破（节点维度 + 全局维度——身份轮换防护）+ 邀请校验
         //（F1 三态：熔断对主机可见；F2：无邀请的请求豁免防爆破表）
         self.inner.guard.prune(std::time::Instant::now());
@@ -462,83 +462,92 @@ impl DeviceLinkRegistry {
             }
             return; // 邀请无效：静默（不回 PairReject，避免给探测者反馈）
         }
-        // 用户确认（oneshot + 事件）
+        if version != LAN_PROTOCOL_VERSION {
+            reply_reject(&mut send, PairRejectReason::VersionMismatch).await;
+            return;
+        }
+        // Acknowledge only verified invitations, before starting the confirmation clock.
+        let mut writer = FrameWriter::new(&mut send);
+        if writer
+            .write_message(&LanMessage::PairPending, None)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let deadline = tokio::time::Instant::now() + PAIR_CONFIRM_TIMEOUT;
         let (decision_tx, decision_rx) = oneshot::channel();
         *self.inner.pending_pair.lock_recover("pending") = Some(pairing::PendingPair {
+            request_id: request_id.clone(),
+            deadline,
             device_name: peer_name.clone(),
             node_id: node_hex.clone(),
             decision_tx,
         });
-        let fingerprint = fingerprint_hex(remote.as_bytes());
         self.emit(
             EVENT_PAIR_REQUEST,
             &PairRequested {
+                request_id: request_id.clone(),
                 device_name: peer_name.clone(),
-                fingerprint,
+                fingerprint: fingerprint_hex(remote.as_bytes()),
             },
         );
-        // Ok(false) = 用户拒绝；Err = pending 槽被新请求覆盖（旧请求按拒绝处理，
-        // 但不动槽——槽现在属于新请求）
-        let accepted = match tokio::time::timeout(PAIR_CONFIRM_TIMEOUT, decision_rx).await {
-            Ok(decision) => matches!(decision, Ok(true)),
-            Err(_) => {
-                // 120s 无人应答（弹窗被忽略）：按拒绝处理并清理 pending 槽。
-                // 只在槽仍是本请求时清理——本请求的 decision_rx 已随超时 drop，
-                // 槽内 decision_tx 呈 closed 态即为本请求残留；若已被新请求
-                // 覆盖（tx 存活）则不动。
-                let mut pending = self.inner.pending_pair.lock_recover("pending");
-                if pending
-                    .as_ref()
-                    .is_some_and(|slot| slot.decision_tx.is_closed())
-                {
-                    *pending = None;
-                }
-                false
-            }
+        let accepted = tokio::select! {
+            biased;
+            _ = conn.closed() => false,
+            _ = tokio::time::sleep_until(deadline) => false,
+            decision = decision_rx => matches!(decision, Ok(true)),
         };
-        if !accepted {
+        {
+            let mut pending = self.inner.pending_pair.lock_recover("pending");
+            if pending
+                .as_ref()
+                .is_some_and(|slot| slot.request_id == request_id)
+            {
+                pending.take();
+            }
+        }
+        self.emit(
+            crate::events::EVENT_PAIR_RESOLVED,
+            &crate::events::PairResolved { request_id },
+        );
+        if !accepted || self.is_locally_revoked(&node_hex) {
             reply_reject(&mut send, PairRejectReason::Declined).await;
             return;
         }
-        // 注：PairRequested 事件不带请求 id，前端确认弹窗在前述 120s 自动拒绝后
-        // 仍会停留在屏幕上，直到用户点击（点击时若 pending 已清空，
-        // respond_pair 报「当前没有待确认的配对请求」）——配对本身已被拒。
-        // 接受：互写信任表 + PairAccept + 会话流（本端为被拨方 → accept_bi）
+        let accepted_msg = LanMessage::PairAccept {
+            version: LAN_PROTOCOL_VERSION,
+            device_name: device_name(),
+            fingerprint: fingerprint_hex(self.inner.endpoint.id().as_bytes()),
+        };
+        if writer.write_message(&accepted_msg, None).await.is_err() {
+            return;
+        }
+        drop((send, recv));
+        // An approval alone is not a pairing. The guest must open and write
+        // its session stream before we add trust or clear an explicit disconnect.
+        let session = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let (send, mut recv) = conn.accept_bi().await.ok()?;
+            let frame = FrameReader::new(&mut recv).read_message().await.ok()?;
+            matches!(frame, (LanMessage::Ping, None)).then_some((send, recv))
+        })
+        .await;
+        let Ok(Some((session_send, session_recv))) = session else {
+            return;
+        };
+        if conn.close_reason().is_some() {
+            return;
+        }
         if let Err(reason) = self
             .inner
             .store
             .upsert_paired_device(&node_hex, &peer_name, None, &[])
         {
             eprintln!("[lan-sync] 配对落库失败：{reason}");
-            reply_reject(&mut send, PairRejectReason::Unknown).await;
             return;
         }
-        // 撤销过的行不复活（spec §3）：撤销后再次配对必须先删除记录
-        if !self.inner.store.is_trusted(&node_hex).unwrap_or(false) {
-            eprintln!("[lan-sync] 设备 {node_hex} 已被撤销，拒绝重新配对（需先删除记录）");
-            reply_reject(&mut send, PairRejectReason::Unknown).await;
-            return;
-        }
-        // 重新配对成功：解除此前的「显式断开」标记（A2：对端曾处于 disconnected
-        // 集合也能走到这里，清标记后 run_session 的准入复验放行，链路恢复）
         self.clear_disconnected(&node_hex);
-        let me_name = device_name();
-        let my_id = self.inner.endpoint.id();
-        let mut writer = FrameWriter::new(&mut send);
-        let accepted_msg = LanMessage::PairAccept {
-            version: LAN_PROTOCOL_VERSION,
-            device_name: me_name,
-            fingerprint: fingerprint_hex(my_id.as_bytes()),
-        };
-        if writer.write_message(&accepted_msg, None).await.is_err() {
-            return;
-        }
-        drop(send); // 关配对流（FIN），拨号方随即开第二条（会话）流
-        drop(recv); // 配对流的读半至此不再消费（首帧 PairRequest 已处理完毕）
-                    // 等拨号方开第二条（会话）流（拨号方开流即发首发帧，见 send_stream_opener）
-        let Ok((session_send, session_recv)) = conn.accept_bi().await else {
-            return;
-        };
         let dead_rx = Self::watch_conn_death(conn.clone());
         self.run_session(
             Some(conn.clone()),
@@ -568,6 +577,11 @@ impl DeviceLinkRegistry {
 /// node_id）。避免测试直接触私有字段。
 #[cfg(test)]
 impl DeviceLinkRegistry {
+    pub(crate) async fn close_endpoint_for_test(&self) {
+        self.shutdown();
+        self.inner.endpoint.close().await;
+    }
+
     pub(crate) fn inner_endpoint_id_hex_for_test(&self) -> String {
         hex_encode_32(self.inner.endpoint.id().as_bytes())
     }

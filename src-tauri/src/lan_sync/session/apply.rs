@@ -8,7 +8,7 @@ use crate::clipboard::{
     captured_item_and_clipboard_image, captured_item_from_payload, write_clipboard_image,
     write_clipboard_image_data, write_clipboard_text,
 };
-use crate::events::{DeviceClipReceived, EVENT_DEVICE_CLIP_RECEIVED};
+use crate::events::{DeviceClipReceived, EVENT_DEVICE_CLIP_RECEIVED, EVENT_DEVICE_CONTENT_CHANGED};
 use crate::models::{AppendCopyState, AutoSyncMode};
 use crate::store::Store;
 use crate::util::clean_display_name;
@@ -66,7 +66,7 @@ fn auto_receive_allowed(store: &Store, peer_node_id: &str, clip_type: &str) -> b
 /// 分组条目落到 `category_items.display_name`）。
 /// `sort_order`：整组接收时预排的分组内顺序（保持发送顺序）；`None` 走旧行为
 /// （插到分组顶部）。
-/// `silent`：整组接收时为 true——不逐条 emit 事件，由调用方在批量结束时汇总。
+/// `silent` suppresses batch item notifications, not content invalidation.
 /// 返回是否成功落库（供批量统计）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_received(
@@ -183,6 +183,7 @@ pub(super) fn apply_received(
                 sort_order,
             ) {
                 Ok(_) => {
+                    emit(ctx, EVENT_DEVICE_CONTENT_CHANGED, ());
                     if !silent {
                         emit_clip_received(ctx, clip_type.to_string(), Some(name));
                     }
@@ -223,6 +224,7 @@ pub(super) fn apply_received(
                     Ok(_) => {}
                 }
                 ctx.recent.insert(&hash);
+                emit(ctx, EVENT_DEVICE_CONTENT_CHANGED, ());
                 // 追加合并期间不接管剪贴板：本地用户正在追加复制会话中，此刻
                 // 写剪贴板会被 watcher 捕获并 merge 进追加缓冲（对端内容混进
                 // 本地合并文本）。内容已在历史 + recent，同步不受影响。
@@ -253,7 +255,10 @@ pub(super) fn apply_received(
                     // （与既有语义一致：watcher 下一轮会读到并按去重落库）。
                     Ok(_) => {}
                 }
-                if ctx.auto_notify {
+                if store
+                    .auto_push_settings()
+                    .is_ok_and(|settings| settings.notify)
+                {
                     // 开了轻提示的用户无论剪贴板写成败都收到 toast：内容已在
                     // 历史可用，写失败也有诊断事件兜底，不该静默吞掉提示。
                     emit_clip_received(ctx, clip_type.to_string(), None);
@@ -263,6 +268,7 @@ pub(super) fn apply_received(
                 // 手动发送：落库 + 提示，不接管本机剪贴板（v4 行为变更，spec §2）。
                 match store.insert_captured_item(item) {
                     Ok(_) => {
+                        emit(ctx, EVENT_DEVICE_CONTENT_CHANGED, ());
                         if !silent {
                             emit_clip_received(ctx, clip_type.to_string(), None);
                         }

@@ -250,8 +250,9 @@
   flex-direction: column;
   gap: 8px;
   padding: 16px;
-  min-width: 240px;
-  max-width: 320px;
+  width: min(100%, 320px);
+  min-width: 0;
+  overflow-wrap: anywhere;
   border: 1px solid var(--border-hairline);
   border-radius: var(--r-xl);
   background: var(--surface);
@@ -272,6 +273,7 @@
 }
 .lan-pair-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 4px;
 }
@@ -441,6 +443,7 @@
 .lan-send-status {
   margin: 0;
   min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 12px;
   color: var(--text-2);
 }

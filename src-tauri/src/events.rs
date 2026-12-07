@@ -34,15 +34,17 @@ pub(crate) const EVENT_AUTOMATION_RUN_STARTED: &str = "ipaste://automation-run-s
 pub(crate) const EVENT_AUTOMATION_RUN_OUTPUT: &str = "ipaste://automation-run-output";
 pub(crate) const EVENT_AUTOMATION_RUN_FINISHED: &str = "ipaste://automation-run-finished";
 
-// —— 跨设备同步（Rust lan_sync v5 发起，设备管理窗口/主窗口监听）——
+// —— 跨设备同步（Rust lan_sync 发起，设备管理窗口/主窗口监听）——
 pub(crate) const EVENT_DEVICE_LIST_CHANGED: &str = "ipaste://device-list-changed";
 pub(crate) const EVENT_DEVICE_STATUS_CHANGED: &str = "ipaste://device-status-changed";
 pub(crate) const EVENT_PAIR_REQUEST: &str = "ipaste://pair-request";
+pub(crate) const EVENT_PAIR_RESOLVED: &str = "ipaste://pair-resolved";
 pub(crate) const EVENT_PAIR_INVITE_STATE: &str = "ipaste://pair-invite-state";
 pub(crate) const EVENT_PAIR_JOIN_FAILED: &str = "ipaste://pair-join-failed";
 /// 附近设备表变化（Rust lan_sync discovery 发起，设备管理窗口监听；payload 不含地址）。
 pub(crate) const EVENT_NEARBY_DEVICES: &str = "ipaste://nearby-devices";
 pub(crate) const EVENT_DEVICE_CLIP_RECEIVED: &str = "ipaste://device-clip-received";
+pub(crate) const EVENT_DEVICE_CONTENT_CHANGED: &str = "ipaste://device-content-changed";
 pub(crate) const EVENT_DEVICE_CLIP_RECEIVE_FAILED: &str = "ipaste://device-clip-receive-failed";
 pub(crate) const EVENT_DEVICE_CATEGORY_SENT: &str = "ipaste://device-category-sent";
 pub(crate) const EVENT_DEVICE_CATEGORY_RECEIVED: &str = "ipaste://device-category-received";
@@ -73,10 +75,12 @@ const EVENT_TABLE: &[(&str, &str)] = &[
     ("deviceListChanged", EVENT_DEVICE_LIST_CHANGED),
     ("deviceStatusChanged", EVENT_DEVICE_STATUS_CHANGED),
     ("pairRequest", EVENT_PAIR_REQUEST),
+    ("pairResolved", EVENT_PAIR_RESOLVED),
     ("pairInviteState", EVENT_PAIR_INVITE_STATE),
     ("pairJoinFailed", EVENT_PAIR_JOIN_FAILED),
     ("nearbyDevices", EVENT_NEARBY_DEVICES),
     ("deviceClipReceived", EVENT_DEVICE_CLIP_RECEIVED),
+    ("deviceContentChanged", EVENT_DEVICE_CONTENT_CHANGED),
     ("deviceClipReceiveFailed", EVENT_DEVICE_CLIP_RECEIVE_FAILED),
     ("deviceCategorySent", EVENT_DEVICE_CATEGORY_SENT),
     ("deviceCategoryReceived", EVENT_DEVICE_CATEGORY_RECEIVED),
@@ -164,8 +168,16 @@ pub(crate) struct DeviceStatusChanged {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub(crate) struct PairRequested {
+    pub(crate) request_id: String,
     pub(crate) device_name: String,
     pub(crate) fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub(crate) struct PairResolved {
+    pub(crate) request_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -256,7 +268,7 @@ mod export_tests {
         // （CI 新鲜度检查无法发现「从未生成」的缺失）。
         assert_eq!(
             EVENT_TABLE.len(),
-            25,
+            27,
             "IPASTE_EVENTS 常量数与生成表条目数不一致？"
         );
         let mut out = String::from(
@@ -283,7 +295,7 @@ mod export_tests {
     fn event_table_covers_all_consts() {
         assert_eq!(
             EVENT_TABLE.len(),
-            25,
+            27,
             "事件目录条目数偏离快照，需同步更新此断言"
         );
         let set: std::collections::HashSet<_> = EVENT_TABLE.iter().map(|(_, v)| *v).collect();

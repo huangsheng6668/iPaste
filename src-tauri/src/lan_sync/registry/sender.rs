@@ -1,115 +1,42 @@
-//! 发送分发域（原 registry.rs「发送分发/捕获即扇出」段整体迁入，纯移动）：
-//! 手动单条（send_raw）、整组批量（send_category，BatchStart…BatchEnd 流式）与
-//! 捕获即扇出（fan_out_auto，锁内忙检查 + try_send 有损投递）。
+//! Sends manual jobs and best-effort automatic pushes through each session's bounded queue.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 
 use crate::events::{DeviceCategorySent, EVENT_DEVICE_CATEGORY_SENT};
 use crate::lan_sync::autopush::fan_out_targets;
-use crate::lan_sync::protocol::LAN_MAX_PAYLOAD;
+use crate::lan_sync::protocol::{LAN_BATCH_MAX_ITEMS, LAN_MAX_PAYLOAD};
 use crate::lan_sync::ControlMsg;
-use crate::models::{AutoSyncMode, ClipItem, DeviceOnline};
+use crate::models::{AutoSyncMode, CategoryItem, ClipItem, DeviceOnline};
 use crate::util::LockRecover;
 
 use super::{build_send_payload, hex_encode_32, DeviceLinkRegistry};
 
-/// send_category 的单目标发送状态（流式逐条发送时的聚合账本）：
-/// `started=false`（BatchStart 未达）的目标不参与后续、不发汇总事件；
-/// `dead=true` 后该目标剩余条目逐条计 failed（与会话中断前的语义一致）。
-struct CategorySendTarget {
-    node_id: String,
-    tx: mpsc::Sender<ControlMsg>,
-    started: bool,
-    dead: bool,
-    sent: u32,
-    failed: u32,
-}
-
 impl DeviceLinkRegistry {
-    // —— 发送分发 ——
-
-    /// 解析在线目标：None = 全部 Connected 链路；Some = 指定设备。
-    /// 结果为空报「没有在线的目标设备」。锁内只 clone sender，不 await。
     fn online_targets(
         &self,
         target: Option<&str>,
     ) -> Result<Vec<(String, mpsc::Sender<ControlMsg>)>, String> {
         let links = self.inner.links.lock_recover("links");
-        let mut out: Vec<(String, mpsc::Sender<ControlMsg>)> = Vec::new();
-        match target {
-            None => {
-                for (node, handle) in links.iter() {
-                    if handle.status == DeviceOnline::Connected {
-                        if let Some(tx) = &handle.control_tx {
-                            out.push((node.clone(), tx.clone()));
-                        }
-                    }
-                }
-            }
-            Some(node_id) => {
-                if let Some(handle) = links.get(node_id) {
-                    if handle.status == DeviceOnline::Connected {
-                        if let Some(tx) = &handle.control_tx {
-                            out.push((node_id.to_string(), tx.clone()));
-                        }
-                    }
-                }
-            }
-        }
-        drop(links);
-        if out.is_empty() {
-            Err("没有在线的目标设备".to_string())
+        let targets: Vec<_> = links
+            .iter()
+            .filter(|(id, link)| {
+                link.status == DeviceOnline::Connected && target.is_none_or(|target| *id == target)
+            })
+            .filter_map(|(id, link)| Some((id.clone(), link.control_tx.as_ref()?.clone())))
+            .collect();
+        if targets.is_empty() {
+            Err("没有在线的目标设备".into())
         } else {
-            Ok(out)
+            Ok(targets)
         }
     }
 
-    /// 置/清某链路的「批量发送进行中」标记。仅当登记的控制通道仍是本批量的
-    /// 通道时生效（same_channel）：会话被收编/替换后，旧批量的清理不得误改
-    /// 新会话的标记（收编时新登记已复位为 false）。
-    fn mark_batch_busy(&self, node_id: &str, tx: &mpsc::Sender<ControlMsg>, busy: bool) {
-        let mut links = self.inner.links.lock_recover("links");
-        if let Some(handle) = links.get_mut(node_id) {
-            let same = handle
-                .control_tx
-                .as_ref()
-                .is_some_and(|current| current.same_channel(tx));
-            if same {
-                handle.batch_busy = busy;
-            }
-        }
-    }
-
-    /// auto 推送的单链路投递：**同一次 links 锁内**完成「批量忙检查 + try_send」。
-    /// 与 send_category 的「先置忙标记、再入队 BatchStart」配合，从结构上排除
-    /// auto 帧插进 BatchStart…BatchEnd 中段：锁内看到不忙 ⇒ BatchStart 尚未
-    /// 入队 ⇒ 本条 auto 帧只可能排在批量之前；锁内看到忙 ⇒ 跳过并计数
-    /// （auto 推送本就有损设计）。返回 true = 已入队。
-    fn try_send_auto_guarded(
-        &self,
-        node_id: &str,
-        tx: &mpsc::Sender<ControlMsg>,
-        msg: ControlMsg,
-    ) -> bool {
-        let links = self.inner.links.lock_recover("links");
-        if links.get(node_id).is_some_and(|handle| handle.batch_busy) {
-            count_auto_drop(
-                &self.inner.auto_dropped,
-                &format!("目标 {node_id} 整组发送进行中"),
-            );
-            return false;
-        }
-        // 锁内 try_send 是同步非阻塞调用，不违反「无 await 持锁」纪律。
-        try_send_auto(tx, msg, &self.inner.auto_dropped)
-    }
-
-    /// 发送单条剪贴板内容（无分组语义时 category_* 传 None）。
-    /// 指定设备不在线 / 无任何在线设备时报错；个别目标会话已死时跳过并记日志。
-    /// 返回「成功入队的目标数」：调用方据此区分「已送达」与「目标全部断线」，
-    /// 避免把静默丢弃当成功（手动多选发送要如实回传已发送条数）。
+    /// Returns the number of queues that accepted this clip, not a delivery receipt.
     pub(crate) async fn send_raw(
         &self,
         target: Option<&str>,
@@ -119,168 +46,121 @@ impl DeviceLinkRegistry {
         category_color: Option<&str>,
         display_name: Option<&str>,
     ) -> Result<u32, String> {
+        if payload.len() > LAN_MAX_PAYLOAD {
+            return Err("内容超出同步单帧上限".into());
+        }
         let targets = self.online_targets(target)?;
-        let mut delivered: u32 = 0;
-        for (node_id, tx) in targets {
+        let mut submissions = JoinSet::new();
+        for (_, tx) in targets {
             let msg = ControlMsg::SendClip {
-                clip_type: clip_type.to_string(),
+                clip_type: clip_type.into(),
                 payload: payload.to_vec(),
-                category_name: category_name.map(str::to_string),
-                category_color: category_color.map(str::to_string),
-                display_name: display_name.map(str::to_string),
-                // 手动发送恒为非自动、无 origin（Spec 2 auto 路径由后续任务接线）
+                category_name: category_name.map(str::to_owned),
+                category_color: category_color.map(str::to_owned),
+                display_name: display_name.map(str::to_owned),
                 auto: false,
                 origin_node_id: None,
             };
-            if tx.send(msg).await.is_ok() {
-                delivered += 1;
-            } else {
-                eprintln!("[lan-sync] 发送到 {node_id} 失败：会话已关闭");
+            submissions.spawn(async move { tx.send(msg).await.is_ok() });
+        }
+        let mut queued = 0;
+        while let Some(result) = submissions.join_next().await {
+            if matches!(result, Ok(true)) {
+                queued += 1;
             }
         }
-        Ok(delivered)
+        if queued == 0 {
+            Err("目标会话已关闭，未能加入发送队列".into())
+        } else {
+            Ok(queued)
+        }
     }
 
-    /// 整组发送某分组：`BatchStart` → 逐条 `SendClip`（携带分组名/颜色 + 重命名）→
-    /// `BatchEnd`。条目逐条流式装配发送（v4 的 build_send_payload 共用，不再
-    /// 预装配整个分组）；多目标时逐目标 emit `DeviceCategorySent`，返回
-    /// (组名, 至少送达 1 个目标的条数, 其余计数)。
+    /// Counts items written to at least one local session stream; no remote save is implied.
     pub(crate) async fn send_category(
         &self,
         target: Option<&str>,
         category_id: &str,
     ) -> Result<(String, u32, u32), String> {
-        let online = self.online_targets(target)?;
-        let conn = self.inner.store.connect()?;
-        let category = self
-            .inner
-            .store
-            .get_category_with_conn(&conn, category_id)?;
-        let items = self
-            .inner
-            .store
-            .list_category_items_for_category_with_conn(&conn, category_id)?;
-        drop(conn);
-        if items.is_empty() {
-            return Err("该分组没有可发送的条目".to_string());
+        let targets = self.online_targets(target)?;
+        let (category, items) = {
+            let conn = self.inner.store.connect()?;
+            let category = self
+                .inner
+                .store
+                .get_category_with_conn(&conn, category_id)?;
+            let items = self
+                .inner
+                .store
+                .list_category_items_for_category_with_conn(&conn, category_id)?;
+            (category, items)
+        };
+        if items.is_empty() || items.len() > LAN_BATCH_MAX_ITEMS as usize {
+            return Err("分组为空或条目数超出单次发送上限".into());
         }
-        let item_count = items.len().min(u32::MAX as usize) as u32;
-        let category_name = category.name.clone();
-        let category_color = category.color.clone();
-        // 逐条流式发送（不预装配全部 payload）：单条构建失败（如图片文件缺失）
-        // 跳过并计数、不中断整组（v4 行为）。条目外层 / 目标内层——同一时刻
-        // 内存只持一条 payload（外加各目标通道在途副本），避免 10k 条 × ~8MB
-        // 的整组放大；每目标通道内的消息顺序仍是 BatchStart → 条目 → BatchEnd。
-        let mut targets: Vec<CategorySendTarget> = Vec::with_capacity(online.len());
-        for (node_id, tx) in online {
-            // 先置「批量进行中」再入队 BatchStart（顺序关键）：fan_out_auto 的
-            // 忙检查与 try_send 在同一次 links 锁内完成，标记先于 BatchStart
-            // 可见 ⇒ 并发的 auto 帧只可能排在批量之前或被跳过，绝不会插进
-            // 批量中段（接收端另有 belt：auto 帧永不折叠进打开的分组）。
-            self.mark_batch_busy(&node_id, &tx, true);
-            let started = tx
-                .send(ControlMsg::BatchStart {
-                    category_name: category_name.clone(),
-                    category_color: Some(category_color.clone()),
-                    item_count,
-                })
-                .await
-                .is_ok();
-            if !started {
-                // BatchStart 未达（会话已死）：回滚标记，防忙碌标记永久滞留
-                self.mark_batch_busy(&node_id, &tx, false);
-            }
-            // BatchStart 都送不达（会话已死）的目标：跳过且不发汇总事件（v4 行为）
-            targets.push(CategorySendTarget {
-                node_id,
-                tx,
-                started,
-                dead: !started,
-                sent: 0,
-                failed: 0,
+        let item_count = items.len();
+        let items: Arc<[CategoryItem]> = items.into();
+        let mut submissions = JoinSet::new();
+        for (id, tx) in targets {
+            let (written, result) = oneshot::channel();
+            let job = ControlMsg::SendCategory {
+                category_name: category.name.clone(),
+                category_color: category.color.clone(),
+                items: items.clone(),
+                written,
+            };
+            submissions.spawn(async move {
+                if tx.send(job).await.is_err() {
+                    return None;
+                }
+                drop(tx);
+                Some((id, result.await.unwrap_or_default()))
             });
         }
-        // 构建失败计数目前只用于日志聚合（诊断上报见计划 Task 42），先保留语义、静默告警。
-        let mut _build_failed: u32 = 0;
-        let mut delivered_any_count: u32 = 0; // 至少送达 1 个目标的条数（跨目标聚合）
-        for item in &items {
-            let payload = match build_send_payload(&item.clip_type, &item.text) {
-                Ok(payload) => payload,
-                Err(reason) => {
-                    eprintln!("[lan-sync] 整组发送跳过条目 {}：{reason}", item.id);
-                    _build_failed += 1;
-                    for target in &mut targets {
-                        target.failed += 1; // 构建失败对所有目标计失败
-                    }
-                    continue;
-                }
-            };
-            let mut delivered_this = false;
-            for target in &mut targets {
-                if target.dead {
-                    target.failed += 1; // 会话已断：该目标剩余条目逐条计失败
-                    continue;
-                }
-                let msg = ControlMsg::SendClip {
-                    clip_type: item.clip_type.clone(),
-                    payload: payload.clone(),
-                    category_name: Some(category_name.clone()),
-                    category_color: Some(category_color.clone()),
-                    display_name: item.display_name.clone(),
-                    // 整组发送为手动操作：非自动、无 origin
-                    auto: false,
-                    origin_node_id: None,
-                };
-                if target.tx.send(msg).await.is_ok() {
-                    target.sent += 1;
-                    delivered_this = true;
-                } else {
-                    // 通道关闭（会话已断）：该目标剩余条目必然失败，停发
-                    target.dead = true;
-                    target.failed += 1;
-                }
-            }
-            if delivered_this {
-                delivered_any_count += 1;
-            }
-        }
-        for target in &mut targets {
-            if !target.started {
+        let mut any_accepted = false;
+        let mut written_any = vec![false; item_count];
+        while let Some(result) = submissions.join_next().await {
+            let Ok(Some((node_id, written))) = result else {
                 continue;
+            };
+            any_accepted = true;
+            let sent = written.iter().filter(|&&ok| ok).count() as u32;
+            for (any, ok) in written_any.iter_mut().zip(written) {
+                *any |= ok;
             }
-            let _ = target.tx.send(ControlMsg::BatchEnd).await;
-            // BatchEnd 已入队后清「批量进行中」：此后入队的 auto 帧只可能排在
-            // BatchEnd 之后（安全）。窗口内 fan_out 仍会跳过——auto 有损，无害。
-            self.mark_batch_busy(&target.node_id, &target.tx, false);
             self.emit(
                 EVENT_DEVICE_CATEGORY_SENT,
                 &DeviceCategorySent {
-                    node_id: target.node_id.clone(),
-                    category_name: category_name.clone(),
-                    sent: target.sent,
-                    failed: target.failed,
+                    node_id,
+                    category_name: category.name.clone(),
+                    sent,
+                    failed: item_count as u32 - sent,
                 },
             );
         }
-        let sent = delivered_any_count;
-        let failed = item_count.saturating_sub(sent);
-        Ok((category_name, sent, failed))
+        if !any_accepted {
+            return Err("目标会话已关闭，未能加入发送队列".into());
+        }
+        let sent = written_any.into_iter().filter(|&ok| ok).count() as u32;
+        Ok((category.name, sent, item_count as u32 - sent))
     }
 
-    /// 请求指定设备回推它当前的剪贴板内容。
     pub(crate) async fn request_clip(&self, node_id: &str) -> Result<(), String> {
-        let targets = self.online_targets(Some(node_id))?;
-        for (_, tx) in targets {
-            let _ = tx.send(ControlMsg::RequestClip).await;
-        }
-        Ok(())
+        let (_, tx) = self
+            .online_targets(Some(node_id))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "目标设备不在线".to_string())?;
+        tx.send(ControlMsg::RequestClip)
+            .await
+            .map_err(|_| "目标会话已关闭".into())
     }
 
     // —— 捕获即扇出（Spec 2 发送侧）——
 
     /// 捕获即扇出（spec §1）：master 开关 → recent 命中跳过（回环第一道）→
     /// 无在线候选跳过 → payload 构建（超限跳过）→ 在线目标两段式过滤 →
-    /// 锁内忙检查 + try_send（批量进行中/队列满均丢弃计数，绝不阻塞捕获）。
+    /// try_send（队列满或会话关闭时丢弃计数，绝不阻塞捕获）。
     /// Err 仅在 payload 构建失败时返回；其余抑制路径一律静默 Ok
     /// （同步不得拖垮捕获路径）。
     pub(crate) async fn fan_out_auto(&self, clip: &ClipItem) -> Result<(), String> {
@@ -360,15 +240,15 @@ impl DeviceLinkRegistry {
                 auto: true,
                 origin_node_id: Some(my_id.clone()),
             };
-            // 批量忙检查 + try_send 在 links 锁内原子完成（见 try_send_auto_guarded）：
-            // 队列满/会话已死/批量进行中均计数丢弃，不重试、不等待。
-            let _ = self.try_send_auto_guarded(&node, &tx, msg);
+            // The queue orders auto pushes around whole category jobs.
+
+            let _ = try_send_auto(&tx, msg, &self.inner.auto_dropped);
         }
         Ok(())
     }
 }
 
-/// auto 推送丢弃的统一计数 + 日志（队列满/会话已死/批量进行中共用口径）。
+/// auto 推送丢弃的统一计数 + 日志（队列满/会话已死共用口径）。
 fn count_auto_drop(dropped: &AtomicU64, reason: &str) {
     let count = dropped.fetch_add(1, Ordering::Relaxed) + 1;
     eprintln!("[auto-push] {reason}，丢弃第 {count} 条自动推送");

@@ -9,7 +9,7 @@ import { call } from "./call";
 /** device_send_clip 的 source 参数（Rust ClipSource 的 serde 形状，camelCase）。 */
 export type LanClipSource = ClipSource;
 
-/** 跨设备同步域（lan_sync v5 iroh）：配对、设备管理、条目推送与传输/自动推送偏好。 */
+/** 跨设备同步域：配对、设备管理、条目推送与传输/自动推送偏好。 */
 export const deviceSyncApi = {
   openLanSync() {
     return call<void>("open_lan_sync");
@@ -47,8 +47,8 @@ export const deviceSyncApi = {
   pairingJoinNearby(endpointId: string, pin: string) {
     return call<void>("pairing_join_nearby", { endpointId, pin });
   },
-  pairingRespond(accept: boolean) {
-    return call<void>("pairing_respond", { accept });
+  pairingRespond(requestId: string, accept: boolean) {
+    return call<void>("pairing_respond", { requestId, accept });
   },
   pairingPending() {
     return call<PairRequested | null>("pairing_pending", undefined, null);

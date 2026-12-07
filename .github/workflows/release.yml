@@ -177,6 +177,12 @@ jobs:
           tagName: iPaste-v__VERSION__
           releaseName: iPaste v__VERSION__
           releaseBody: |
+            ## 设备同步兼容性 / Device sync compatibility
+
+            设备同步协议已升级到 v6，v5 与 v6 不能互连。请升级同步双方；现有设备身份、配对记录和同步偏好将保留。升级后若双方都无法重连，请用新邀请恢复连接。
+
+            Device sync now uses protocol v6. v5 and v6 cannot connect to each other. Update both devices. Existing identities, pairings, and sync preferences are retained. If neither device can reconnect after updating, use a new invitation.
+
             ## macOS 首次安装提示
 
             iPaste 的 macOS 安装包目前未经 Apple 公证，从浏览器下载后可能被 Gatekeeper 拦截并提示「已损坏，无法打开」。这不是文件损坏，可正常使用。

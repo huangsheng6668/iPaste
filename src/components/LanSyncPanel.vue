@@ -229,9 +229,10 @@ onUnmounted(() => {
     <!-- 配对确认弹窗 -->
     <PairConfirmDialog
       v-if="pairRequest"
+      :key="pairRequest.requestId"
       :request="pairRequest"
-      @accept="sync.respondPair(true)"
-      @reject="sync.respondPair(false)"
+      @accept="sync.respondPair($event, true)"
+      @reject="sync.respondPair($event, false)"
     />
     <!-- 配对应答失败的残留错误（B2）：弹窗已关，以非模态浮层就地展示，
          新配对请求到达时清除。 -->
