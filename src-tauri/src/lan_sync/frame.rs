@@ -10,6 +10,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::lan_sync::protocol::{LanMessage, LAN_MAX_PAYLOAD};
 
+/// 预认证（陌生连接）首帧的 header 上限：首帧只可能是 PairRequest / Ping 这类
+/// 小型控制帧。会话期的大 payload 帧必须在信任/准入之后才允许——否则任何人
+/// 都能让本端在通过准入前就分配数 MB 缓冲（见 frame.rs 的读取函数）。
+pub(crate) const PREAUTH_MAX_HEADER: usize = 16 * 1024;
+
 pub(crate) struct FrameReader<R> {
     read: R,
 }
@@ -35,12 +40,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             .map_err(|e| e.to_string())?;
         let msg: LanMessage = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
 
-        let has_payload = matches!(
-            &msg,
-            LanMessage::ClipPush { empty: false, .. }
-                | LanMessage::ClipResponse { empty: false, .. }
-        );
-        if !has_payload {
+        if !carries_payload(&msg) {
             return Ok((msg, None));
         }
         let payload_len = self.read_u32().await? as usize;
@@ -107,51 +107,43 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
     }
 }
 
-/// 读一帧并保留完整线格式字节（v0.9.2 A2 首帧路由用）。
+/// 该帧后面是否还会跟一段 payload 段（`[u32 len][bytes]`）。
+pub(crate) fn carries_payload(msg: &LanMessage) -> bool {
+    matches!(
+        msg,
+        LanMessage::ClipPush { empty: false, .. } | LanMessage::ClipResponse { empty: false, .. }
+    )
+}
+
+/// 预认证首帧读取（陌生连接准入前）：header 上限收紧到 `PREAUTH_MAX_HEADER`，
+/// 且拒绝任何携带 payload 的帧。
 ///
-/// registry 的入站分流需要先读首帧判断走向（`PairRequest` → 配对门；其余 →
-/// 会话），而会话路径的 reader 必须能重新看到这一帧——本函数把已消费的线格式
-/// 字节原样返回，供回放适配器（本模块的 `PrefixedFrame`）拼回流头部。
-/// 帧格式与各项上限校验同 `FrameReader::read_message`；两条路径刻意分开，
-/// 会话热路径（read_message）不必为回放字节做逐帧拷贝。
-pub(crate) async fn read_message_with_raw<R: AsyncRead + Unpin>(
+/// 动机（内存放大防护）：`handle_inbound` 对任何能完成 QUIC 握手的连接都会读
+/// 首帧，而 `LAN_MAX_PAYLOAD` 是 8MB——攻击者用 N 条连接各声明一个 8MB payload，
+/// 就能在通过信任/准入校验之前把内存放大到 N×16MB（payload + 回放字节各一份）。
+/// 首帧合法形态只有 PairRequest / Ping，均为小型控制帧；携带 payload 的帧在此
+/// 直接拒绝（不读取 payload，连接随后被关闭）。
+pub(crate) async fn read_preauth_message_with_raw<R: AsyncRead + Unpin>(
     read: &mut R,
 ) -> Result<(LanMessage, Vec<u8>), String> {
-    let mut raw: Vec<u8> = Vec::new();
     let mut len_buf = [0u8; 4];
     read.read_exact(&mut len_buf)
         .await
         .map_err(|e| e.to_string())?;
-    raw.extend_from_slice(&len_buf);
     let header_len = u32::from_le_bytes(len_buf) as usize;
-    if header_len > LAN_MAX_PAYLOAD {
-        return Err("帧头超限".to_string());
+    if header_len == 0 || header_len > PREAUTH_MAX_HEADER {
+        return Err("预认证帧头超限".to_string());
     }
+    let mut raw = Vec::with_capacity(4 + header_len);
+    raw.extend_from_slice(&len_buf);
     let mut header = vec![0u8; header_len];
     read.read_exact(&mut header)
         .await
         .map_err(|e| e.to_string())?;
     raw.extend_from_slice(&header);
     let msg: LanMessage = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
-    let has_payload = matches!(
-        &msg,
-        LanMessage::ClipPush { empty: false, .. } | LanMessage::ClipResponse { empty: false, .. }
-    );
-    if has_payload {
-        let mut payload_len_buf = [0u8; 4];
-        read.read_exact(&mut payload_len_buf)
-            .await
-            .map_err(|e| e.to_string())?;
-        raw.extend_from_slice(&payload_len_buf);
-        let payload_len = u32::from_le_bytes(payload_len_buf) as usize;
-        if payload_len > LAN_MAX_PAYLOAD {
-            return Err("payload 超限".to_string());
-        }
-        let mut payload = vec![0u8; payload_len];
-        read.read_exact(&mut payload)
-            .await
-            .map_err(|e| e.to_string())?;
-        raw.extend_from_slice(&payload);
+    if carries_payload(&msg) {
+        return Err("预认证帧不得携带 payload".to_string());
     }
     Ok((msg, raw))
 }
@@ -274,5 +266,59 @@ mod tests {
         });
         let mut reader = FrameReader::new(b);
         assert!(reader.read_message().await.is_err());
+    }
+
+    /// 预认证首帧只可能是小型控制帧：超限 header 在分配前拒绝。
+    #[tokio::test]
+    async fn preauth_reader_rejects_oversized_header() {
+        let (mut a, b) = duplex(64 * 1024);
+        let len = (PREAUTH_MAX_HEADER as u32) + 1;
+        a.write_all(&len.to_le_bytes()).await.unwrap();
+        let mut reader = b;
+        let error = read_preauth_message_with_raw(&mut reader).await.unwrap_err();
+        assert!(error.contains("帧头超限"), "got: {error}");
+    }
+
+    /// 预认证阶段不得接受任何携带 payload 的帧（ClipPush/ClipResponse 非空）：
+    /// reader 必须在读到 payload_len 之前就拒绝，且不会尝试读取 payload——
+    /// 对端不继续发送时函数也应立即返回而不是挂起等数据。
+    #[tokio::test]
+    async fn preauth_reader_rejects_payload_frames_without_waiting_for_payload() {
+        let header = br#"{"kind":"clipPush","clip_type":"text","empty":false}"#;
+        let (mut a, b) = duplex(64 * 1024);
+        a.write_all(&(header.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        a.write_all(header).await.unwrap();
+        // 只写 payload_len，不写 payload：reader 若尝试读取 payload 会挂起
+        a.write_all(&(LAN_MAX_PAYLOAD as u32).to_le_bytes())
+            .await
+            .unwrap();
+        let mut reader = b;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read_preauth_message_with_raw(&mut reader),
+        )
+        .await
+        .expect("预认证 reader 不得等待 payload")
+        .unwrap_err();
+        assert!(result.contains("预认证"), "got: {result}");
+    }
+
+    /// 正常路径：Ping 首帧可读，回放字节与线格式完全一致（会话循环据此重放首帧）。
+    #[tokio::test]
+    async fn preauth_reader_accepts_ping_and_replays_raw_bytes() {
+        let (mut a, b) = duplex(4096);
+        let mut writer = FrameWriter::new(&mut a);
+        writer.write_message(&LanMessage::Ping, None).await.unwrap();
+        let header = br#"{"kind":"ping"}"#;
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        expected.extend_from_slice(header);
+
+        let mut reader = b;
+        let (msg, raw) = read_preauth_message_with_raw(&mut reader).await.unwrap();
+        assert_eq!(msg, LanMessage::Ping);
+        assert_eq!(raw, expected);
     }
 }

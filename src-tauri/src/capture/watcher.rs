@@ -11,8 +11,8 @@ use std::time::Duration;
 use tauri::Emitter;
 
 use crate::capture::decision::{
-    decide_capture, is_unchanged_since_last_capture, AppendState, CaptureCursor, CaptureDecision,
-    CaptureSample,
+    decide_capture, idle_clipboard_marker, is_unchanged_since_last_capture, AppendState,
+    CaptureCursor, CaptureDecision, CaptureSample,
 };
 use crate::capture::ports::{
     handle_captured, CaptureNotifier, CaptureSink, PeerPusher, PersistOutcome,
@@ -156,7 +156,16 @@ pub(crate) fn spawn_clipboard_watcher(
                 // 捕获域不再直接依赖 lan_sync。
                 handle_captured(item, &sink, &notifier, peers.as_ref());
             }
-            Ok(ClipboardRead::Empty) => {}
+            // 空剪贴板：把稳定的空态序号记进 marker，下一轮走快路径。
+            // 不记录 Occupied——那一刻剪贴板可能正被别的进程写入，记录会让
+            // 随后释放出来的内容被快路径永远跳过（丢失一次捕获）。
+            Ok(ClipboardRead::Empty) => {
+                if let Some(id) = idle_clipboard_marker(before_change_id, clipboard_change_id()) {
+                    if let Ok(mut last) = last_clipboard_change_id.lock() {
+                        *last = Some(id);
+                    }
+                }
+            }
             Ok(ClipboardRead::Occupied) => {}
             Err(error) => {
                 let _ = app.emit(EVENT_CAPTURE_ERROR, error);

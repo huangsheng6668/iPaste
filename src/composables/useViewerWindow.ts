@@ -1,12 +1,13 @@
 import { onMounted, onUnmounted, ref, type ComputedRef, type Ref } from "vue";
 import { t } from "../i18n";
 import { clipViewerStorageKey, ipasteApi } from "../lib/ipasteApi";
+import { parseClipViewerHandoff } from "../lib/clipViewerHandoff";
 import { errorMessage } from "../lib/appError";
 import { isTauri } from "../lib/env";
-import { readStored } from "../platform/storage";
+import { readStored, removeStored } from "../platform/storage";
 import { windowHandle } from "../platform/window";
 import { useWindowDrag } from "./useWindowDrag";
-import type { ClipViewerPayload } from "../types";
+import type { ClipViewerPayload, ClipViewItem } from "../types";
 
 type EditorBridge = {
   hasChanged: ComputedRef<boolean>;
@@ -62,9 +63,13 @@ export function useViewerWindow(editor: EditorBridge, options: ViewerWindowOptio
 
   async function forceCloseWindow() {
     isForceClosing = true;
+    const label = windowLabel.value || (isTauri ? windowHandle().label : "");
+    // 交接条目随窗口销毁一并清理：否则每个打开过的条目都会永久留在
+    // localStorage（旧实现里整份 item 也写进去），配额耗尽后查看器直接失效。
+    if (label) removeStored(clipViewerStorageKey(label));
     if (isTauri) {
       try {
-        await ipasteApi.closeClipViewer(windowLabel.value || windowHandle().label);
+        await ipasteApi.closeClipViewer(label);
       } catch (unknownError) {
         isForceClosing = false;
         options.error.value = errorMessage(unknownError);
@@ -99,7 +104,7 @@ export function useViewerWindow(editor: EditorBridge, options: ViewerWindowOptio
     await forceCloseWindow();
   }
 
-  function loadPayload() {
+  async function loadPayload() {
     const params = new URLSearchParams(window.location.search);
     const label = params.get("label");
     if (!label) {
@@ -108,20 +113,37 @@ export function useViewerWindow(editor: EditorBridge, options: ViewerWindowOptio
     }
     windowLabel.value = label;
 
-    const raw = readStored(clipViewerStorageKey(label));
-    if (!raw) {
+    const handoff = parseClipViewerHandoff(readStored(clipViewerStorageKey(label)));
+    if (!handoff) {
       options.error.value = t("viewer.payloadExpired");
       return;
     }
 
-    try {
-      const next = JSON.parse(raw) as ClipViewerPayload;
-      options.payload.value = next;
-      editor.draftText.value = next.item.text;
-    } catch {
-      options.error.value = t("viewer.payloadInvalid");
+    // Tauri 下交接只带 id：全文按 id 从后端取（大文本不走 localStorage）。
+    // 旧版本遗留或浏览器 dev 的交接内嵌 item，直接使用。
+    let item: ClipViewItem | undefined = handoff.item;
+    if (!item && isTauri) {
+      try {
+        const fetched = await ipasteApi.getClipItem(handoff.itemId, handoff.collection);
+        if (fetched) {
+          item = { ...fetched, collection: handoff.collection } as ClipViewItem;
+        }
+      } catch {
+        // 条目可能在窗口打开后被删除：落到下方统一的「载荷已过期」提示
+      }
+    }
+    if (!item) {
+      options.error.value = t("viewer.payloadExpired");
       return;
     }
+
+    const next: ClipViewerPayload = {
+      label: handoff.label,
+      originalClipId: handoff.originalClipId,
+      item,
+    };
+    options.payload.value = next;
+    editor.draftText.value = item.text;
 
     // 主面板「识别文字」一键入口：打开即自动识别
     if (params.get("auto-recognize") === "1" && options.isImage.value) {

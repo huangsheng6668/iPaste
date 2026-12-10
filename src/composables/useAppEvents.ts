@@ -11,7 +11,6 @@ import type { useIpasteStore } from "../stores/ipasteStore";
 import type {
   AppendCopyChangedEvent,
   AutomationRunFinishedEvent,
-  AutomationRunOutputEvent,
   AutomationRunStartedEvent,
   CapturedEvent,
   ClipUpdatedEvent,
@@ -28,7 +27,7 @@ type IpasteStore = ReturnType<typeof useIpasteStore>;
 /**
  * 主窗口的全局事件接线（原 ipasteStore.bindEvents + store 底部的 automation 事件块）。
  * 搬家逻辑零改动：数据写回仍经 store 的 refs/actions；automation 事件直接操作
- * store 的 automations/runningAutomationLogs/closePanelRequested。
+ * store 的 automations/closePanelRequested。
  */
 export async function useAppEvents(store: IpasteStore): Promise<void> {
   if (!isTauri) return;
@@ -99,20 +98,9 @@ export async function useAppEvents(store: IpasteStore): Promise<void> {
       action.lastRun = { id: runId, status: "running", startedAt, finishedAt: null, exitCode: null, durationMs: null };
     }
   });
-  await subscribe<AutomationRunOutputEvent>(IPASTE_EVENTS.automationRunOutput, (payload) => {
-    const { runId, stream, chunk } = payload;
-    // 原地变更而非整表 spread：此前每个输出 chunk 都复制整个 logs Map，
-    // 并对最长 200KB 的字符串拼接再 slice；chatty 命令（每秒上千 chunk）
-    // 会把这两项放大成主线程可见开销。首次出现才写一次 Map。
-    let logs = automation.runningAutomationLogs[runId];
-    if (!logs) {
-      logs = { stdout: "", stderr: "" };
-      automation.runningAutomationLogs[runId] = logs;
-    }
-    const limit = 200 * 1024;
-    if (stream === "stderr") logs.stderr = (logs.stderr + chunk).slice(-limit);
-    else logs.stdout = (logs.stdout + chunk).slice(-limit);
-  });
+  // 运行输出事件（EVENT_AUTOMATION_RUN_OUTPUT）不在前端累积：详情面板按
+  // runId 从后端读已截断的日志，前端逐 chunk 拼接只会在内存里堆出无界副本
+  //（此前每个 run 最多驻留 400KB 且运行结束后从不清理）。
   await subscribe<AutomationRunFinishedEvent>(IPASTE_EVENTS.automationRunFinished, (payload) => {
     const { automationId, status, exitCode, finishedAt } = payload;
     const action = automation.automations.find((entry) => entry.id === automationId);

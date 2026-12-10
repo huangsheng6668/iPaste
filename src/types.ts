@@ -111,6 +111,21 @@ export type ClipViewerPayload = {
   item: ClipViewItem;
 };
 
+/**
+ * 查看器窗口的 localStorage 交接载荷：Tauri 下只带 id（全文由后端按 id 取，
+ * 避免把大文本整份写进 localStorage 直到配额耗尽）；浏览器 dev 与旧版本遗留
+ * 的交接仍可能携带完整 item。
+ */
+export type ClipViewerHandoff = {
+  label: string;
+  /** 该 collection 下的条目 id（get_clip_item 查询用）。 */
+  itemId: string;
+  /** apply_clip 用的原始 clips 表 id。 */
+  originalClipId: string;
+  collection: "history" | "category";
+  item?: ClipViewItem;
+};
+
 /** 由前端自己 emit（useClipEditor），Rust 不发起。 */
 export type ClipUpdatedEvent = {
   collection: "history" | "category";

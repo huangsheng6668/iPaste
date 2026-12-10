@@ -54,6 +54,22 @@ pub(crate) fn is_unchanged_since_last_capture(
     current_change_id.is_some_and(|id| last_change_id == Some(id))
 }
 
+/// 空剪贴板轮询的收敛判定：读取前后序号一致时返回可记录的 change id。
+///
+/// 背景：删除记录联动清空系统剪贴板会把 marker 归位 None，此后快路径永不命中，
+/// 空剪贴板状态下每一轮（700ms）都要付一次完整读取（含 `Clipboard::new()`）。
+/// 把稳定空态的序号记进 marker，下一轮即可走快路径；序号一旦变化（又有新复制）
+/// 自然回到完整读取。
+///
+/// 只在读取前后一致时记录：读取期间序号变化说明「读到空」的结论可能已被
+/// 新内容取代，记录它会把这批新内容误跳过。
+pub(crate) fn idle_clipboard_marker(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    match (before, after) {
+        (Some(before), Some(after)) if before == after => Some(after),
+        _ => None,
+    }
+}
+
 /// 判定本轮捕获；决定为捕获类（Insert / MergeAppendCopy）时按原实现时机更新光标。
 ///
 /// 光标写入语义与原 `should_capture_clipboard_item` 完全一致：
@@ -291,5 +307,21 @@ mod tests {
             decide_capture(&mut cursor, sample(Some(9), Some(9), "dup", true), append),
             CaptureDecision::AlreadyCaptured
         );
+    }
+
+    /// 空剪贴板轮询收敛：读取前后 change id 一致（稳定的空态）才允许记录 marker，
+    /// 让后续轮询走快路径；读取期间发生变化则不得记录（那一轮读到的「空」可能
+    /// 已被新内容取代）。
+    #[test]
+    fn idle_clipboard_marker_requires_stable_change_id() {
+        assert_eq!(idle_clipboard_marker(Some(7), Some(7)), Some(7));
+        assert_eq!(
+            idle_clipboard_marker(Some(7), Some(8)),
+            None,
+            "读取期间序号变化：不得记录"
+        );
+        assert_eq!(idle_clipboard_marker(None, None), None, "平台无序号：不记录");
+        assert_eq!(idle_clipboard_marker(Some(7), None), None);
+        assert_eq!(idle_clipboard_marker(None, Some(7)), None);
     }
 }

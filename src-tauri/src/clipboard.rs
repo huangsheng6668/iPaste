@@ -27,6 +27,10 @@ const IMAGE_FILE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "
 /// 压缩图在解码时分配超大位图。32k 边长覆盖多屏拼接截图，256MiB 覆盖 8K 位图。
 const IMAGE_MAX_DIMENSION: u32 = 32_768;
 const IMAGE_MAX_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+/// 图片文件读取上限：解码后的位图由 IMAGE_MAX_DIMENSION / IMAGE_MAX_ALLOC_BYTES
+/// 约束，但 `fs::read` 发生在解码之前——复制一个 GB 级文件（或改名成 .png 的
+/// 大文件）会先整份读进内存。64MB 足以覆盖多屏拼接截图的原图。
+const IMAGE_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// LAN 同步等模块读取当前剪贴板的入口（保持 `read_clipboard_item` 私有，
 /// 以免影响 watcher 调用路径）。
@@ -423,8 +427,19 @@ fn image_from_source(source: &str) -> Result<ImageData<'static>, String> {
 }
 
 fn image_from_source_path(path: &Path) -> Result<ImageData<'static>, String> {
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    let bytes = read_image_file_bytes(path, IMAGE_MAX_FILE_BYTES)?;
     image_from_bytes(&bytes)
+}
+
+/// 带字节上限的文件读取：先看 metadata 再读，超限直接拒绝（不把文件读进内存）。
+fn read_image_file_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let len = fs::metadata(path)
+        .map_err(|error| error.to_string())?
+        .len();
+    if len > max_bytes {
+        return Err(format!("图片文件过大（{len} 字节，上限 {max_bytes} 字节）"));
+    }
+    fs::read(path).map_err(|error| error.to_string())
 }
 
 fn image_from_bytes(bytes: &[u8]) -> Result<ImageData<'static>, String> {
@@ -526,5 +541,22 @@ mod tests {
             image_from_bytes(&png).is_err(),
             "超出尺寸上限的图片应被拒绝"
         );
+    }
+
+    /// fs::read 发生在解码限制之前：文件字节数必须先受上限约束，否则复制一个
+    /// 超大文件（或改名的大文件）会直接把整份内容读进内存。
+    #[test]
+    fn image_file_bytes_are_rejected_over_limit_before_reading() {
+        let path = std::env::temp_dir().join(format!(
+            "ipaste-image-limit-{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![7u8; 4096]).unwrap();
+
+        let error = read_image_file_bytes(&path, 1024).unwrap_err();
+        assert!(error.contains("过大"), "got: {error}");
+        assert_eq!(read_image_file_bytes(&path, 4096).unwrap().len(), 4096);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

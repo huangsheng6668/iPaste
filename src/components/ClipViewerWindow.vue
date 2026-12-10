@@ -96,7 +96,7 @@ const displayTime = computed(() => {
 });
 
 onMounted(async () => {
-  loadPayload();
+  void loadPayload();
   void appStore.load().catch(() => undefined);
   document.addEventListener("keydown", handleViewerKeydown, true);
   window.addEventListener("resize", handleViewerResize);

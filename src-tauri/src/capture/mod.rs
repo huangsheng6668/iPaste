@@ -34,6 +34,10 @@ use crate::window::{
 const PANEL_HIDE_SETTLE_MS: u64 = 120;
 /// 冻结帧显示文件目录（$APPDATA 下）；会话结束整目录删除。
 const OVERLAY_FRAME_DIR: &str = "ocr-overlay";
+/// 截图会话闲置上限：冻结帧是每屏整帧 RGBA（双 4K 约 66MB），会话只在提交/
+/// 取消/失败时释放。用户按了快捷键后离开（或遮罩窗失焦后无人操作）时，
+/// 超时自动收尾，避免整帧长期钉在内存里、遮罩窗一直盖在屏幕上。
+const SCREENSHOT_SESSION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) struct CaptureSession {
     pub(crate) overlay_labels: Vec<String>,
@@ -43,6 +47,8 @@ pub(crate) struct CaptureSession {
     /// 触发时枚举的显示器拓扑：提交时按同一索引取 scale_factor——中途增删
     /// 显示器不能让索引错位到另一块屏（rect 的逻辑→物理换算会失真）。
     pub(crate) monitors: Vec<tauri::Monitor>,
+    /// 会话代次：超时看门狗凭它判断会话是否已被提交/取消（代次不同即不再收尾）。
+    pub(crate) token: u64,
 }
 
 /// 冻结帧显示目录：先清空（吞掉崩溃残留）再重建。
@@ -214,6 +220,7 @@ pub(crate) fn start_screenshot_ocr(app: &tauri::AppHandle) -> Result<(), String>
         .map(|window| window.is_visible().unwrap_or(false))
         .unwrap_or(false);
 
+    let session_token = state.ocr.next_session_token();
     {
         let mut session = state
             .ocr
@@ -229,6 +236,7 @@ pub(crate) fn start_screenshot_ocr(app: &tauri::AppHandle) -> Result<(), String>
             main_was_visible,
             frozen_frames: Vec::new(),
             monitors: Vec::new(),
+            token: session_token,
         });
     }
 
@@ -314,6 +322,7 @@ pub(crate) fn start_screenshot_ocr(app: &tauri::AppHandle) -> Result<(), String>
         // 拓扑存会话：提交时复用同一份（增删屏不错位），也顺带省掉提交时
         // 的二次枚举。
         monitors: monitors.clone(),
+        token: session_token,
     });
 
     if let Err(error) = overlay::show_overlay_windows(app, &labels, &monitors) {
@@ -321,7 +330,35 @@ pub(crate) fn start_screenshot_ocr(app: &tauri::AppHandle) -> Result<(), String>
         return Err(error);
     }
 
+    spawn_session_timeout(
+        app.clone(),
+        state.ocr.capture_session.clone(),
+        session_token,
+    );
+
     Ok(())
+}
+
+/// 会话闲置超时看门狗：到点后仅在「当前会话仍是本代次」时收尾（提交/取消
+/// 已结束的会话代次不同或被清空，不会再被这里清理）。
+fn spawn_session_timeout(
+    app: tauri::AppHandle,
+    session: Arc<Mutex<Option<CaptureSession>>>,
+    token: u64,
+) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(SCREENSHOT_SESSION_TIMEOUT).await;
+        let still_current = session
+            .lock()
+            .ok()
+            .and_then(|session| session.as_ref().map(|session| session.token))
+            .is_some_and(|current| current == token);
+        if !still_current {
+            return;
+        }
+        eprintln!("[ipaste] 截图会话闲置超时（{}s），自动结束", SCREENSHOT_SESSION_TIMEOUT.as_secs());
+        end_session(&app, &session, true);
+    });
 }
 
 pub(crate) fn cancel_screenshot_ocr(app: &tauri::AppHandle) -> Result<(), String> {

@@ -178,6 +178,7 @@ pub fn run() {
         )
         .invoke_handler(tauri::generate_handler![
             commands::clips::get_snapshot,
+            commands::clips::get_clip_item,
             commands::clips::list_clips,
             commands::clips::search_with_fallback,
             commands::clips::delete_clip,
@@ -354,10 +355,7 @@ pub fn run() {
                     #[cfg(target_os = "macos")]
                     main_panel_state: Arc::new(Mutex::new(None)),
                 },
-                ocr: crate::state::OcrRuntime {
-                    capture_session: Arc::new(Mutex::new(None)),
-                    ocr_result_payloads: Arc::new(Mutex::new(std::collections::HashMap::new())),
-                },
+                ocr: crate::state::OcrRuntime::default(),
             };
 
             // 跨设备同步：加载设备身份 → 起 iroh endpoint（中继：自定义优先，否则

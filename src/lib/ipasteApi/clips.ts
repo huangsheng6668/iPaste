@@ -6,8 +6,9 @@ import type {
   ClipItem,
   ClipPage,
   ClipTypeFilter,
+  ClipUpdate,
   ClipViewItem,
-  ClipViewerPayload,
+  ClipViewerHandoff,
   SearchResult,
 } from "../../types";
 import { clipMatchesSearch, clipMatchesTypeFilter } from "../clipSearch";
@@ -28,6 +29,13 @@ function mockTypeCounts(searchSource: ClipItem[]) {
 export const clipsApi = {
   snapshot() {
     return call<AppSnapshot>("get_snapshot", undefined, mockSnapshot);
+  },
+  /** 放大预览窗按 id 取单条（Tauri 下窗口交接只带 id，见 openClipViewer）。 */
+  getClipItem(id: string, collection: "history" | "category") {
+    const fallback = collection === "history"
+      ? mockClips.find((item) => item.id === id)
+      : mockCategoryItems.find((item) => item.id === id);
+    return call<ClipUpdate | undefined>("get_clip_item", { id, collection }, fallback as ClipUpdate | undefined);
   },
   listClips(offset = 0, limit = 20, search = "", typeFilter: ClipTypeFilter = "all") {
     const query = search.trim().toLowerCase();
@@ -131,8 +139,17 @@ export const clipsApi = {
   },
   openClipViewer(item: ClipViewItem, originalClipId: string, autoRecognize = false) {
     const label = `clip-viewer-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
-    const payload: ClipViewerPayload = { label, originalClipId, item };
-    writeStored(clipViewerStorageKey(label), JSON.stringify(payload));
+    // Tauri 下交接只带 id：全文由 get_clip_item 取，避免把大文本整份写进
+    // localStorage——配额耗尽后写入会被静默吞掉，查看器只能显示「载荷已过期」。
+    // 浏览器 dev 没有后端可查，仍把 item 一并带上（窗口按同格式解析）。
+    const handoff: ClipViewerHandoff = {
+      label,
+      itemId: item.id,
+      originalClipId,
+      collection: item.collection,
+      item: isTauri ? undefined : item,
+    };
+    writeStored(clipViewerStorageKey(label), JSON.stringify(handoff));
 
     const recognizeParam = autoRecognize ? "&auto-recognize=1" : "";
     if (!isTauri) {

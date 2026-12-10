@@ -30,6 +30,31 @@ pub(crate) async fn get_snapshot(
     .map_err(|error| AppError::internal(format!("快照任务失败：{error}")))?
 }
 
+/// 放大预览窗口按 id 取单条内容（Tauri 下窗口交接只带 id，全文由这里取）：
+/// 避免把整段文本写进浏览器 localStorage——大文本会提前耗尽配额，让查看器
+/// 只能显示「载荷已过期」。collection 区分历史条目与分类快照条目。
+#[tauri::command]
+pub(crate) async fn get_clip_item(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    collection: String,
+) -> Result<ClipUpdate, AppError> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = store.connect()?;
+        match collection.as_str() {
+            "history" => store.get_clip_with_conn(&conn, &id).map(ClipUpdate::Clip),
+            "category" => store
+                .get_category_item_with_conn(&conn, &id)
+                .map(ClipUpdate::CategoryItem),
+            _ => Err("未知条目来源".to_string()),
+        }
+        .map_err(AppError::from)
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("条目查询任务失败：{error}")))?
+}
+
 #[tauri::command]
 pub(crate) async fn list_clips(
     state: tauri::State<'_, AppState>,

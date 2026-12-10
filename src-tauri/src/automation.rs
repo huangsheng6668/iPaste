@@ -27,6 +27,49 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const LOG_FLUSH_LINES: usize = 16;
 const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 
+/// 事件输出（EVENT_AUTOMATION_RUN_OUTPUT）的合并缓冲：chatty 命令逐行 emit
+/// 会把 IPC/JSON 序列化放大到每秒上千次。与 DB 落盘共用同一组阈值，静默期由
+/// 调用方按 `LOG_FLUSH_INTERVAL` 触发 `flush`（稀疏输出最多延迟一个窗口可见）。
+struct OutputBatch {
+    buffer: String,
+    lines: usize,
+}
+
+impl OutputBatch {
+    fn new() -> Self {
+        Self {
+            buffer: String::new(),
+            lines: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    /// 追加一行；攒够行数阈值时整批返回。
+    fn push(&mut self, chunk: &str) -> Option<String> {
+        if self.buffer.is_empty() {
+            self.buffer = String::with_capacity(8 * 1024);
+        }
+        self.buffer.push_str(chunk);
+        self.lines += 1;
+        if self.lines >= LOG_FLUSH_LINES {
+            return self.flush();
+        }
+        None
+    }
+
+    /// 取走当前批次（空缓冲返回 None，重复调用无副作用）。
+    fn flush(&mut self) -> Option<String> {
+        if self.buffer.is_empty() {
+            return None;
+        }
+        self.lines = 0;
+        Some(std::mem::take(&mut self.buffer))
+    }
+}
+
 pub(crate) fn command_program() -> (&'static str, Vec<String>) {
     #[cfg(target_os = "windows")]
     {
@@ -435,34 +478,74 @@ async fn drain_stream<R>(
     let mut pending = String::new();
     let mut pending_lines = 0usize;
     let mut last_flush = std::time::Instant::now();
+    let mut emit_batch = OutputBatch::new();
 
-    while let Ok(Some(line)) = lines.next_line().await {
-        let chunk = format!("{line}\n");
-        // 前端输出保持逐行实时；批量只作用于 DB 落盘。
-        let _ = app.emit(
-            EVENT_AUTOMATION_RUN_OUTPUT,
-            serde_json::json!({
-                "runId": run_id,
-                "automationId": automation_id,
-                "stream": stream,
-                "chunk": chunk,
-            }),
-        );
-        if conn.is_none() {
-            continue;
-        }
-        pending.push_str(&chunk);
-        pending_lines += 1;
-        // 攒够行数或距上次落盘够久就 flush：逐行落盘时每行都要全量读改
-        // 整段日志（O(n^2)），批量后写库次数降一个量级。
-        if pending_lines >= LOG_FLUSH_LINES || last_flush.elapsed() >= LOG_FLUSH_INTERVAL {
-            flush_pending(conn.as_ref(), &store, &run_id, stream, &mut pending);
-            pending_lines = 0;
-            last_flush = std::time::Instant::now();
+    loop {
+        // 有攒批内容时给下一行加超时：静默期到点就把已攒的 emit/落库一次，
+        // 稀疏输出最多延迟 LOG_FLUSH_INTERVAL 可见，而不是一直攒到下一行。
+        let read = if emit_batch.is_empty() && pending.is_empty() {
+            Some(lines.next_line().await)
+        } else {
+            tokio::time::timeout(LOG_FLUSH_INTERVAL, lines.next_line())
+                .await
+                .ok()
+        };
+
+        match read {
+            Some(Ok(Some(line))) => {
+                let chunk = format!("{line}\n");
+                if let Some(batch) = emit_batch.push(&chunk) {
+                    emit_run_output(&app, &run_id, &automation_id, stream, batch);
+                }
+                if conn.is_none() {
+                    continue;
+                }
+                pending.push_str(&chunk);
+                pending_lines += 1;
+                // 攒够行数或距上次落盘够久就 flush：逐行落盘时每行都要全量读改
+                // 整段日志（O(n^2)），批量后写库次数降一个量级。
+                if pending_lines >= LOG_FLUSH_LINES || last_flush.elapsed() >= LOG_FLUSH_INTERVAL {
+                    flush_pending(conn.as_ref(), &store, &run_id, stream, &mut pending);
+                    pending_lines = 0;
+                    last_flush = std::time::Instant::now();
+                }
+            }
+            Some(Ok(None)) | Some(Err(_)) => break,
+            // 静默超时：把事件与 DB 缓冲一起落地
+            None => {
+                if let Some(batch) = emit_batch.flush() {
+                    emit_run_output(&app, &run_id, &automation_id, stream, batch);
+                }
+                flush_pending(conn.as_ref(), &store, &run_id, stream, &mut pending);
+                pending_lines = 0;
+                last_flush = std::time::Instant::now();
+            }
         }
     }
     // 流结束把残余一次写完。
+    if let Some(batch) = emit_batch.flush() {
+        emit_run_output(&app, &run_id, &automation_id, stream, batch);
+    }
     flush_pending(conn.as_ref(), &store, &run_id, stream, &mut pending);
+}
+
+/// 输出事件出口（合并后的整批文本作为一个 chunk）。
+fn emit_run_output(
+    app: &tauri::AppHandle,
+    run_id: &str,
+    automation_id: &str,
+    stream: &str,
+    chunk: String,
+) {
+    let _ = app.emit(
+        EVENT_AUTOMATION_RUN_OUTPUT,
+        serde_json::json!({
+            "runId": run_id,
+            "automationId": automation_id,
+            "stream": stream,
+            "chunk": chunk,
+        }),
+    );
 }
 
 /// 把攒批的输出一次性追加进运行记录。无连接可写时静默丢弃（前端已实时收到，
@@ -492,6 +575,33 @@ mod tests {
         let (program, args) = command_program();
         assert!(!program.is_empty());
         assert!(args.iter().any(|a| a == "-Command" || a == "-lc"));
+    }
+
+    /// 输出事件按行数阈值合并：未达阈值不 emit，达到阈值时整批返回并清空。
+    #[test]
+    fn output_batch_flushes_at_line_threshold() {
+        let mut batch = OutputBatch::new();
+        for index in 0..(LOG_FLUSH_LINES - 1) {
+            let flushed = batch.push(&format!("line-{index}\n"));
+            assert!(flushed.is_none(), "未达阈值不应 emit（index {index}）");
+        }
+        let flushed = batch.push("last\n").expect("达到阈值应整批 emit");
+        assert!(flushed.starts_with("line-0\n"));
+        assert!(flushed.ends_with("last\n"));
+        assert_eq!(flushed.matches('\n').count(), LOG_FLUSH_LINES);
+        assert!(batch.is_empty(), "flush 后缓冲必须清空");
+    }
+
+    /// 静默期由调用方按时间 flush：残余内容一次性返回，重复 flush 无副作用。
+    #[test]
+    fn output_batch_flush_returns_remaining_once() {
+        let mut batch = OutputBatch::new();
+        assert!(batch.flush().is_none(), "空缓冲 flush 不产出事件");
+        assert!(batch.push("only-line\n").is_none());
+        assert_eq!(batch.flush().as_deref(), Some("only-line\n"));
+        assert!(batch.flush().is_none(), "重复 flush 不得重复 emit");
+        assert!(batch.push("next\n").is_none());
+        assert_eq!(batch.flush().as_deref(), Some("next\n"), "flush 后重新攒批");
     }
 
     #[test]

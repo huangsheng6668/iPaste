@@ -37,7 +37,9 @@ use crate::events::{
 };
 use crate::lan_sync::autopush::RecentReceived;
 use crate::lan_sync::discovery::Discovery;
-use crate::lan_sync::frame::{read_message_with_raw, FrameReader, FrameWriter, PrefixedFrame};
+use crate::lan_sync::frame::{
+    read_preauth_message_with_raw, FrameReader, FrameWriter, PrefixedFrame,
+};
 use crate::lan_sync::pair_guard::{PairGuard, GLOBAL_KEY};
 use crate::lan_sync::protocol::{
     LanMessage, PairRejectReason, IPASTE_ALPN, LAN_MAX_PAYLOAD, LAN_PROTOCOL_VERSION,
@@ -63,6 +65,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// 陌生连接预认证（accept_bi + 首帧 PairRequest）的限时：迟迟不发首帧的
 /// 连接到期静默关闭，防 slow-loris 式无限挂住配对任务（任务堆积）。
 const STRANGER_PREAUTH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 同时在途的预认证连接上限：每个入站连接在通过信任/准入检查之前都要先读
+/// 首帧（占用任务与缓冲）。没有上限时，任何能完成 QUIC 握手的对端都能靠
+/// 大量并发连接把任务数与内存推高。32 对「几台配对设备 + 偶发陌生人」足够。
+const MAX_PREAUTH_CONNECTIONS: usize = 32;
 
 /// host 侧等待用户确认配对的限时：超时按拒绝处理（回 PairReject{Declined}），
 /// 防陌生人持有效票据把确认弹窗永久钉死；正常用户 120s 足够操作。
@@ -118,6 +125,8 @@ struct Inner {
     append_state: Arc<Mutex<AppendCopyState>>,
     /// 入站接受循环任务句柄（shutdown 时 abort）。
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// 预认证并发闸门：在途连接数上限（见 MAX_PREAUTH_CONNECTIONS）。
+    inbound_permits: Arc<tokio::sync::Semaphore>,
     /// links 条目代次计数：会话结束时只清理仍属于自己的登记（防误删新会话）。
     gen: AtomicU64,
 }
@@ -219,6 +228,7 @@ impl DeviceLinkRegistry {
                 relay_disabled,
                 append_state,
                 accept_task: Mutex::new(None),
+                inbound_permits: Arc::new(tokio::sync::Semaphore::new(MAX_PREAUTH_CONNECTIONS)),
                 gen: AtomicU64::new(1),
             }),
         });
@@ -409,16 +419,25 @@ impl DeviceLinkRegistry {
     async fn handle_inbound(self: Arc<Self>, conn: Connection) {
         let remote = conn.remote_id();
         let node_hex = hex_encode_32(remote.as_bytes());
+        // 预认证并发闸门：名额满时直接关闭连接，不排队——排队会让「慢连接」
+        // 把任务与缓冲一直留在内存里，正是要防的放大面。
+        let Ok(permit) = self.inner.inbound_permits.clone().try_acquire_owned() else {
+            conn.close(VarInt::from_u32(0), b"preauth-busy");
+            return;
+        };
         // 预认证读取限时（slow-loris 防护）：accept_bi 与首帧读取合计 60s 内不
-        // 完成即静默关闭，任务不无限堆积。首帧的线格式字节一并保留（回放用）。
+        // 完成即静默关闭，任务不无限堆积。首帧用预认证专用 reader：header 上限
+        // 16KB 且拒绝携带 payload 的帧（见 frame.rs），避免准入前被诱导分配大缓冲。
         let first = tokio::time::timeout(STRANGER_PREAUTH_TIMEOUT, async {
             let (send, mut recv) = conn.accept_bi().await.ok()?;
-            let (msg, raw) = read_message_with_raw(&mut recv).await.ok()?;
+            let (msg, raw) = read_preauth_message_with_raw(&mut recv).await.ok()?;
             Some((send, recv, msg, raw))
         })
         .await
         .ok()
         .flatten();
+        // 首帧已拿到（或失败）：后续无论是配对门还是会话，都不再占用预认证名额。
+        drop(permit);
         let Some((send, recv, msg, raw)) = first else {
             conn.close(VarInt::from_u32(0), b"pair-preauth-timeout");
             return; // 静默拒绝：超时/坏帧/连接死亡
