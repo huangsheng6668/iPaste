@@ -465,6 +465,97 @@ pub(crate) struct ImageOcrWord {
     pub(crate) word_index: i64,
 }
 
+/// 二维码内容分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub(crate) enum QrPayloadKind {
+    #[serde(rename = "url")]
+    Url,
+    #[serde(rename = "otherScheme")]
+    OtherScheme,
+    #[serde(rename = "wifi")]
+    Wifi,
+    #[serde(rename = "vCard")]
+    VCard,
+    #[serde(rename = "text")]
+    Text,
+}
+
+/// 二维码 URL 风险标记（用于打开前确认弹窗的警示提示）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub(crate) enum QrSecurityWarning {
+    #[serde(rename = "insecureHttp")]
+    InsecureHttp,
+    #[serde(rename = "executableDownload")]
+    ExecutableDownload,
+    #[serde(rename = "ipHost")]
+    IpHost,
+    #[serde(rename = "punycodeHost")]
+    PunycodeHost,
+    #[serde(rename = "userInfoInUrl")]
+    UserInfoInUrl,
+    #[serde(rename = "shortenerDomain")]
+    ShortenerDomain,
+    #[serde(rename = "nonStandardPort")]
+    NonStandardPort,
+}
+
+/// 二维码在原图中的归一化外接框（相对图片宽高，取值 0.0–1.0）。
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub(crate) struct QrBounds {
+    pub(crate) left: f64,
+    pub(crate) top: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+}
+
+/// 解析后的 http/https 链接信息与安全标记。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub(crate) struct QrUrlInfo {
+    pub(crate) normalized_url: String,
+    pub(crate) scheme: String,
+    pub(crate) host: String,
+    pub(crate) file_name: Option<String>,
+    pub(crate) warnings: Vec<QrSecurityWarning>,
+}
+
+/// 解析后的 Wi-Fi 二维码字段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub(crate) struct QrWifiInfo {
+    pub(crate) ssid: String,
+    pub(crate) security: Option<String>,
+    pub(crate) password: Option<String>,
+}
+
+/// 单条识别出的二维码结果。
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub(crate) struct QrCodeItem {
+    pub(crate) raw_text: String,
+    pub(crate) kind: QrPayloadKind,
+    pub(crate) url_info: Option<QrUrlInfo>,
+    pub(crate) wifi_info: Option<QrWifiInfo>,
+    pub(crate) bounds: Option<QrBounds>,
+}
+
+/// 单张图片的二维码识别结果。
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub(crate) struct ImageQrResult {
+    pub(crate) codes: Vec<QrCodeItem>,
+    #[ts(type = "number")]
+    pub(crate) duration_ms: u64,
+}
+
 /// 截图 OCR：遮罩窗提交的框选区域（显示器内 CSS 逻辑像素，方向无关归一化前）。
 #[derive(Debug, Clone, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

@@ -10,19 +10,23 @@ import {
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { useImageViewer } from "../composables/useImageViewer";
 import { useImageOcr } from "../composables/useImageOcr";
+import { useImageQr } from "../composables/useImageQr";
 import { useClipEditor, type ClipEditorHandle } from "../composables/useClipEditor";
 import { useViewerWindow } from "../composables/useViewerWindow";
 import ViewerToolbar from "./viewer/ViewerToolbar.vue";
 import ViewerOcrPanel from "./viewer/ViewerOcrPanel.vue";
 import ViewerStage from "./viewer/ViewerStage.vue";
+import QrCodesPanel from "./qr/QrCodesPanel.vue";
+import QrOpenConfirmModal from "./qr/QrOpenConfirmModal.vue";
 import { clipImageSrc } from "../lib/clipMedia";
 import { isEditableTarget } from "../lib/dom";
 import { t } from "../i18n";
 import { ipasteApi } from "../lib/ipasteApi";
+import { useCategoryStore } from "../stores/categoryStore";
 import { useIpasteStore } from "../stores/ipasteStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import { typeLabel } from "../lib/format";
-import type { ClipViewerPayload } from "../types";
+import type { ClipViewerPayload, QrCodeItem } from "../types";
 
 const payload = ref<ClipViewerPayload | null>(null);
 const error = ref<string | null>(null);
@@ -62,7 +66,27 @@ const {
 // 独立窗口不走 App.vue 的 store.load（见 App.vue 早退分支），OCR 面板的
 // 引擎切换需读取当前引擎与云 OCR 配置状态
 const appStore = useIpasteStore(); // 窗口快照自举（load）
+const categoryStore = useCategoryStore();
 const settings = useSettingsStore();
+const imageQr = useImageQr();
+const {
+  qrCodes, hasQrCodes, pendingOpenCode, copiedKey: qrCopiedKey, isSavingToCategory,
+  resetQr, scanQr, copyQrCode, copyWifiPassword, requestOpenQrUrl,
+  cancelOpenQrUrl, confirmOpenQrUrl, saveQrCodeToCategory, createCategoryWithQrCode,
+} = imageQr;
+const isQrPanelOpen = ref(true);
+const activeQrIndex = ref<number | null>(0);
+const qrBounds = computed(() =>
+  qrCodes.value.map((code) => code.bounds ?? { left: 0, top: 0, width: 0, height: 0 }),
+);
+
+function toggleQrPanel() {
+  isQrPanelOpen.value = !isQrPanelOpen.value;
+}
+
+function handleCreateCategoryWithQr(code: QrCodeItem) {
+  void createCategoryWithQrCode(t("category.newCategory"), code);
+}
 // isPinned 的 ref 由下方 useViewerWindow 持有（其 hasChanged 依赖编辑器，只能后建），
 // 经 computed 延迟取值，编辑器选项构造时即为最终形态
 const editor = useClipEditor(item, {
@@ -111,6 +135,12 @@ onUnmounted(() => {
 watch(imageSrc, () => {
   resetImageViewState();
   resetOcrState();
+  resetQr();
+  activeQrIndex.value = 0;
+  isQrPanelOpen.value = true;
+  if (isImage.value && item.value?.text) {
+    void scanQr(item.value.text);
+  }
 });
 
 // ViewerStage 把舞台 DOM 经 defineExpose 暴露出来；命中测试与选区定位都依赖
@@ -126,6 +156,21 @@ watch(
 
 
 function handleViewerKeydown(event: KeyboardEvent) {
+  // 确认弹窗打开期间：Esc 只取消弹窗，其余查看器快捷键一律屏蔽
+  if (pendingOpenCode.value) {
+    if (
+      event.key === "Escape"
+      && !event.metaKey
+      && !event.ctrlKey
+      && !event.altKey
+      && !event.shiftKey
+    ) {
+      event.preventDefault();
+      cancelOpenQrUrl();
+    }
+    return;
+  }
+
   if (
     isImage.value
     && event.key.toLowerCase() === "c"
@@ -205,12 +250,15 @@ function handleViewerResize() {
       :has-changed="hasChanged"
       :is-recognizing-image="isRecognizingImage"
       :is-ocr-result-active="Boolean(imageOcrResult)"
+      :qr-count="qrCodes.length"
+      :is-qr-panel-open="isQrPanelOpen"
       @toggle-pin="togglePinned"
       @drag="startWindowDrag"
       @zoom-out="zoomImageOut"
       @zoom-in="zoomImageIn"
       @actual-size="showImageActualSize"
       @rotate="rotateImageClockwise"
+      @toggle-qr="toggleQrPanel"
       @recognize-text="recognizeImageText"
       @reset-draft="resetDraft"
       @apply-changes="applyChanges"
@@ -245,6 +293,8 @@ function handleViewerResize() {
           :words="imageOcrWords"
           :selected-word-indexes="selectedImageOcrWordIndexes"
           :highlights="imageOcrSelectionHighlights"
+          :qr-bounds="qrBounds"
+          :active-qr-index="activeQrIndex"
           @wheel="handleImageWheel"
           @pointer-down="startImagePan"
           @pointer-move="moveImagePan"
@@ -276,6 +326,27 @@ function handleViewerResize() {
             @paste-text="pasteImageOcrText"
             @clear-selection="clearImageTextSelection"
           />
+          <div
+            v-if="hasQrCodes && isQrPanelOpen"
+            class="viewer-image-qr-panel"
+            :class="{ 'viewer-image-qr-panel-with-ocr': showImageOcrPanel && !isImageOcrPanelCollapsed }"
+            @pointerdown.stop
+            @wheel.stop
+          >
+            <QrCodesPanel
+              :codes="qrCodes"
+              :categories="categoryStore.categories"
+              :copied-key="qrCopiedKey"
+              :active-index="activeQrIndex"
+              :is-saving-to-category="isSavingToCategory"
+              @select="activeQrIndex = $event"
+              @copy="copyQrCode"
+              @copy-password="copyWifiPassword"
+              @open="requestOpenQrUrl"
+              @save-to-category="saveQrCodeToCategory"
+              @create-category="handleCreateCategoryWithQr"
+            />
+          </div>
         </ViewerStage>
       </template>
 
@@ -378,5 +449,10 @@ function handleViewerResize() {
         </div>
       </section>
     </div>
+    <QrOpenConfirmModal
+      :code="pendingOpenCode"
+      @confirm="confirmOpenQrUrl"
+      @cancel="cancelOpenQrUrl"
+    />
   </main>
 </template>

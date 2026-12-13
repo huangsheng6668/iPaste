@@ -286,6 +286,23 @@
   letter-spacing: -0.01em;
 }
 
+/* 二维码角标：青绿色轻量标识，仅图片检测到二维码时呈现。 */
+.clip-mini-card-qr-badge {
+  display: inline-flex;
+  height: 1rem;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--r-xs);
+  background: var(--accent-soft);
+  padding: 0 4px;
+  color: var(--accent-strong);
+  font-size: var(--text-2xs);
+  font-weight: var(--fw-semibold);
+  line-height: 1;
+  white-space: nowrap;
+}
+
 /* 分类标签中性化：分类色只作为 6px 圆点，不作文字色或整行底色。 */
 .clip-mini-card-tag {
   display: inline-flex;

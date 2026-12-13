@@ -3,8 +3,8 @@ import { t } from "../../i18n";
 import type { OcrLine, OcrSelectableWord } from "../../lib/ocr/textLayout";
 import { ref } from "vue";
 
-// 查看器图片舞台：图片框、OCR 文本层（行/高亮/可选词）、识别扫描蒙层。
-// OCR 面板经默认插槽注入（宿主保留其全部 props，避免透传十几个 prop）。
+// 查看器图片舞台：图片框、二维码高亮层、OCR 文本层（行/高亮/可选词）、识别扫描蒙层。
+// OCR 与二维码浮层经默认插槽注入（宿主保留其全部 props，避免透传十几个 prop）。
 // stageElement 以 prop 形式接收宿主的 ref 并直接绑定到根节点：命中测试与
 // 选区定位都依赖真实 DOM 元素，ref 必须在宿主侧仍指向该元素。
 defineProps<{
@@ -19,6 +19,8 @@ defineProps<{
   words: OcrSelectableWord[];
   selectedWordIndexes: Set<number>;
   highlights: ReadonlyArray<{ key: string; left: number; top: number; width: number; height: number }>;
+  qrBounds: ReadonlyArray<{ left: number; top: number; width: number; height: number }>;
+  activeQrIndex: number | null;
 }>();
 
 const emit = defineEmits<{
@@ -69,6 +71,26 @@ defineExpose({ stageElement });
         :alt="t('common.imagePreviewAlt')"
         @load="emit('imageLoad', $event)"
       >
+      <div
+        v-if="qrBounds.length"
+        class="viewer-image-qr-layer"
+        :style="ocrTextLayerStyle"
+        aria-hidden="true"
+      >
+        <span
+          v-for="(box, index) in qrBounds"
+          v-show="box.width > 0 && box.height > 0"
+          :key="`${index}-${box.left}-${box.top}`"
+          class="viewer-image-qr-box"
+          :class="{ 'viewer-image-qr-box-active': activeQrIndex === index }"
+          :style="{
+            left: `${box.left * 100}%`,
+            top: `${box.top * 100}%`,
+            width: `${box.width * 100}%`,
+            height: `${box.height * 100}%`,
+          }"
+        />
+      </div>
       <div
         v-if="lines.length"
         class="viewer-image-ocr-layer"

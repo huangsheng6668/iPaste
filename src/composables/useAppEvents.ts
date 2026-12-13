@@ -13,6 +13,7 @@ import type {
   AutomationRunFinishedEvent,
   AutomationRunStartedEvent,
   CapturedEvent,
+  ClipQrDetected,
   ClipUpdatedEvent,
   ListeningChangedEvent,
   SettingsChangedEvent,
@@ -45,6 +46,12 @@ export async function useAppEvents(store: IpasteStore): Promise<void> {
   await subscribe<CapturedEvent>(IPASTE_EVENTS.clipboardCaptured, (payload) => {
     if (!panelVisible) return;
     store.applyCaptured(payload);
+  });
+
+  // 二维码摘要仅驻留内存、不随 store.load() 重载，面板隐藏期间捕获的图片同样需要写入，
+  // 否则用户呼出面板时看不到后台扫描产生的卡片角标。
+  await subscribe<ClipQrDetected>(IPASTE_EVENTS.clipQrDetected, (payload) => {
+    store.applyClipQrDetected(payload);
   });
 
   await subscribe<ListeningChangedEvent>(IPASTE_EVENTS.listeningChanged, (payload) => {

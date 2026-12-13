@@ -207,6 +207,28 @@ function buildMockCategoryItem(clip: ClipItem, categoryId: string): CategoryItem
   };
 }
 
+/** 浏览器模式 add_text_to_category / create_category_with_text 的回落条目。 */
+function buildMockTextCategoryItem(categoryId: string, text: string, displayName?: string | null): CategoryItem {
+  const timestamp = new Date().toISOString();
+  const normalized = text.trim();
+  const clipType: CategoryItem["clipType"] = /^https?:\/\//i.test(normalized) ? "link" : "text";
+  return {
+    id: crypto.randomUUID(),
+    categoryId,
+    clipSnapshotId: crypto.randomUUID(),
+    clipType,
+    contentHash: `mock-text-${normalized}`,
+    displayName: displayName?.trim() ? displayName.trim() : null,
+    previewText: normalized.replace(/\s+/g, " ").slice(0, 180),
+    text: normalized,
+    sortOrder: 0,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    syncState: "local",
+    isPinned: false,
+  };
+}
+
 /** 浏览器模式 install_ocr_assets 完成态回落。 */
 function buildInstalledPaddleStatus(): OcrInstallStatus {
   return {
@@ -246,6 +268,7 @@ export {
   buildInstalledPaddleStatus,
   buildMockCategory,
   buildMockCategoryItem,
+  buildMockTextCategoryItem,
   buildMockImageOcrResult,
   mockCategories,
   mockCategoryItems,

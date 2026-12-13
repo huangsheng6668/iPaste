@@ -4,6 +4,7 @@ import {
   Maximize2,
   Pin,
   PinOff,
+  QrCode,
   RotateCw,
   RotateCcw,
   Save,
@@ -31,6 +32,8 @@ defineProps<{
   hasChanged: boolean;
   isRecognizingImage: boolean;
   isOcrResultActive: boolean;
+  qrCount: number;
+  isQrPanelOpen: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -41,6 +44,7 @@ const emit = defineEmits<{
   zoomIn: [];
   actualSize: [];
   rotate: [];
+  toggleQr: [];
   recognizeText: [];
   resetDraft: [];
   applyChanges: [];
@@ -137,6 +141,23 @@ const emit = defineEmits<{
         @click="emit('actualSize')"
       >
         {{ imageZoomLabel }}
+      </button>
+      <button
+        v-if="qrCount > 0"
+        type="button"
+        class="viewer-icon-button viewer-qr-toggle-button"
+        :class="{ 'viewer-icon-button-active': isQrPanelOpen }"
+        :aria-label="t('qr.badgeTooltip', { count: qrCount })"
+        :data-tooltip="t('qr.badgeTooltip', { count: qrCount })"
+        @click="emit('toggleQr')"
+      >
+        <QrCode class="size-4" />
+        <span
+          v-if="qrCount > 1"
+          class="viewer-qr-count-badge"
+        >
+          {{ qrCount }}
+        </span>
       </button>
       <button
         type="button"

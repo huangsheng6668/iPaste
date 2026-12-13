@@ -7,7 +7,9 @@
 .clip-context-menu {
   position: fixed;
   z-index: 60;
-  width: 10.5rem;
+  min-width: 10.5rem;
+  width: max-content;
+  max-width: 16rem;
   overflow: visible;
   border: 1px solid var(--border-soft);
   border-radius: var(--r-lg);

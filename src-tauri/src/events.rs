@@ -8,10 +8,12 @@
 use serde::Serialize;
 use ts_rs::TS;
 
-use crate::models::{AppSettings, DeviceInfo, DeviceOnline, NearbyDevice};
+use crate::models::{AppSettings, DeviceInfo, DeviceOnline, NearbyDevice, QrPayloadKind};
 
 // —— 剪贴板 / 面板 / 设置（Rust 发起，主窗口监听）——
 pub(crate) const EVENT_CLIPBOARD_CAPTURED: &str = "ipaste://clipboard-captured";
+/// 图片捕获后的后台二维码扫描命中（由 qrcode 模块后台扫描发起，主窗口监听）。
+pub(crate) const EVENT_CLIP_QR_DETECTED: &str = "ipaste://clip-qr-detected";
 /// 捕获失败（Rust clipboard.rs 发起；前端 console.warn 记录，不打扰 UI）。
 pub(crate) const EVENT_CAPTURE_ERROR: &str = "ipaste://capture-error";
 pub(crate) const EVENT_LISTENING_CHANGED: &str = "ipaste://listening-changed";
@@ -85,6 +87,7 @@ const EVENT_TABLE: &[(&str, &str)] = &[
     ("deviceCategorySent", EVENT_DEVICE_CATEGORY_SENT),
     ("deviceCategoryReceived", EVENT_DEVICE_CATEGORY_RECEIVED),
     ("clipUpdated", EVENT_CLIP_UPDATED),
+    ("clipQrDetected", EVENT_CLIP_QR_DETECTED),
 ];
 
 // —— 事件 payload（自 models.rs / lan_sync/mod.rs 移入；derive 随行）——
@@ -97,6 +100,18 @@ pub(crate) struct ClipboardCaptured {
     #[ts(type = "number")]
     pub(crate) clip_total_count: usize,
     pub(crate) was_inserted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub(crate) struct ClipQrDetected {
+    pub(crate) clip_id: String,
+    #[ts(type = "number")]
+    pub(crate) count: u32,
+    pub(crate) primary_kind: QrPayloadKind,
+    pub(crate) primary_text: String,
+    pub(crate) primary_host: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -268,7 +283,7 @@ mod export_tests {
         // （CI 新鲜度检查无法发现「从未生成」的缺失）。
         assert_eq!(
             EVENT_TABLE.len(),
-            27,
+            28,
             "IPASTE_EVENTS 常量数与生成表条目数不一致？"
         );
         let mut out = String::from(
@@ -295,7 +310,7 @@ mod export_tests {
     fn event_table_covers_all_consts() {
         assert_eq!(
             EVENT_TABLE.len(),
-            27,
+            28,
             "事件目录条目数偏离快照，需同步更新此断言"
         );
         let set: std::collections::HashSet<_> = EVENT_TABLE.iter().map(|(_, v)| *v).collect();

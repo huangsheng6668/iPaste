@@ -29,6 +29,7 @@ export const IPASTE_EVENTS = {
   deviceCategorySent: "ipaste://device-category-sent",
   deviceCategoryReceived: "ipaste://device-category-received",
   clipUpdated: "ipaste://clip-updated",
+  clipQrDetected: "ipaste://clip-qr-detected",
 } as const;
 
 export type IpasteEventName = (typeof IPASTE_EVENTS)[keyof typeof IPASTE_EVENTS];

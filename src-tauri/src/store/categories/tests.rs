@@ -652,3 +652,110 @@ fn received_category_item_increments_favorite_count_only_on_insert() {
         .unwrap();
     assert_eq!(favorite_count_of(&conn, &item.clip_snapshot_id), 1);
 }
+
+#[test]
+fn add_text_to_category_creates_backing_clip_and_is_idempotent() {
+    let store = temp_store();
+    let conn = store.connect().unwrap();
+    let cat_id = create_category(&conn, "Apps", "#0ea5e9", 0);
+
+    let first = store
+        .add_text_to_category(
+            cat_id.clone(),
+            "  https://example.com/demo.apk  ".to_string(),
+            Some("demo.apk".to_string()),
+        )
+        .expect("first insert");
+    assert_eq!(first.category_id, cat_id);
+    assert_eq!(first.clip_type, "link");
+    assert_eq!(first.text, "https://example.com/demo.apk");
+    assert_eq!(first.display_name.as_deref(), Some("demo.apk"));
+
+    let fav_count: i64 = conn
+        .query_row(
+            "SELECT favorite_count FROM clips WHERE id = ?1",
+            [&first.clip_snapshot_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fav_count, 1);
+
+    // 同分类重复收藏同一链接应幂等返回且不重复增加 favorite_count
+    let second = store
+        .add_text_to_category(
+            cat_id.clone(),
+            "https://example.com/demo.apk".to_string(),
+            None,
+        )
+        .expect("idempotent insert");
+    assert_eq!(second.id, first.id);
+
+    let fav_count_after: i64 = conn
+        .query_row(
+            "SELECT favorite_count FROM clips WHERE id = ?1",
+            [&first.clip_snapshot_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fav_count_after, 1);
+}
+
+#[test]
+fn add_text_to_category_reuses_clip_across_categories_and_rejects_invalid_input() {
+    let store = temp_store();
+    let conn = store.connect().unwrap();
+    let cat_a_id = create_category(&conn, "A", "#0ea5e9", 0);
+    let cat_b_id = create_category(&conn, "B", "#10b981", 1);
+
+    let item_a = store
+        .add_text_to_category(cat_a_id.clone(), "https://example.com/pkg".to_string(), None)
+        .unwrap();
+    let item_b = store
+        .add_text_to_category(cat_b_id.clone(), "https://example.com/pkg".to_string(), None)
+        .unwrap();
+    assert_eq!(item_a.clip_snapshot_id, item_b.clip_snapshot_id);
+
+    let fav_count: i64 = conn
+        .query_row(
+            "SELECT favorite_count FROM clips WHERE id = ?1",
+            [&item_a.clip_snapshot_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fav_count, 2);
+
+    assert!(store
+        .add_text_to_category(cat_a_id.clone(), "   ".to_string(), None)
+        .is_err());
+    assert!(store
+        .add_text_to_category("non-existent-cat".to_string(), "hello".to_string(), None)
+        .is_err());
+}
+
+#[test]
+fn create_category_with_text_creates_category_and_backing_clip() {
+    let store = temp_store();
+    let created = store
+        .create_category_with_text(
+            "Downloads".to_string(),
+            "#10b981".to_string(),
+            "https://example.com/release.apk".to_string(),
+            Some("release.apk".to_string()),
+        )
+        .expect("create category with text");
+
+    assert_eq!(created.category.name, "Downloads");
+    assert_eq!(created.item.category_id, created.category.id);
+    assert_eq!(created.item.clip_type, "link");
+    assert_eq!(created.item.display_name.as_deref(), Some("release.apk"));
+
+    let conn = store.connect().unwrap();
+    let fav_count: i64 = conn
+        .query_row(
+            "SELECT favorite_count FROM clips WHERE id = ?1",
+            [&created.item.clip_snapshot_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fav_count, 1);
+}

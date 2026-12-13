@@ -27,12 +27,13 @@ pub(crate) mod events;
 mod models;
 mod ocr;
 mod paste;
+mod qrcode;
 mod shortcut;
 mod state;
 mod store;
 
-/// 捕获跨设备扇出端口的真实实现（组合根组装）：委托给 lan_sync 的
-/// fire-and-forget 推送，避免捕获域直接依赖同步模块。
+/// 捕获后置副作用端口的真实实现（组合根组装）：承载新建条目的
+/// fire-and-forget 跨设备推送与图片后台二维码扫描，避免捕获域直接依赖同步/二维码模块。
 struct LanPeerPusher {
     app: tauri::AppHandle,
 }
@@ -40,6 +41,7 @@ struct LanPeerPusher {
 impl crate::capture::ports::PeerPusher for LanPeerPusher {
     fn fan_out(&self, clip: &crate::models::ClipItem) {
         crate::lan_sync::fan_out_spawned(&self.app, clip);
+        crate::qrcode::scan_captured_image_spawned(&self.app, clip);
     }
 }
 mod cloud;
@@ -255,6 +257,10 @@ pub fn run() {
             commands::screenshot::start_screenshot_ocr,
             commands::screenshot::submit_screenshot_selection,
             commands::screenshot::cancel_screenshot_ocr,
+            commands::qrcode::detect_image_qr_codes,
+            commands::qrcode::open_qr_url,
+            commands::categories::add_text_to_category,
+            commands::categories::create_category_with_text,
             device_list,
             nearby_devices,
             device_revoke,

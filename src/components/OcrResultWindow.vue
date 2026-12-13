@@ -5,9 +5,13 @@ import { Check, Copy, ExternalLink, LoaderCircle, ScanText, X } from "lucide-vue
 import { t } from "../i18n";
 import { ipasteApi } from "../lib/ipasteApi";
 import { errorMessage } from "../lib/appError";
+import { useCategoryStore } from "../stores/categoryStore";
 import { useIpasteStore } from "../stores/ipasteStore";
 import { useSettingsStore } from "../stores/settingsStore";
+import { useImageQr } from "../composables/useImageQr";
 import OcrEngineSelect from "./ocr/OcrEngineSelect.vue";
+import QrCodesPanel from "./qr/QrCodesPanel.vue";
+import QrOpenConfirmModal from "./qr/QrOpenConfirmModal.vue";
 import { useWindowDrag } from "../composables/useWindowDrag";
 import {
   OCR_LANGUAGE_OPTIONS,
@@ -16,7 +20,7 @@ import {
   saveOcrLanguage,
   type OcrLanguageId,
 } from "../lib/ocrLanguages";
-import type { ClipViewItem, OcrResultPayload } from "../types";
+import type { ClipViewItem, OcrResultPayload, QrCodeItem } from "../types";
 
 const token = new URLSearchParams(window.location.search).get("token") ?? "";
 const status = ref<"loading" | "ready" | "empty" | "error" | "expired">("loading");
@@ -33,7 +37,18 @@ let copiedTimer: number | null = null;
 // 独立窗口不走 App.vue 的 store.load（见 App.vue 早退分支），这里自行加载，
 // 供顶栏引擎切换读取当前引擎与云 OCR 配置状态
 const store = useIpasteStore(); // 窗口快照自举
+const categoryStore = useCategoryStore();
 const settings = useSettingsStore();
+const imageQr = useImageQr();
+const {
+  qrCodes, hasQrCodes, pendingOpenCode, copiedKey: qrCopiedKey, isSavingToCategory,
+  scanQr, copyQrCode, copyWifiPassword, requestOpenQrUrl,
+  cancelOpenQrUrl, confirmOpenQrUrl, saveQrCodeToCategory, createCategoryWithQrCode,
+} = imageQr;
+
+function handleCreateCategoryWithQr(code: QrCodeItem) {
+  void createCategoryWithQrCode(t("category.newCategory"), code);
+}
 
 const charCount = computed(() => text.value.length);
 const canCopy = computed(() => status.value === "ready" && text.value.trim().length > 0);
@@ -99,6 +114,7 @@ onMounted(async () => {
     status.value = "expired";
     return;
   }
+  void scanQr(payload.value.imagePath);
   await runRecognition(selectedProfile.value);
 });
 
@@ -112,6 +128,10 @@ function handleKeydown(event: KeyboardEvent) {
     return;
   }
   event.preventDefault();
+  if (pendingOpenCode.value) {
+    cancelOpenQrUrl();
+    return;
+  }
   void closeWindow();
 }
 
@@ -235,6 +255,24 @@ async function openImage() {
       </select>
     </div>
 
+    <div
+      v-if="hasQrCodes"
+      class="ocr-result-qr"
+      @mousedown.stop
+    >
+      <QrCodesPanel
+        :codes="qrCodes"
+        :categories="categoryStore.categories"
+        :copied-key="qrCopiedKey"
+        :is-saving-to-category="isSavingToCategory"
+        @copy="copyQrCode"
+        @copy-password="copyWifiPassword"
+        @open="requestOpenQrUrl"
+        @save-to-category="saveQrCodeToCategory"
+        @create-category="handleCreateCategoryWithQr"
+      />
+    </div>
+
     <div class="ocr-result-body">
       <div
         v-if="status === 'loading'"
@@ -311,6 +349,12 @@ async function openImage() {
         </button>
       </div>
     </footer>
+
+    <QrOpenConfirmModal
+      :code="pendingOpenCode"
+      @confirm="confirmOpenQrUrl"
+      @cancel="cancelOpenQrUrl"
+    />
   </div>
 </template>
 
@@ -631,5 +675,10 @@ async function openImage() {
   background: var(--accent-fill);
   border-color: transparent;
   filter: brightness(1.06);
+}
+.ocr-result-qr {
+  margin: 0.5rem 0.75rem 0;
+  max-height: 11rem;
+  overflow-y: auto;
 }
 </style>

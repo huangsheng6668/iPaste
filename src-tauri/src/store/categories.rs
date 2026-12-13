@@ -659,4 +659,202 @@ impl Store {
         .optional()
         .map_err(|error| error.to_string())
     }
+
+    /// 将任意文本/链接直接收藏到指定分类（按 category_id 定位，事务内回填/复用 clips 背书行并幂等去重）。
+    pub(crate) fn add_text_to_category(
+        &self,
+        category_id: String,
+        text: String,
+        display_name: Option<String>,
+    ) -> Result<CategoryItem, String> {
+        let normalized = text.trim().to_string();
+        if normalized.is_empty() {
+            return Err("内容不能为空".to_string());
+        }
+        let display_name = crate::util::clean_display_name(display_name)?;
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        // 确认目标分类存在，避免插入孤立分类条目
+        self.get_category_with_conn(&tx, &category_id)?;
+        let item =
+            insert_text_into_category_with_tx(&tx, &category_id, normalized, display_name)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(item)
+    }
+
+    /// 新建分类并将文本/链接直接存入该分类（事务内同步创建分类与 clips 背书行）。
+    pub(crate) fn create_category_with_text(
+        &self,
+        name: String,
+        color: String,
+        text: String,
+        display_name: Option<String>,
+    ) -> Result<CategoryWithItem, String> {
+        let name = clean_category_name(name)?;
+        let color = clean_color(color);
+        let normalized = text.trim().to_string();
+        if normalized.is_empty() {
+            return Err("内容不能为空".to_string());
+        }
+        let display_name = crate::util::clean_display_name(display_name)?;
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction().map_err(|error| error.to_string())?;
+
+        let sort_order: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM categories",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        let now = now();
+        let category = Category {
+            id: new_id(),
+            name,
+            color,
+            sort_order,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        tx.execute(
+            "INSERT INTO categories (id, name, color, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                category.id,
+                category.name,
+                category.color,
+                category.sort_order,
+                category.created_at,
+                category.updated_at
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+
+        let item =
+            insert_text_into_category_with_tx(&tx, &category.id, normalized, display_name)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(CategoryWithItem { category, item })
+    }
+}
+
+fn insert_text_into_category_with_tx(
+    tx: &Connection,
+    category_id: &str,
+    text: String,
+    display_name: Option<String>,
+) -> Result<CategoryItem, String> {
+    let clip_type = crate::util::detect_clip_type(&text);
+    let content_hash = crate::util::hash_text(&text);
+    let preview_text = crate::util::preview(&text);
+
+    // 幂等：同分类同 content_hash 已存在时直接返回，仅在原条目无标题时补齐 display_name
+    if let Some(mut existing) = tx
+        .query_row(
+            "SELECT id, category_id, clip_snapshot_id, clip_type, content_hash, display_name, preview_text, text, sort_order, created_at, updated_at, sync_state, is_pinned
+             FROM category_items WHERE category_id = ?1 AND content_hash = ?2",
+            params![category_id, content_hash],
+            map_category_item,
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+    {
+        if existing.display_name.is_none() {
+            if let Some(name) = display_name.as_deref() {
+                let updated_at = now();
+                tx.execute(
+                    "UPDATE category_items SET display_name = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![name, updated_at, existing.id],
+                )
+                .map_err(|error| error.to_string())?;
+                existing.display_name = Some(name.to_string());
+                existing.updated_at = updated_at;
+            }
+        }
+        return Ok(existing);
+    }
+
+    // 复用或回填 clips 背书行（与 store/categories/received.rs 保持一致，避免孤立 clip_snapshot_id）
+    let now = now();
+    let clip_id: String = match tx
+        .query_row(
+            "SELECT id FROM clips WHERE content_hash = ?1",
+            params![content_hash],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+    {
+        Some(existing_id) => existing_id,
+        None => {
+            let new_clip_id = new_id();
+            tx.execute(
+                "INSERT INTO clips (id, clip_type, content_hash, display_name, preview_text, text, source_app, last_captured_at, favorite_count, is_pinned)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, NULL, ?6, 0, 0)
+                 ON CONFLICT(content_hash) DO NOTHING",
+                params![new_clip_id, clip_type, content_hash, preview_text, text, now],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.query_row(
+                "SELECT id FROM clips WHERE content_hash = ?1",
+                params![content_hash],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?
+        }
+    };
+
+    let sort_order: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MIN(sort_order), 0) - 1 FROM category_items WHERE category_id = ?1",
+            params![category_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+
+    let item = CategoryItem {
+        id: new_id(),
+        category_id: category_id.to_string(),
+        clip_snapshot_id: clip_id,
+        clip_type,
+        content_hash,
+        display_name,
+        preview_text,
+        text,
+        sort_order,
+        created_at: now.clone(),
+        updated_at: now,
+        sync_state: "local".to_string(),
+        is_pinned: false,
+    };
+
+    tx.execute(
+        "INSERT INTO category_items (id, category_id, clip_snapshot_id, clip_type, content_hash, display_name, preview_text, text, sort_order, created_at, updated_at, sync_state, is_pinned)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            item.id,
+            item.category_id,
+            item.clip_snapshot_id,
+            item.clip_type,
+            item.content_hash,
+            item.display_name,
+            item.preview_text,
+            item.text,
+            item.sort_order,
+            item.created_at,
+            item.updated_at,
+            item.sync_state,
+            item.is_pinned
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+
+    tx.execute(
+        "UPDATE clips SET favorite_count = favorite_count + 1 WHERE id = ?1",
+        params![item.clip_snapshot_id],
+    )
+    .map_err(|error| error.to_string())?;
+
+    Ok(item)
 }

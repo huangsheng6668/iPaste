@@ -3,18 +3,24 @@ import {
   ChevronRight,
   ClipboardCopy,
   CornerDownLeft,
+  ExternalLink,
   FolderInput,
+  FolderPlus,
+  KeyRound,
+  Maximize2,
   MonitorSmartphone,
   Pencil,
   Plus,
+  QrCode,
   Send,
   Trash2,
 } from "lucide-vue-next";
-import { nextTick, ref, watch, type Ref } from "vue";
+import { computed, nextTick, ref, watch, type Ref } from "vue";
 import { t } from "../i18n";
 import { categoryDisplayName } from "../lib/format";
 import { fingerprintOf, type SendTarget } from "../lib/deviceDisplay";
-import type { Category, ClipViewItem } from "../types";
+import { getPrimaryQrCode, isOpenableQrCode } from "../stores/lib/qrDisplay";
+import type { Category, ClipViewItem, QrCodeItem } from "../types";
 
 const props = defineProps<{
   contextMenu: { item: ClipViewItem; index: number; x: number; y: number };
@@ -24,6 +30,8 @@ const props = defineProps<{
   showMoveSubmenu: boolean;
   sendTargets: SendTarget[];
   showSendSubmenu: boolean;
+  qrCodes?: QrCodeItem[];
+  showQrSaveSubmenu?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -38,6 +46,14 @@ const emit = defineEmits<{
   "send-clip": [targetId: string];
   "open-send-submenu": [];
   "schedule-close-send-submenu": [];
+  "copy-qr": [code: QrCodeItem];
+  "copy-qr-password": [code: QrCodeItem];
+  "open-qr-url": [code: QrCodeItem];
+  "save-qr-to-category": [categoryId: string, code: QrCodeItem];
+  "create-category-with-qr": [code: QrCodeItem];
+  "view-all-qr": [];
+  "open-qr-save-submenu": [];
+  "schedule-close-qr-save-submenu": [];
   "reset-pending-delete": [];
 }>();
 
@@ -46,11 +62,22 @@ const moveSubmenuBranchElement = ref<HTMLElement | null>(null);
 const moveSubmenuElement = ref<HTMLElement | null>(null);
 const sendSubmenuBranchElement = ref<HTMLElement | null>(null);
 const sendSubmenuElement = ref<HTMLElement | null>(null);
+const qrSaveSubmenuBranchElement = ref<HTMLElement | null>(null);
+const qrSaveSubmenuElement = ref<HTMLElement | null>(null);
 const submenuAlignLeft = ref(false);
 const submenuOffsetTop = ref(0);
 const sendSubmenuAlignLeft = ref(false);
 const sendSubmenuOffsetTop = ref(0);
+const qrSaveSubmenuAlignLeft = ref(false);
+const qrSaveSubmenuOffsetTop = ref(0);
 const menuPosition = ref({ x: 0, y: 0 });
+
+const qrCount = computed(() => props.qrCodes?.length ?? 0);
+const primaryQrCode = computed(() => getPrimaryQrCode(props.qrCodes ?? []));
+const canOpenPrimaryQr = computed(() => Boolean(primaryQrCode.value && isOpenableQrCode(primaryQrCode.value)));
+const hasPrimaryWifiPassword = computed(() =>
+  Boolean(primaryQrCode.value?.kind === "wifi" && primaryQrCode.value.wifiInfo?.password),
+);
 
 watch(
   () => props.contextMenu,
@@ -84,6 +111,21 @@ watch(
   },
 );
 
+watch(
+  () => props.showQrSaveSubmenu,
+  (open) => {
+    if (open) {
+      void nextTick(positionQrSaveSubmenu);
+    } else {
+      qrSaveSubmenuOffsetTop.value = 0;
+    }
+  },
+);
+
+watch(qrCount, () => {
+  void nextTick(positionContextMenu);
+});
+
 function positionContextMenu() {
   if (!props.contextMenu || !contextMenuElement.value) return;
 
@@ -97,6 +139,7 @@ function positionContextMenu() {
   };
   positionMoveSubmenu();
   positionSendSubmenu();
+  positionQrSaveSubmenu();
 }
 
 function positionSubmenu(
@@ -123,6 +166,15 @@ function positionMoveSubmenu() {
 
 function positionSendSubmenu() {
   positionSubmenu(sendSubmenuBranchElement.value, sendSubmenuElement.value, sendSubmenuAlignLeft, sendSubmenuOffsetTop);
+}
+
+function positionQrSaveSubmenu() {
+  positionSubmenu(
+    qrSaveSubmenuBranchElement.value,
+    qrSaveSubmenuElement.value,
+    qrSaveSubmenuAlignLeft,
+    qrSaveSubmenuOffsetTop,
+  );
 }
 
 function clamp(value: number, min: number, max: number) {
@@ -160,6 +212,112 @@ function clamp(value: number, min: number, max: number) {
       <ClipboardCopy class="size-4" />
       <span>{{ t("common.copy") }}</span>
     </button>
+    <template v-if="primaryQrCode">
+      <div class="context-menu-separator" />
+      <button
+        type="button"
+        class="context-menu-item"
+        tabindex="-1"
+        role="menuitem"
+        @click="emit('copy-qr', primaryQrCode)"
+      >
+        <QrCode class="size-4 shrink-0 text-[var(--accent)]" />
+        <span class="min-w-0 flex-1 truncate">
+          {{ canOpenPrimaryQr ? t("qr.contextCopyLink") : t("qr.contextCopyContent") }}
+        </span>
+      </button>
+      <button
+        v-if="canOpenPrimaryQr"
+        type="button"
+        class="context-menu-item"
+        tabindex="-1"
+        role="menuitem"
+        @click="emit('open-qr-url', primaryQrCode)"
+      >
+        <ExternalLink class="size-4 shrink-0" />
+        <span class="min-w-0 flex-1 truncate">{{ t("qr.contextOpenLink") }}</span>
+      </button>
+      <button
+        v-if="hasPrimaryWifiPassword"
+        type="button"
+        class="context-menu-item"
+        tabindex="-1"
+        role="menuitem"
+        @click="emit('copy-qr-password', primaryQrCode)"
+      >
+        <KeyRound class="size-4 shrink-0" />
+        <span class="min-w-0 flex-1 truncate">{{ t("qr.copyPassword") }}</span>
+      </button>
+      <div
+        ref="qrSaveSubmenuBranchElement"
+        class="context-menu-branch"
+        :class="{ 'context-menu-branch-left': qrSaveSubmenuAlignLeft }"
+        @mouseenter="emit('open-qr-save-submenu')"
+        @mouseleave="emit('schedule-close-qr-save-submenu')"
+      >
+        <button
+          type="button"
+          class="context-menu-item"
+          tabindex="-1"
+          role="menuitem"
+          @click.stop="emit('open-qr-save-submenu')"
+        >
+          <FolderPlus class="size-4 shrink-0" />
+          <span class="min-w-0 flex-1 truncate">{{ t("qr.contextSaveToCategory") }}</span>
+          <ChevronRight class="ml-auto size-4 shrink-0 text-[var(--text-faint)]" />
+        </button>
+        <div
+          v-if="showQrSaveSubmenu"
+          ref="qrSaveSubmenuElement"
+          class="clip-context-submenu"
+          :class="{ 'clip-context-submenu-left': qrSaveSubmenuAlignLeft }"
+          :style="{ top: `${qrSaveSubmenuOffsetTop}px` }"
+          @mouseenter="emit('open-qr-save-submenu')"
+          @mouseleave="emit('schedule-close-qr-save-submenu')"
+        >
+          <button
+            v-for="category in categories"
+            :key="category.id"
+            type="button"
+            class="context-menu-item"
+            tabindex="-1"
+            role="menuitem"
+            @click="emit('save-qr-to-category', category.id, primaryQrCode)"
+          >
+            <span
+              class="size-2 shrink-0 rounded-full"
+              :style="{ backgroundColor: category.color }"
+            />
+            <span class="min-w-0 flex-1 truncate">{{ categoryDisplayName(category.name) }}</span>
+          </button>
+          <div
+            v-if="categories.length"
+            class="context-menu-separator"
+          />
+          <button
+            type="button"
+            class="context-menu-item"
+            tabindex="-1"
+            role="menuitem"
+            @click="emit('create-category-with-qr', primaryQrCode)"
+          >
+            <Plus class="size-4 shrink-0" />
+            <span>{{ t("context.createCategory") }}</span>
+          </button>
+        </div>
+      </div>
+      <button
+        v-if="qrCount > 1"
+        type="button"
+        class="context-menu-item"
+        tabindex="-1"
+        role="menuitem"
+        @click="emit('view-all-qr')"
+      >
+        <Maximize2 class="size-4 shrink-0" />
+        <span class="min-w-0 flex-1 truncate">{{ t("qr.contextViewAll", { count: qrCount }) }}</span>
+      </button>
+    </template>
     <div class="context-menu-separator" />
     <button
       type="button"

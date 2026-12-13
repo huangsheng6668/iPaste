@@ -5,9 +5,9 @@ import ClipCard from "./ClipCard.vue";
 import AutomationCard from "./AutomationCard.vue";
 import { t } from "../i18n";
 import { categoryColorVars } from "../lib/categoryColors";
-import { contextItemKey } from "../lib/clipKeys";
+import { contextItemKey, originalClipId } from "../lib/clipKeys";
 import { categoryDisplayName } from "../lib/format";
-import type { AutomationAction, Category, CategoryItem, ClipTypeFilter, ClipViewItem } from "../types";
+import type { AutomationAction, Category, CategoryItem, ClipQrDetected, ClipTypeFilter, ClipViewItem } from "../types";
 
 const props = defineProps<{
   // 根节点 .raycast-left-pane 是滚动容器；父组件经此拿到 DOM 以做触底加载与选中滚动
@@ -30,6 +30,7 @@ const props = defineProps<{
   itemCategoryTags: (item: ClipViewItem) => Category[];
   itemDragStyle: (item: ClipViewItem) => CSSProperties | undefined;
   toCategoryClipViewItem: (item: CategoryItem) => ClipViewItem;
+  qrSummaryByClipId?: Record<string, ClipQrDetected>;
 }>();
 
 const emit = defineEmits<{
@@ -267,6 +268,7 @@ const emptyState = computed(() => {
               :category-tags="[]"
               :editing-name="null"
               :reorder-enabled="false"
+              :qr-summary="qrSummaryByClipId?.[item.clipSnapshotId] ?? null"
               @apply="emit('apply', toCategoryClipViewItem(item))"
               @expand="emit('expand', toCategoryClipViewItem(item))"
               @open-context-menu="emit('openContextMenu', $event)"
@@ -295,6 +297,7 @@ const emptyState = computed(() => {
         :editing-name="editingClipKey === contextItemKey(item) ? editingClipName : null"
         :reorder-enabled="canReorder && item.collection === 'category'"
         :delete-confirming="pendingDeleteKey === contextItemKey(item)"
+        :qr-summary="qrSummaryByClipId?.[originalClipId(item)] ?? null"
         :style="itemDragStyle(item)"
         :class="{
           'clip-card-dragging': draggingItemKey === contextItemKey(item),

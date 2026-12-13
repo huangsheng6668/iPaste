@@ -88,7 +88,7 @@ fn ensure_recognizable_image_path_impl(
     }
 }
 
-fn ensure_recognizable_image_path(
+pub(super) fn ensure_recognizable_image_path(
     app: &tauri::AppHandle,
     image_path: &str,
 ) -> Result<(), AppError> {

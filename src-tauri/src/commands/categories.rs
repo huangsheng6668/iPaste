@@ -98,6 +98,33 @@ pub(crate) fn add_clip_to_category(
 }
 
 #[tauri::command]
+pub(crate) fn add_text_to_category(
+    state: tauri::State<'_, AppState>,
+    category_id: String,
+    text: String,
+    display_name: Option<String>,
+) -> Result<CategoryItem, AppError> {
+    state
+        .store
+        .add_text_to_category(category_id, text, display_name)
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
+pub(crate) fn create_category_with_text(
+    state: tauri::State<'_, AppState>,
+    name: String,
+    color: String,
+    text: String,
+    display_name: Option<String>,
+) -> Result<CategoryWithItem, AppError> {
+    state
+        .store
+        .create_category_with_text(name, color, text, display_name)
+        .map_err(AppError::from)
+}
+
+#[tauri::command]
 pub(crate) fn remove_category_item(
     state: tauri::State<'_, AppState>,
     id: String,

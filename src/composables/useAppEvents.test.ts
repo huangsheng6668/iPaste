@@ -44,3 +44,27 @@ it("refreshes silently during append-copy and keeps changes during an in-flight 
     vi.useRealTimers();
   }
 });
+
+it("records clipQrDetected summaries even while the main panel is hidden", async () => {
+  setActivePinia(createPinia());
+  const store = useIpasteStore();
+  vi.spyOn(store, "load").mockResolvedValue(undefined);
+  await useAppEvents(store);
+
+  handlers.get(IPASTE_EVENTS.panelVisibilityChanged)?.({ visible: false });
+  handlers.get(IPASTE_EVENTS.clipQrDetected)?.({
+    clipId: "img-42",
+    count: 1,
+    primaryKind: "url",
+    primaryText: "https://dl.example.com/app.apk",
+    primaryHost: "dl.example.com",
+  });
+
+  expect(store.qrSummaryByClipId["img-42"]).toEqual({
+    clipId: "img-42",
+    count: 1,
+    primaryKind: "url",
+    primaryText: "https://dl.example.com/app.apk",
+    primaryHost: "dl.example.com",
+  });
+});

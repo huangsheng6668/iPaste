@@ -3,7 +3,7 @@ import type { Category, CategoryItem, CategoryWithItem } from "../../types";
 import { isCommandMissing } from "../appError";
 import { isTauri } from "../env";
 import { call } from "./call";
-import { buildMockCategory, buildMockCategoryItem, mockCategories, mockCategoryItems, mockClips } from "./mockBackend";
+import { buildMockCategory, buildMockCategoryItem, buildMockTextCategoryItem, mockCategories, mockCategoryItems, mockClips } from "./mockBackend";
 
 /** 分类域：分类与分类条目的 CRUD、重排，以及从历史片段保存快照。 */
 export const categoriesApi = {
@@ -73,6 +73,25 @@ export const categoriesApi = {
   addClipToCategory(clipId: string, categoryId: string) {
     const clip = mockClips.find((item) => item.id === clipId) ?? mockClips[0];
     return call<CategoryItem>("add_clip_to_category", { clipId, categoryId }, buildMockCategoryItem(clip, categoryId));
+  },
+  addTextToCategory(categoryId: string, text: string, displayName?: string | null) {
+    return call<CategoryItem>(
+      "add_text_to_category",
+      { categoryId, text, displayName: displayName ?? null },
+      buildMockTextCategoryItem(categoryId, text, displayName),
+    );
+  },
+  createCategoryWithText(name: string, color: string, text: string, displayName?: string | null) {
+    const category = buildMockCategory(name, color, mockCategories.length);
+    const fallback: CategoryWithItem = {
+      category,
+      item: buildMockTextCategoryItem(category.id, text, displayName),
+    };
+    return call<CategoryWithItem>(
+      "create_category_with_text",
+      { name, color, text, displayName: displayName ?? null },
+      fallback,
+    );
   },
   removeCategoryItem(id: string) {
     return call<void>("remove_category_item", { id });

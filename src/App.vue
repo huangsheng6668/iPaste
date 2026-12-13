@@ -3,6 +3,7 @@ import { subscribe, type UnlistenFn } from "./platform/events";
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { AlertCircle } from "lucide-vue-next";
 import ClipContextMenu from "./components/ClipContextMenu.vue";
+import QrOpenConfirmModal from "./components/qr/QrOpenConfirmModal.vue";
 import AutomationContextMenu from "./components/AutomationContextMenu.vue";
 import AutomationDetailDialog from "./components/AutomationDetailDialog.vue";
 import AutomationEditorDialog from "./components/AutomationEditorDialog.vue";
@@ -90,6 +91,7 @@ const {
 
 const clipMenu = useClipContextMenu(store, {
   onStartRename: startEditingClipName,
+  onOpenViewer: (item) => openClipViewer(item),
   onFullClose: closeFloatingLayers,
 });
 const {
@@ -97,6 +99,9 @@ const {
   editingCategoryId,
   showMoveSubmenu,
   showSendSubmenu,
+  showQrSaveSubmenu,
+  contextQrCodes,
+  pendingOpenQrCode,
   sendTargetList,
   pendingDeleteContextKey,
   pendingDeleteByKey,
@@ -109,6 +114,14 @@ const {
   deleteContextItem,
   createCategoryForContextItem,
   sendClipTo,
+  copyContextQrCode,
+  copyContextQrWifiPassword,
+  requestOpenContextQrUrl,
+  cancelOpenContextQrUrl,
+  confirmOpenContextQrUrl,
+  saveContextQrToCategory,
+  createCategoryForContextQr,
+  viewAllContextQrCodes,
   openMoveSubmenu,
   scheduleCloseMoveSubmenu,
   closeMoveSubmenu,
@@ -117,6 +130,10 @@ const {
   scheduleCloseSendSubmenu,
   closeSendSubmenu,
   clearSendSubmenuCloseTimer,
+  openQrSaveSubmenu,
+  scheduleCloseQrSaveSubmenu,
+  closeQrSaveSubmenu,
+  clearQrSaveSubmenuCloseTimer,
   resetPendingDelete,
 } = clipMenu;
 
@@ -174,7 +191,8 @@ const panelKeyboard = usePanelKeyboard({
     automationEditorOpen.value ||
     importPreviewOpen.value ||
     automationDetailOpen.value ||
-    updater.updateDialogOpen.value,
+    updater.updateDialogOpen.value ||
+    Boolean(pendingOpenQrCode.value),
   isEditingName: () => editingClipKey.value !== null || editingCategoryId.value !== null,
 });
 const { handleKeydown, handleKeyup } = panelKeyboard;
@@ -221,6 +239,7 @@ const itemDrag = useDragSort<ClipViewItem>({
     pendingDeleteContextKey.value = null;
     closeMoveSubmenu();
     closeSendSubmenu();
+    closeQrSaveSubmenu();
   },
   onDragFinished: () => {
     suppressNextItemSelect = true;
@@ -298,6 +317,7 @@ onUnmounted(() => {
 
   clearMoveSubmenuCloseTimer();
   clearSendSubmenuCloseTimer();
+  clearQrSaveSubmenuCloseTimer();
   if (panelEnterTimer) {
     clearTimeout(panelEnterTimer);
     panelEnterTimer = null;
@@ -328,6 +348,7 @@ function applyPanelVisibility(
   if (!payload.visible) {
     panelVisible = false;
     panelEntering.value = false;
+    cancelOpenContextQrUrl();
     store.clearSearch();
     store.resetTypeFilter();
     resetClipListScroll();
@@ -781,6 +802,7 @@ const nextCategoryLabel = computed(() => {
         :item-category-tags="itemCategoryTags"
         :item-drag-style="itemDragStyle"
         :to-category-clip-view-item="toCategoryClipViewItem"
+        :qr-summary-by-clip-id="store.qrSummaryByClipId"
         @scroll="handleClipListScroll"
         @select="selectClipCard"
         @apply="store.applyItem"
@@ -833,6 +855,8 @@ const nextCategoryLabel = computed(() => {
       :show-move-submenu="showMoveSubmenu"
       :send-targets="sendTargetList"
       :show-send-submenu="showSendSubmenu"
+      :qr-codes="contextQrCodes"
+      :show-qr-save-submenu="showQrSaveSubmenu"
       @paste="pasteContextItem"
       @copy="copyContextItem"
       @rename="renameContextItem"
@@ -844,7 +868,21 @@ const nextCategoryLabel = computed(() => {
       @send-clip="sendClipTo"
       @open-send-submenu="openSendSubmenu"
       @schedule-close-send-submenu="scheduleCloseSendSubmenu"
+      @copy-qr="copyContextQrCode"
+      @copy-qr-password="copyContextQrWifiPassword"
+      @open-qr-url="requestOpenContextQrUrl"
+      @save-qr-to-category="saveContextQrToCategory"
+      @create-category-with-qr="createCategoryForContextQr"
+      @view-all-qr="viewAllContextQrCodes"
+      @open-qr-save-submenu="openQrSaveSubmenu"
+      @schedule-close-qr-save-submenu="scheduleCloseQrSaveSubmenu"
       @reset-pending-delete="resetPendingDelete"
+    />
+
+    <QrOpenConfirmModal
+      :code="pendingOpenQrCode"
+      @confirm="confirmOpenContextQrUrl"
+      @cancel="cancelOpenContextQrUrl"
     />
 
     <AutomationEditorDialog

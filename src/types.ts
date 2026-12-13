@@ -89,6 +89,14 @@ export type { AppSettings, Language, OcrEngine, OcrMode, PanelLayout, PanelOpenB
 export type { CloudOcrSettings } from "./types/generated/CloudOcrSettings";
 export type { CloudOcrPromptMessage } from "./types/generated/CloudOcrPromptMessage";
 export type { OpenaiOcrProfile } from "./types/generated/OpenaiOcrProfile";
+export type { ClipQrDetected } from "./types/generated/ClipQrDetected";
+export type { ImageQrResult } from "./types/generated/ImageQrResult";
+export type { QrBounds } from "./types/generated/QrBounds";
+export type { QrCodeItem } from "./types/generated/QrCodeItem";
+export type { QrPayloadKind } from "./types/generated/QrPayloadKind";
+export type { QrSecurityWarning } from "./types/generated/QrSecurityWarning";
+export type { QrUrlInfo } from "./types/generated/QrUrlInfo";
+export type { QrWifiInfo } from "./types/generated/QrWifiInfo";
 export type { Category };
 
 // —— 事件 payload（沿用旧名）——

@@ -6,6 +6,7 @@ import { categoryViewItem, historyViewItem } from "../lib/clipViewItems";
 import { errorMessage } from "../lib/appError";
 import { contextItemKey, originalClipId } from "../lib/clipKeys";
 import { orderCategoryItemsByIds } from "./lib/ordering";
+import { buildClipQrSummary } from "./lib/qrDisplay";
 import { clampIndex, indexForKey, moveIndex } from "./lib/selection";
 import { showError } from "./uiStore";
 import { useSettingsStore } from "./settingsStore";
@@ -19,9 +20,11 @@ import type {
   CategoryItem,
   ClipItem,
   ClipPage,
+  ClipQrDetected,
   ClipTypeFilter,
   ClipUpdatedEvent,
   ClipViewItem,
+  QrCodeItem,
 } from "../types";
 
 const CLIP_PAGE_SIZE = 20;
@@ -84,6 +87,8 @@ export const useIpasteStore = defineStore("ipaste", () => {
   const typeFilter = ref<ClipTypeFilter>("all");
   const clipTextCount = ref(0);
   const clipImageCount = ref(0);
+  /** 仅驻留内存的剪贴图片二维码摘要（由后台扫描事件与右键按需检测填充，不落库/不同步）。 */
+  const qrSummaryByClipId = ref<Record<string, ClipQrDetected>>({});
   const error = ref<string | null>(null);
   let clipRequestId = 0;
   let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -250,6 +255,7 @@ export const useIpasteStore = defineStore("ipaste", () => {
     await ipasteApi.deleteClip(id);
     const deleted = clips.value.find((clip) => clip.id === id);
     clips.value = clips.value.filter((clip) => clip.id !== id);
+    delete qrSummaryByClipId.value[id];
     if (deleted) {
       clipTotalCount.value = Math.max(0, clipTotalCount.value - 1);
       visibleHistoryTotalCount.value = Math.max(0, visibleHistoryTotalCount.value - 1);
@@ -285,6 +291,7 @@ export const useIpasteStore = defineStore("ipaste", () => {
   async function clearHistory() {
     const deleted = await ipasteApi.clearClips();
     clips.value = [];
+    qrSummaryByClipId.value = {};
     hasMoreClips.value = false;
     clipTotalCount.value = 0;
     visibleHistoryTotalCount.value = 0;
@@ -506,11 +513,31 @@ export const useIpasteStore = defineStore("ipaste", () => {
     upsertClip(payload.clip, payload.clipTotalCount, payload.wasInserted);
   }
 
+  /** clip-qr-detected 后台扫描事件落库入口（只写内存映射）。 */
+  function applyClipQrDetected(payload: ClipQrDetected) {
+    if (payload.count <= 0) {
+      delete qrSummaryByClipId.value[payload.clipId];
+      return;
+    }
+    qrSummaryByClipId.value[payload.clipId] = payload;
+  }
+
+  /** 将按需扫描结果回填到内存摘要映射（右键菜单/查看器反哺卡片角标）。 */
+  function setClipQrSummaryFromResult(clipId: string, codes: readonly QrCodeItem[]) {
+    const summary = buildClipQrSummary(clipId, codes);
+    if (!summary) {
+      delete qrSummaryByClipId.value[clipId];
+      return;
+    }
+    qrSummaryByClipId.value[clipId] = summary;
+  }
+
   /** clip-updated 事件的落库入口：合并来源先移除旧条目并递减计数，再 patch 新条目。 */
   function applyClipUpdate(payload: ClipUpdatedEvent) {
     if (payload.mergedFromId && payload.mergedFromId !== payload.item.id) {
       if (payload.collection === "history") {
         clips.value = clips.value.filter((clip) => clip.id !== payload.mergedFromId);
+        delete qrSummaryByClipId.value[payload.mergedFromId];
         clipTotalCount.value = Math.max(0, clipTotalCount.value - 1);
         visibleHistoryTotalCount.value = Math.max(0, visibleHistoryTotalCount.value - 1);
         // 合并入口只有追加复制（纯文本），被合并条目恒为文本类。
@@ -636,6 +663,7 @@ export const useIpasteStore = defineStore("ipaste", () => {
     typeFilter,
     clipTextCount,
     clipImageCount,
+    qrSummaryByClipId,
     error,
     activeCategory,
     visibleItems,
@@ -676,6 +704,8 @@ export const useIpasteStore = defineStore("ipaste", () => {
     upsertClip,
     patchItem,
     applyCaptured,
+    applyClipQrDetected,
+    setClipQrSummaryFromResult,
     applyClipUpdate,
     closePanelRequested,
   };

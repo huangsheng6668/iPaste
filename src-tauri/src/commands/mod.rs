@@ -6,6 +6,7 @@ pub(crate) mod categories;
 pub(crate) mod clips;
 pub(crate) mod cloud;
 pub(crate) mod ocr;
+pub(crate) mod qrcode;
 pub(crate) mod screenshot;
 pub(crate) mod settings;
 pub(crate) mod window_cmds;

@@ -7,6 +7,7 @@ vi.mock("../lib/ipasteApi", () => ({
   ipasteApi: {
     listClips: vi.fn(),
     deleteClip: vi.fn(),
+    clearClips: vi.fn().mockResolvedValue(0),
   },
 }));
 
@@ -316,5 +317,55 @@ describe("类型筛选（全部/文本/图片）", () => {
 
     expect(store.typeFilter).toBe("all");
     expect(listClipsMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("qrSummaryByClipId 内存映射与清理", () => {
+  it("applyClipQrDetected 与 setClipQrSummaryFromResult 维护映射，删除与清空同步移除", async () => {
+    const store = hydrateLoadedWindow();
+
+    store.applyClipQrDetected({
+      clipId: "c01",
+      count: 1,
+      primaryKind: "url",
+      primaryText: "https://example.com/app.apk",
+      primaryHost: "example.com",
+    });
+    expect(store.qrSummaryByClipId["c01"]?.primaryHost).toBe("example.com");
+
+    store.setClipQrSummaryFromResult("c02", [
+      {
+        rawText: "https://cdn.example.com/pkg.apk",
+        kind: "url",
+        urlInfo: {
+          normalizedUrl: "https://cdn.example.com/pkg.apk",
+          scheme: "https",
+          host: "cdn.example.com",
+          fileName: "pkg.apk",
+          warnings: ["executableDownload"],
+        },
+        wifiInfo: null,
+        bounds: null,
+      },
+    ]);
+    expect(store.qrSummaryByClipId["c02"]?.count).toBe(1);
+    expect(store.qrSummaryByClipId["c02"]?.primaryHost).toBe("cdn.example.com");
+
+    await store.deleteClip("c01");
+    expect(store.qrSummaryByClipId["c01"]).toBeUndefined();
+    expect(store.qrSummaryByClipId["c02"]?.primaryHost).toBe("cdn.example.com");
+
+    store.setClipQrSummaryFromResult("c02", []);
+    expect(store.qrSummaryByClipId["c02"]).toBeUndefined();
+
+    store.applyClipQrDetected({
+      clipId: "c03",
+      count: 2,
+      primaryKind: "text",
+      primaryText: "hello",
+      primaryHost: null,
+    });
+    await store.clearHistory();
+    expect(store.qrSummaryByClipId).toEqual({});
   });
 });

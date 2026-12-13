@@ -2,6 +2,7 @@ import { clipsApi } from "./clips";
 import { categoriesApi } from "./categories";
 import { settingsApi } from "./settings";
 import { ocrApi } from "./ocr";
+import { qrcodeApi } from "./qrcode";
 import { deviceSyncApi } from "./deviceSync";
 import { automationsApi } from "./automations";
 import { call } from "./call";
@@ -13,6 +14,7 @@ export const ipasteApi = {
   ...categoriesApi,
   ...settingsApi,
   ...ocrApi,
+  ...qrcodeApi,
   ...deviceSyncApi,
   ...automationsApi,
   setMainWindowDragging(dragging: boolean) {

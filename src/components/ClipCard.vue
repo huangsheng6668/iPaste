@@ -4,13 +4,15 @@ import {
   CornerDownLeft,
   GripVertical,
   Maximize2,
+  QrCode,
 } from "lucide-vue-next";
 import { categoryColorVars } from "../lib/categoryColors";
 import { clipImageSrc, clipThumbnailSrc } from "../lib/clipMedia";
 import { clipTypeIcon } from "../lib/clipTypeIcons";
 import { t } from "../i18n";
 import { categoryDisplayName, clipMetricText, formatTime, typeLabel } from "../lib/format";
-import type { Category, ClipViewItem } from "../types";
+import { formatQrBadgeTooltip } from "../stores/lib/qrDisplay";
+import type { Category, ClipQrDetected, ClipViewItem } from "../types";
 
 const props = defineProps<{
   item: ClipViewItem;
@@ -20,6 +22,7 @@ const props = defineProps<{
   editingName: string | null;
   reorderEnabled: boolean;
   deleteConfirming?: boolean;
+  qrSummary?: ClipQrDetected | null;
 }>();
 
 const emit = defineEmits<{
@@ -35,6 +38,14 @@ const emit = defineEmits<{
 
 const isImage = computed(() => props.item.clipType === "image");
 const isColor = computed(() => props.item.clipType === "color");
+const activeQrSummary = computed(() => (isImage.value && props.qrSummary && props.qrSummary.count > 0 ? props.qrSummary : null));
+const qrBadgeTooltip = computed(() => {
+  if (!activeQrSummary.value) return "";
+  return formatQrBadgeTooltip(
+    activeQrSummary.value,
+    t("qr.badgeTooltip", { count: activeQrSummary.value.count }),
+  );
+});
 // 列表小图标用缩略图（14px 图标解码整张 4K 原图纯属浪费）；缩略图缺失时
 // （存量未补齐/生成失败）@error 一次性回退原图。条目切换后重置重试。
 const thumbnailFailed = ref(false);
@@ -183,6 +194,19 @@ function startReorder(event: PointerEvent) {
           v-else
           class="clip-mini-card-title"
         >{{ snippetTitle }}</span>
+
+        <span
+          v-if="activeQrSummary"
+          class="clip-mini-card-qr-badge"
+          :title="qrBadgeTooltip"
+          :aria-label="qrBadgeTooltip"
+        >
+          <QrCode
+            class="size-2.5 shrink-0"
+            aria-hidden="true"
+          />
+          <span v-if="activeQrSummary.count > 1">{{ activeQrSummary.count }}</span>
+        </span>
 
         <span
           v-if="categoryTagLabel"

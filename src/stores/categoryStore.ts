@@ -66,6 +66,37 @@ export const useCategoryStore = defineStore("category", () => {
     return { item, created: !existing };
   }
 
+
+  async function addTextToCategory(
+    categoryId: string,
+    text: string,
+    displayName?: string | null,
+  ): Promise<{ item: CategoryItem; created: boolean }> {
+    const item = await ipasteApi.addTextToCategory(categoryId, text, displayName);
+    const existingIndex = categoryItems.value.findIndex((categoryItem) => categoryItem.id === item.id);
+    if (existingIndex === -1) {
+      categoryItems.value = [...categoryItems.value, item].sort(compareCategoryItemOrder);
+      sync.syncCloudInBackground();
+      return { item, created: true };
+    }
+    const next = [...categoryItems.value];
+    next[existingIndex] = item;
+    categoryItems.value = next;
+    return { item, created: false };
+  }
+
+  async function createCategoryWithText(
+    name: string,
+    text: string,
+    displayName?: string | null,
+  ): Promise<{ category: Category; item: CategoryItem }> {
+    const color = CATEGORY_COLORS[categories.value.length % CATEGORY_COLORS.length];
+    const { category, item } = await ipasteApi.createCategoryWithText(name, color, text, displayName);
+    categories.value = [...categories.value, category].sort(compareSortOrder);
+    categoryItems.value = [...categoryItems.value, item].sort(compareCategoryItemOrder);
+    sync.syncCloudInBackground();
+    return { category, item };
+  }
   async function removeCategoryItem(id: string) {
     await ipasteApi.removeCategoryItem(id);
     categoryItems.value = categoryItems.value.filter((item) => item.id !== id);
@@ -103,6 +134,8 @@ export const useCategoryStore = defineStore("category", () => {
     updateCategoryColor,
     deleteCategory,
     addToCategory,
+    addTextToCategory,
+    createCategoryWithText,
     removeCategoryItem,
     reorderCategories,
     patchCategoryItem,
