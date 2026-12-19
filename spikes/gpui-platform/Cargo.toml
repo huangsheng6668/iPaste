@@ -1,4 +1,4 @@
-# Task 0.3 GPUI spike — 一次性可行性验证，不属于正式 workspace。
+# Task 0.3 / 0.4 GPUI spike — 一次性可行性验证，不属于正式 workspace。
 [package]
 name = "gpui-platform-spike"
 version = "0.0.0"
@@ -12,26 +12,40 @@ publish = false
 # 锁定 crates.io 已发布的 gpui 0.2.2：这是能在本机 rustc 1.95.0 上编译的最新发布线。
 # 0.3.0 在 1.95.0 上编不过——gpui 自身 src/app.rs:9 用了未稳定的 std::mem::DropGuard
 # （E0658，tracking issue #144426），其 gpui-macros 还用了未稳定的 str::trim_prefix
-# （E0658，tracking issue #142312）。这两处已对照本机 1.95.0 的 rust-src 核实。
-# 该发布线没有配套的 gpui_platform crate（crates.io 上只有 0.3.0），平台后端内置在 gpui 里。
-# 特性说明（gpui 的上游默认特性为 font-kit、wayland、x11、windows-manifest）：
-# - test-support：必需。提供 TestAppContext / simulate_input / simulate_close 等测试支持，
-#   gpui 仅在开启它（或自身 test 构建）时才编译并导出 test_context 与 test 平台。
-#   它同时会带回上游默认里的 wayland、x11（均为 Linux 专用）。
-# - windows-manifest：不是本测试通过所必需的（去掉后从零构建并通过 1/1）。它只控制
-#   gpui 的 build.rs 是否把 resources/windows/gpui.rc 嵌进最终 exe——内容是声明
-#   PerMonitorV2 DPI 感知的 Windows 应用清单 + Common-Controls v6 依赖。
-#   保留它是为真实窗口维持上游默认行为，对测试无影响。
-# - font-kit：在本机（Windows）上是空操作——gpui 只在 macOS / Linux / FreeBSD 上声明了
-#   这个可选依赖，Windows 的文本走 DirectWrite，与它无关。但必须显式开着：关掉
-#   `default-features` 后它不会自动带回，而 macOS 上没有它时 gpui 会改用
-#   NoopTextSystem（platform/mac/platform.rs）——一个只返回占位度量的空实现，
-#   渲染不出真实文字。
-# - 上游默认里的 font-kit、windows-manifest 均已保留；wayland、x11 由 test-support 带回。
-#   不开 screen-capture、inspector、macos-blade（三者均为 gpui 0.2.2 真实存在的特性；
-#   其中 macos-blade 仅在 macOS 上生效）。
+# （E0658，tracking issue #142312）。该发布线没有配套的 gpui_platform crate，平台后端内置在 gpui 里。
+#
+# 特性拆分说明（上游默认特性为 font-kit、wayland、x11、windows-manifest）：
+# - [dependencies] 仅保留产品需要的 font-kit 与 windows-manifest，不含 test-support：
+#   test-support 会无目标门控地拖入 wayland/x11 → blade-graphics/blade-macros/blade-util/bytemuck，
+#   导致 Windows/macOS 普通构建也编译无关的 Linux 渲染依赖。
+# - windows-manifest：控制 gpui build.rs 是否把 PerMonitorV2 DPI + Common-Controls v6 清单嵌进 exe。
+# - font-kit：在 Windows 上为空操作（走 DirectWrite），但在 macOS 上必须显式开启，
+#   否则会退化为无法渲染真实文字的 NoopTextSystem（platform/mac/platform.rs）。
+gpui = { version = "=0.2.2", default-features = false, features = [
+    "font-kit",
+    "windows-manifest",
+] }
+# Task 0.4 离线更新验签 spike（使用与 Tauri updater 相同的维护中密码学验签库）
+base64 = "=0.22.1"
+minisign-verify = "=0.3.0"
+semver = "=1.0.28"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.150"
+sha2 = "=0.10.9"
+# UTF-8 字符簇边界（Backspace 删除表情/组合字符不截断）
+unicode-segmentation = "=1.13.2"
+
+[dev-dependencies]
+# test-support 仅用于集成测试（TestAppContext / simulate_input / simulate_close）
 gpui = { version = "=0.2.2", default-features = false, features = [
     "font-kit",
     "test-support",
     "windows-manifest",
 ] }
+# 仅测试夹具用于生成临时 minisign 测试密钥对与签名（不触碰任何生产密钥）
+ed25519-dalek = "=3.0.0"
+
+# gpui 0.2.2 的 actions! 宏展开的旧版 inventory 使用了 target_os = "qnx"，
+# 在 rustc 1.95.0 上会触发 unexpected_cfgs；只放行该已知值，保留其余 cfg 检查。
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("qnx"))'] }
