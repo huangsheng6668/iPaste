@@ -1,0 +1,29 @@
+# Task 0.3 GPUI spike — 一次性可行性验证，不属于正式 workspace。
+[package]
+name = "gpui-platform-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# 空 workspace 表：防止将来仓库根出现 [workspace] 时把本 spike 吸收进去。
+[workspace]
+
+[dependencies]
+# 锁定 crates.io 已发布的 gpui 0.2.2：这是能在本机 rustc 1.95.0 上编译的最新发布线。
+# 0.3.0 在 1.95.0 上编不过——gpui 自身 src/app.rs:9 用了未稳定的 std::mem::DropGuard
+# （E0658，tracking issue #144426），其 gpui-macros 还用了未稳定的 str::trim_prefix
+# （E0658，tracking issue #142312）。这两处已对照本机 1.95.0 的 rust-src 核实。
+# 该发布线没有配套的 gpui_platform crate（crates.io 上只有 0.3.0），平台后端内置在 gpui 里。
+# 特性说明：
+# - test-support：必需。提供 TestAppContext / simulate_input / simulate_close 等测试支持，
+#   gpui 仅在开启它（或自身 test 构建）时才编译并导出 test_context 与 test 平台。
+# - windows-manifest：不是本测试通过所必需的（去掉后从零构建并通过 1/1）。它只控制
+#   gpui 的 build.rs 是否把 resources/windows/gpui.rc 嵌进最终 exe——内容是声明
+#   PerMonitorV2 DPI 感知的 Windows 应用清单 + Common-Controls v6 依赖；它同时是
+#   gpui 在 Windows 上的默认特性。保留它是为真实窗口预留默认行为，对测试无影响。
+# - 不开 screen-capture、inspector、macos-blade（三者均为 gpui 0.2.2 真实存在的特性；
+#   其中 macos-blade 仅在 macOS 上生效）。
+gpui = { version = "=0.2.2", default-features = false, features = [
+    "test-support",
+    "windows-manifest",
+] }
