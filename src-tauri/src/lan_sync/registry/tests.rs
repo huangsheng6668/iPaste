@@ -927,7 +927,9 @@ async fn prefixed_frame_replays_first_frame_without_loss_or_duplication() {
     peer.write_all(&clip_wire).await.unwrap();
 
     // 路由层消费首帧（与 handle_inbound 的 read_preauth_message_with_raw 同路径）
-    let (msg, raw) = read_preauth_message_with_raw(&mut inner).await.expect("首帧可读");
+    let (msg, raw) = read_preauth_message_with_raw(&mut inner)
+        .await
+        .expect("首帧可读");
     assert!(matches!(msg, LanMessage::Ping), "首帧应为 Ping");
     peer.shutdown().await.unwrap(); // 关对端写半：回放流最终读到 EOF
 

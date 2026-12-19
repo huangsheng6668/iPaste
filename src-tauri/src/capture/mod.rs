@@ -356,7 +356,10 @@ fn spawn_session_timeout(
         if !still_current {
             return;
         }
-        eprintln!("[ipaste] 截图会话闲置超时（{}s），自动结束", SCREENSHOT_SESSION_TIMEOUT.as_secs());
+        eprintln!(
+            "[ipaste] 截图会话闲置超时（{}s），自动结束",
+            SCREENSHOT_SESSION_TIMEOUT.as_secs()
+        );
         end_session(&app, &session, true);
     });
 }

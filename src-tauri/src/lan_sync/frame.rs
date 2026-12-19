@@ -275,7 +275,9 @@ mod tests {
         let len = (PREAUTH_MAX_HEADER as u32) + 1;
         a.write_all(&len.to_le_bytes()).await.unwrap();
         let mut reader = b;
-        let error = read_preauth_message_with_raw(&mut reader).await.unwrap_err();
+        let error = read_preauth_message_with_raw(&mut reader)
+            .await
+            .unwrap_err();
         assert!(error.contains("帧头超限"), "got: {error}");
     }
 

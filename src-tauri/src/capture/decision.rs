@@ -320,7 +320,11 @@ mod tests {
             None,
             "读取期间序号变化：不得记录"
         );
-        assert_eq!(idle_clipboard_marker(None, None), None, "平台无序号：不记录");
+        assert_eq!(
+            idle_clipboard_marker(None, None),
+            None,
+            "平台无序号：不记录"
+        );
         assert_eq!(idle_clipboard_marker(Some(7), None), None);
         assert_eq!(idle_clipboard_marker(None, Some(7)), None);
     }

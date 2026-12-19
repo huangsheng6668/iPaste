@@ -433,9 +433,7 @@ fn image_from_source_path(path: &Path) -> Result<ImageData<'static>, String> {
 
 /// 带字节上限的文件读取：先看 metadata 再读，超限直接拒绝（不把文件读进内存）。
 fn read_image_file_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let len = fs::metadata(path)
-        .map_err(|error| error.to_string())?
-        .len();
+    let len = fs::metadata(path).map_err(|error| error.to_string())?.len();
     if len > max_bytes {
         return Err(format!("图片文件过大（{len} 字节，上限 {max_bytes} 字节）"));
     }
@@ -547,10 +545,8 @@ mod tests {
     /// 超大文件（或改名的大文件）会直接把整份内容读进内存。
     #[test]
     fn image_file_bytes_are_rejected_over_limit_before_reading() {
-        let path = std::env::temp_dir().join(format!(
-            "ipaste-image-limit-{}.png",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("ipaste-image-limit-{}.png", std::process::id()));
         std::fs::write(&path, vec![7u8; 4096]).unwrap();
 
         let error = read_image_file_bytes(&path, 1024).unwrap_err();
