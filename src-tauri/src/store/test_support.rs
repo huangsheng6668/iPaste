@@ -8,8 +8,30 @@ use crate::store::Store;
 /// delete/put 会打断并发测试的读取断言，表现为偶发失败。
 pub(crate) static KEYRING_MOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(crate) fn temp_store() -> Store {
-    super::secrets::use_mock_backend_for_tests(); // 凭据库统一切内存 mock，不触真实系统库
+/// 连接探针槽（见 store.rs 的 probe_new_connection）：测试在此挂一个回调，
+/// Store 建出的每条新连接都会经过它。旧库启动追踪测试用它在每条连接上装
+/// SQLite authorizer，从而覆盖 Store::new 内部自建的锚连接与迁移连接。
+pub(crate) type ConnectionProbe = std::rc::Rc<dyn Fn(&rusqlite::Connection)>;
+thread_local! {
+    pub(crate) static CONNECTION_PROBE: std::cell::RefCell<Option<ConnectionProbe>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 在作用域内安装连接探针；返回的守卫 Drop 时自动卸载（RAII，测试 panic 也不残留）。
+pub(crate) fn with_connection_probe(probe: impl Fn(&rusqlite::Connection) + 'static) -> impl Drop {
+    CONNECTION_PROBE.with(|slot| *slot.borrow_mut() = Some(std::rc::Rc::new(probe)));
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CONNECTION_PROBE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    Guard
+}
+
+/// 建一个全新的空临时目录（每次调用删除并重建，保证不残留上一轮的库），
+/// 调用方自行决定库文件名。temp_store() 与旧库/新库 schema 测试共用。
+pub(crate) fn temp_store_dir() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "ipaste-test-{}-{}",
         std::process::id(),
@@ -24,6 +46,12 @@ pub(crate) fn temp_store() -> Store {
         let _ = std::fs::remove_dir_all(&dir);
     }
     std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+pub(crate) fn temp_store() -> Store {
+    super::secrets::use_mock_backend_for_tests(); // 凭据库统一切内存 mock，不触真实系统库
+    let dir = temp_store_dir();
     let db_path = dir.join("test.db");
     let store = Store::new(db_path).expect("store init");
     let conn = store.connect().expect("connect for cleanup");
@@ -32,10 +60,6 @@ pub(crate) fn temp_store() -> Store {
     conn.execute("DELETE FROM categories", [])
         .expect("clear categories");
     conn.execute("DELETE FROM clips", []).expect("clear clips");
-    conn.execute("DELETE FROM automation_runs", [])
-        .expect("clear automation_runs");
-    conn.execute("DELETE FROM automations", [])
-        .expect("clear automations");
     // settings / paired_devices 也必须清：上面的目录删除已经保证是空库，
     // 但这两张表一旦漏清就会以最隐蔽的方式污染断言（默认值测试拿到别人的值）。
     conn.execute("DELETE FROM settings", [])
@@ -115,23 +139,6 @@ pub(crate) fn seed_n_clips(conn: &rusqlite::Connection, n: usize) {
                 crate::util::hash_text(&text),
                 text,
                 text,
-                chrono::Utc::now().to_rfc3339(),
-            ],
-        )
-        .unwrap();
-    }
-}
-
-pub(crate) fn seed_n_automations(conn: &rusqlite::Connection, n: usize) {
-    for i in 0..n {
-        conn.execute(
-            "INSERT INTO automations (id, name, command, cwd, run_mode, confirm_before_run, close_panel_on_success, sort_order, created_at, updated_at)
-             VALUES (?1, ?2, ?3, NULL, 'background', 0, 0, ?4, ?5, ?5)",
-            rusqlite::params![
-                format!("bench-automation-{i}"),
-                format!("action {i}"),
-                format!("echo {i}"),
-                i as i64,
                 chrono::Utc::now().to_rfc3339(),
             ],
         )

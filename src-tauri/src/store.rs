@@ -6,7 +6,6 @@ use std::{
 
 use rusqlite::Connection;
 
-mod automations;
 mod categories;
 mod clips;
 pub(crate) mod devices; // lan_sync 读写已配对设备（信任表）
@@ -71,6 +70,20 @@ fn persist_wal(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// 键位：source conn
+///
+/// 仅测试可见的连接探针挂点：Store::new 内部自行建锚连接与迁移连接，测试拿不到
+/// 这些句柄；此处让每条新建连接经过一个 thread-local 回调，供旧库启动追踪测试
+/// 安装 SQLite authorizer。生产构建下本函数为空操作，不产生任何代码。
+#[cfg(test)]
+fn probe_new_connection(conn: &Connection) {
+    if let Some(probe) =
+        crate::store::test_support::CONNECTION_PROBE.with(|slot| slot.borrow().clone())
+    {
+        probe(conn);
+    }
+}
+
 /// 每操作连接（connect() 使用）：连接级配置——外键 + busy_timeout + PERSIST_WAL。
 ///
 /// **刻意不含 `PRAGMA journal_mode = WAL`**：WAL 是数据库文件的持久属性，
@@ -78,6 +91,8 @@ fn persist_wal(conn: &Connection) -> Result<(), String> {
 /// 按文件头自动以 WAL 打开。
 fn open_connection(db_path: &std::path::Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|error| error.to_string())?;
+    #[cfg(test)]
+    probe_new_connection(&conn);
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|error| error.to_string())?;
     // 多写方并发（v0.9.2 A3）：watcher 线程、N 个会话读任务与命令层各自
@@ -126,10 +141,6 @@ impl Store {
         if let Err(reason) = store.gc_orphan_image_files() {
             eprintln!("[image] 启动图片清理失败：{reason}");
         }
-        if let Err(reason) = store.reap_running_automation_runs(&conn) {
-            eprintln!("[automation] 清理遗留运行记录失败：{reason}");
-        }
-
         if is_first_launch {
             store.seed_default_clips(&conn)?;
         }
@@ -157,6 +168,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use super::Store;
     use crate::store::test_support::temp_store;
 
     #[test]
@@ -269,5 +281,370 @@ mod tests {
             failures.len(),
             &failures[..failures.len().min(5)]
         );
+    }
+
+    /// 快捷动作功能已整体移除（GPUI 迁移 Task 1.1）。存量库里可能仍有用户
+    /// 自己保存的 `automations` / `automation_runs` 两张表：产品规则是
+    /// 「不查询、不改写、不清理、不归一化、不 DROP」——每一行都必须逐字节
+    /// 保持原样。
+    ///
+    /// 本测试用**上一版本的 schema**手工建库（clips 已有 last_captured_at 但
+    /// 尚无 display_name / is_pinned / clips_fts，时间戳仍是旧格式，paired_devices
+    /// 没有 recv_auto_sync_mode——即老用户升级前的真实形态），再补上老动作表与数据
+    /// （一条 running 状态、时间戳格式故意不规范、带确认哈希与 stdout/stderr 字节
+    /// 的运行记录），然后反复打开（Store::new）。两层断言：
+    /// - SQLite authorizer 证明启动路径**没有任何一条语句以这两张表为目标**；
+    /// - 打开前后逐列比对两张表的行内容完全一致。
+    /// 同时断言非动作的 schema 步骤（clips 列迁移 / FTS / 索引 / 设备列 /
+    /// 时间戳规范化）在同一个旧库上确实执行了——「不碰动作表」不是靠「迁移
+    /// 整体没跑」换来的。
+    #[test]
+    fn legacy_automation_tables_are_never_touched_on_open() {
+        use crate::store::test_support::{temp_store_dir, with_connection_probe};
+        use rusqlite::hooks::AuthAction;
+        use std::sync::{Arc, Mutex};
+
+        /// 上一版本的非动作 schema：clips 有 last_captured_at 但无 display_name /
+        /// is_pinned，无 clips_fts 与迁移标记，时间戳为旧格式。
+        const LEGACY_CLIPS_SCHEMA: &str = "
+            CREATE TABLE clips (
+                id TEXT PRIMARY KEY,
+                clip_type TEXT NOT NULL,
+                content_hash TEXT NOT NULL UNIQUE,
+                preview_text TEXT NOT NULL,
+                text TEXT NOT NULL,
+                source_app TEXT,
+                last_captured_at TEXT NOT NULL,
+                favorite_count INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO clips (id, clip_type, content_hash, preview_text, text, source_app, last_captured_at, favorite_count)
+            VALUES ('legacy-clip', 'text', 'legacy-clip-hash', 'old clip', 'old clip body', 'LegacyApp', '2024-01-03 04:05:06', 0);
+            CREATE TABLE categories (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                color TEXT NOT NULL,
+                sort_order INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE category_items (
+                id TEXT PRIMARY KEY,
+                category_id TEXT NOT NULL,
+                clip_snapshot_id TEXT NOT NULL,
+                clip_type TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                preview_text TEXT NOT NULL,
+                text TEXT NOT NULL,
+                sort_order INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE paired_devices (
+                node_id TEXT PRIMARY KEY,
+                device_name TEXT NOT NULL,
+                relay_url TEXT,
+                direct_addrs TEXT NOT NULL DEFAULT '[]',
+                auto_sync_mode TEXT NOT NULL DEFAULT 'text_only',
+                added_at TEXT NOT NULL,
+                last_seen_at TEXT,
+                revoked_at TEXT
+            );";
+
+        /// 老版本快捷动作的两张表 + 一条动作、一条运行记录。
+        const LEGACY_ACTION_SCHEMA: &str = "
+            CREATE TABLE automations (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                command TEXT NOT NULL,
+                cwd TEXT,
+                run_mode TEXT NOT NULL DEFAULT 'background',
+                confirm_before_run INTEGER NOT NULL DEFAULT 0,
+                close_panel_on_success INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                confirmed_command_hash TEXT
+            );
+            CREATE TABLE automation_runs (
+                id TEXT PRIMARY KEY,
+                automation_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                exit_code INTEGER,
+                stdout TEXT NOT NULL DEFAULT '',
+                stderr TEXT NOT NULL DEFAULT '',
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                duration_ms INTEGER,
+                FOREIGN KEY(automation_id) REFERENCES automations(id) ON DELETE CASCADE
+            );
+            CREATE INDEX idx_automations_sort_order ON automations(sort_order, created_at);
+            CREATE INDEX idx_automation_runs_automation_started ON automation_runs(automation_id, started_at DESC);
+            INSERT INTO automations (id, name, command, cwd, run_mode, confirm_before_run, close_panel_on_success, sort_order, created_at, updated_at, confirmed_command_hash)
+            VALUES ('legacy-action', 'Old deploy', 'echo hello', NULL, 'background', 0, 1, 0, '2024-01-02 03:04:05', '2024-01-02 03:04:05', 'deadbeefhash');
+            INSERT INTO automation_runs (id, automation_id, status, exit_code, stdout, stderr, started_at, finished_at, duration_ms)
+            VALUES ('legacy-run', 'legacy-action', 'running', NULL, 'partial out', 'partial err', '2024-01-02 03:04:05', NULL, NULL);";
+
+        /// 取动作相关的表名（Read/Insert/Update/Delete/Drop/Alter/CreateIndex/
+        /// DropIndex 都带表名；Select/Transaction/Pragma 等与具体表无关的动作返回 None）。
+        fn action_table(action: &AuthAction<'_>) -> Option<String> {
+            match action {
+                AuthAction::Read { table_name, .. }
+                | AuthAction::Insert { table_name }
+                | AuthAction::Update { table_name, .. }
+                | AuthAction::Delete { table_name }
+                | AuthAction::DropTable { table_name }
+                | AuthAction::AlterTable { table_name, .. }
+                | AuthAction::CreateIndex { table_name, .. }
+                | AuthAction::DropIndex { table_name, .. } => Some((*table_name).to_string()),
+                _ => None,
+            }
+        }
+
+        /// 在连接上装 authorizer：任何以动作表为目标的动作记入 `seen`，一律放行
+        /// （断言靠记录，不靠拦截——拦截会让启动路径因「表不存在」而走别的分支）。
+        fn install_recorder(conn: &rusqlite::Connection, seen: Arc<Mutex<Vec<String>>>) {
+            conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                if let Some(table) = action_table(&ctx.action) {
+                    if table == "automations" || table == "automation_runs" {
+                        seen.lock().unwrap().push(format!("{:?}", ctx.action));
+                    }
+                }
+                rusqlite::hooks::Authorization::Allow
+            }));
+        }
+
+        /// 把两张表的全部列读成带类型标签的字符串矩阵（NULL 记作 "<NULL>"），
+        /// 用于逐值比对；按原生类型读取，避免类型转换掩盖改动。
+        fn snapshot_action_tables(
+            conn: &rusqlite::Connection,
+        ) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+            fn read(conn: &rusqlite::Connection, sql: &str) -> Vec<Vec<String>> {
+                fn cell(value: rusqlite::types::Value) -> String {
+                    use rusqlite::types::Value;
+                    match value {
+                        Value::Null => "<NULL>".to_string(),
+                        Value::Integer(v) => format!("i:{v}"),
+                        Value::Real(v) => format!("r:{v}"),
+                        Value::Text(v) => format!("t:{v}"),
+                        Value::Blob(v) => format!("b:{v:?}"),
+                    }
+                }
+                let mut stmt = conn.prepare(sql).unwrap();
+                let column_count = stmt.column_count();
+                let rows = stmt
+                    .query_map([], |row| {
+                        (0..column_count)
+                            .map(|i| Ok(cell(row.get::<_, rusqlite::types::Value>(i)?)))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .unwrap();
+                rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+            }
+            let automations = read(
+                conn,
+                "SELECT id, name, command, cwd, run_mode, confirm_before_run, close_panel_on_success, sort_order, created_at, updated_at, confirmed_command_hash FROM automations ORDER BY id",
+            );
+            let runs = read(
+                conn,
+                "SELECT id, automation_id, status, exit_code, stdout, stderr, started_at, finished_at, duration_ms FROM automation_runs ORDER BY id",
+            );
+            (automations, runs)
+        }
+
+        let dir = temp_store_dir();
+        let db_path = dir.join("legacy.db");
+        {
+            // 纯手工建旧库：不经 Store::new，保证起点确实是旧 schema。
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(LEGACY_CLIPS_SCHEMA).unwrap();
+            conn.execute_batch(LEGACY_ACTION_SCHEMA).unwrap();
+        }
+
+        let before = snapshot_action_tables(&rusqlite::Connection::open(&db_path).unwrap());
+        // 旧库起点自检：此刻 clips 缺新列、时间戳为旧格式、无 FTS——否则下面的
+        // 「迁移已执行」断言是空的。
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let new_cols: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('clips') WHERE name IN ('display_name', 'is_pinned')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(new_cols, 0, "fixture 不应预建 clips 新列");
+            let raw_ts: String = conn
+                .query_row(
+                    "SELECT last_captured_at FROM clips WHERE id = 'legacy-clip'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(raw_ts, "2024-01-03 04:05:06", "fixture 的时间戳应为旧格式");
+            let fts: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'clips_fts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(fts, 0, "fixture 不应预建 clips_fts");
+        }
+
+        // 探针守卫存活期间建出的每条连接（含 Store::new 内部的锚连接与迁移
+        // 连接）都装上 authorizer；authorizer 在语句 prepare 阶段回调，任何
+        // 以动作表为目标的读写/DDL 都会先经过这里再执行——被记录即违规。
+        let touched: Arc<Mutex<Vec<String>>> = Arc::default();
+        let recorder = Arc::clone(&touched);
+        let _guard = with_connection_probe(move |conn| {
+            install_recorder(conn, Arc::clone(&recorder));
+        });
+        let mut stores = Vec::new();
+        for _ in 0..3 {
+            stores.push(Store::new(db_path.clone()).expect("legacy store must open"));
+        }
+        drop(stores);
+        drop(_guard);
+
+        let after = snapshot_action_tables(&rusqlite::Connection::open(&db_path).unwrap());
+        assert_eq!(
+            before, after,
+            "打开旧库不得改动 automations / automation_runs 的任何一行"
+        );
+        let touched = touched.lock().unwrap();
+        assert!(
+            touched.is_empty(),
+            "启动路径有语句以动作表为目标：{:?}",
+            touched
+        );
+
+        // 记录器自检：故意在一条新连接上读动作表，authorizer 必须能捕获——
+        // 证明上面的「空」是因为确实没有语句触碰，而不是记录器从未生效。
+        {
+            let probe_seen: Arc<Mutex<Vec<String>>> = Arc::default();
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            install_recorder(&conn, Arc::clone(&probe_seen));
+            let _count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM automation_runs", [], |row| row.get(0))
+                .unwrap();
+            let probe_seen = probe_seen.lock().unwrap();
+            assert!(
+                probe_seen
+                    .iter()
+                    .any(|entry| entry.contains("automation_runs")),
+                "authorizer 记录器自检失败，未捕获对 automation_runs 的读取：{probe_seen:?}"
+            );
+        }
+
+        // 非动作的 schema 步骤在同一旧库上确实执行了。
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let column_names = |table: &str| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                .unwrap();
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            names
+        };
+        // clips：补齐 display_name / is_pinned。
+        let clips_columns = column_names("clips");
+        assert!(
+            clips_columns.contains(&"display_name".to_string()),
+            "clips 应补 display_name"
+        );
+        assert!(
+            clips_columns.contains(&"is_pinned".to_string()),
+            "clips 应补 is_pinned"
+        );
+        // 时间戳规范化：旧库的 'YYYY-MM-DD HH:MM:SS' 已改为定长 '…Z'。
+        let captured_at: String = conn
+            .query_row(
+                "SELECT last_captured_at FROM clips WHERE id = 'legacy-clip'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            captured_at, "2024-01-03T04:05:06Z",
+            "非动作表的时间戳规范化应照常执行"
+        );
+        // FTS5 外部内容表 + 触发器。
+        let fts_objects: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('clips_fts', 'clips_fts_ai', 'clips_fts_ad', 'clips_fts_au')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_objects, 4, "clips FTS 表与触发器应已建立");
+        let fts_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM clips_fts WHERE clips_fts MATCH 'body'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_hits, 1, "存量回填后旧片段应可被 FTS 命中");
+        let fts_marker: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'migrated_clips_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_marker, "1");
+        // datetime() 表达式索引。
+        let idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_clips_last_captured_at_dt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 1, "clips datetime() 表达式索引应已建立");
+        // 设备列迁移。
+        let device_columns = column_names("paired_devices");
+        assert!(
+            device_columns.contains(&"recv_auto_sync_mode".to_string()),
+            "paired_devices 应补 recv_auto_sync_mode"
+        );
+        // 分类表列迁移与一次性标记。
+        let category_item_columns = column_names("category_items");
+        assert!(
+            category_item_columns.contains(&"is_pinned".to_string()),
+            "category_items 应补 is_pinned"
+        );
+        let marker: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = '_recv_gate_materialized'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(marker, "1");
+    }
+
+    /// 新库不创建动作表：首启建库后 sqlite_master 中不得出现 automations /
+    /// automation_runs 表或其索引。
+    #[test]
+    fn fresh_database_has_no_automation_tables() {
+        use crate::store::test_support::temp_store_dir;
+
+        let dir = temp_store_dir();
+        let db_path = dir.join("fresh.db");
+        let store = Store::new(db_path).expect("fresh store must open");
+        let conn = store.connect().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('automations', 'automation_runs', 'idx_automations_sort_order', 'idx_automation_runs_automation_started')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "新库不得创建动作表/索引");
     }
 }

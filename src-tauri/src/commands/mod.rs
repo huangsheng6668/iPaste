@@ -1,7 +1,6 @@
 // commands/ — 向 UI 暴露模块函数的薄 Tauri 命令层，按域拆分子模块。
 // 子模块以 pub(crate) 暴露，lib.rs 的 generate_handler! 用显式全路径注册
 // （crate 内不做 glob 再导出）。
-pub(crate) mod automations;
 pub(crate) mod categories;
 pub(crate) mod clips;
 pub(crate) mod cloud;

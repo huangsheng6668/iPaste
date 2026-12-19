@@ -37,11 +37,12 @@ getrandom = "0.2"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "ico"] }
 keyring = { version = "3", features = ["windows-native", "apple-native"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls"] }
-rusqlite = { version = "=0.32.1", features = ["bundled"] }
+# hooks：仅测试用——SQLite authorizer 用来断言旧库启动不触碰已移除的动作表
+# （见 store.rs 的 legacy_automation_tables_are_never_touched_on_open）。
+rusqlite = { version = "=0.32.1", features = ["bundled", "hooks"] }
 sha2 = "0.10"
 tauri = { version = "2", features = ["protocol-asset", "tray-icon", "macos-private-api"] }
 tauri-plugin-autostart = "2"
-tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
@@ -59,10 +60,6 @@ hostname = "0.4"
 # 锁 ^0.62，勿盲目 `cargo update -p wmi` 升回去。
 iroh = "1.0.3"
 ts-rs = "12"
-
-[target.'cfg(unix)'.dependencies]
-# 快捷动作超时按进程组 kill(-pid)；仅用于 automation.rs 的 Unix 分支
-libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_DataExchange"] }

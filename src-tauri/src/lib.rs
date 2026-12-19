@@ -18,7 +18,6 @@ use tauri::{menu::MenuItem, Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_global_shortcut::ShortcutState;
 
-mod automation;
 mod capture;
 mod clipboard;
 mod commands;
@@ -117,7 +116,6 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             None,
@@ -246,12 +244,6 @@ pub fn run() {
             commands::window_cmds::start_main_window_drag,
             commands::window_cmds::open_clip_viewer,
             commands::window_cmds::close_clip_viewer,
-            commands::automations::list_automations,
-            commands::automations::create_automation,
-            commands::automations::update_automation,
-            commands::automations::delete_automation,
-            commands::automations::run_automation,
-            commands::automations::get_automation_run,
             commands::screenshot::start_screenshot_ocr,
             commands::screenshot::submit_screenshot_selection,
             commands::screenshot::cancel_screenshot_ocr,

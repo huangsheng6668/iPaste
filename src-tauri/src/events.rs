@@ -25,14 +25,11 @@ pub(crate) const EVENT_OCR_SCREENSHOT_ERROR: &str = "ipaste://ocr-screenshot-err
 // —— 截图 OCR 遮罩会话启动（Rust capture 发起，遮罩窗口监听）——
 pub(crate) const EVENT_OCR_OVERLAY_SESSION_START: &str = "ipaste://ocr-overlay-session-start";
 
-// —— OCR / 自动化（Rust 发起，设置窗口/主窗口监听）——
+// —— OCR（Rust 发起，设置窗口/主窗口监听）——
 pub(crate) const EVENT_OCR_INSTALL_PROGRESS: &str = "ipaste://ocr-install-progress";
 /// Manga-OCR 模型下载进度（Rust mocr_installer 发起，设置窗口监听；
 /// 与 paddle 安装进度分道，避免两个安装器互相覆盖进度条）。
 pub(crate) const EVENT_MOCR_INSTALL_PROGRESS: &str = "ipaste://mocr-install-progress";
-pub(crate) const EVENT_AUTOMATION_RUN_STARTED: &str = "ipaste://automation-run-started";
-pub(crate) const EVENT_AUTOMATION_RUN_OUTPUT: &str = "ipaste://automation-run-output";
-pub(crate) const EVENT_AUTOMATION_RUN_FINISHED: &str = "ipaste://automation-run-finished";
 
 // —— 跨设备同步（Rust lan_sync 发起，设备管理窗口/主窗口监听）——
 pub(crate) const EVENT_DEVICE_LIST_CHANGED: &str = "ipaste://device-list-changed";
@@ -69,9 +66,6 @@ const EVENT_TABLE: &[(&str, &str)] = &[
     ("ocrOverlaySessionStart", EVENT_OCR_OVERLAY_SESSION_START),
     ("ocrInstallProgress", EVENT_OCR_INSTALL_PROGRESS),
     ("mocrInstallProgress", EVENT_MOCR_INSTALL_PROGRESS),
-    ("automationRunStarted", EVENT_AUTOMATION_RUN_STARTED),
-    ("automationRunOutput", EVENT_AUTOMATION_RUN_OUTPUT),
-    ("automationRunFinished", EVENT_AUTOMATION_RUN_FINISHED),
     ("deviceListChanged", EVENT_DEVICE_LIST_CHANGED),
     ("deviceStatusChanged", EVENT_DEVICE_STATUS_CHANGED),
     ("pairRequest", EVENT_PAIR_REQUEST),
@@ -268,7 +262,7 @@ mod export_tests {
         // （CI 新鲜度检查无法发现「从未生成」的缺失）。
         assert_eq!(
             EVENT_TABLE.len(),
-            27,
+            24,
             "IPASTE_EVENTS 常量数与生成表条目数不一致？"
         );
         let mut out = String::from(
@@ -295,7 +289,7 @@ mod export_tests {
     fn event_table_covers_all_consts() {
         assert_eq!(
             EVENT_TABLE.len(),
-            27,
+            24,
             "事件目录条目数偏离快照，需同步更新此断言"
         );
         let set: std::collections::HashSet<_> = EVENT_TABLE.iter().map(|(_, v)| *v).collect();

@@ -644,68 +644,6 @@ mod tests {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub(crate) struct AutomationAction {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) command: String,
-    pub(crate) cwd: Option<String>,
-    pub(crate) run_mode: String,
-    pub(crate) confirm_before_run: bool,
-    pub(crate) close_panel_on_success: bool,
-    #[ts(type = "number")]
-    pub(crate) sort_order: i64,
-    pub(crate) created_at: String,
-    pub(crate) updated_at: String,
-    pub(crate) last_run: Option<AutomationRunSummary>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub(crate) struct AutomationRunSummary {
-    pub(crate) id: String,
-    pub(crate) status: String,
-    #[ts(type = "number | null")]
-    pub(crate) exit_code: Option<i64>,
-    pub(crate) started_at: String,
-    pub(crate) finished_at: Option<String>,
-    #[ts(type = "number | null")]
-    pub(crate) duration_ms: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub(crate) struct AutomationRunDetail {
-    pub(crate) id: String,
-    pub(crate) automation_id: String,
-    pub(crate) status: String,
-    #[ts(type = "number | null")]
-    pub(crate) exit_code: Option<i64>,
-    pub(crate) stdout: String,
-    pub(crate) stderr: String,
-    pub(crate) stdout_truncated: bool,
-    pub(crate) stderr_truncated: bool,
-    pub(crate) started_at: String,
-    pub(crate) finished_at: Option<String>,
-    #[ts(type = "number | null")]
-    pub(crate) duration_ms: Option<i64>,
-}
-
-#[derive(Debug, Clone, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub(crate) struct AutomationInput {
-    pub(crate) name: String,
-    pub(crate) command: String,
-    pub(crate) cwd: Option<String>,
-    pub(crate) confirm_before_run: bool,
-    pub(crate) close_panel_on_success: bool,
-}
-
 // —— 跨设备同步：信任设备（lan_sync v5）——
 
 /// 每设备自动同步偏好（Spec 2 消费；默认文本类自动）。
