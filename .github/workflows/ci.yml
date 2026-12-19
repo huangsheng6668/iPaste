@@ -67,7 +67,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "./src-tauri -> target"
+          workspaces: ". -> target"
 
       # 预取 ort 的 aarch64 coreml 分发（原因见 release.yml 同名步骤注释）：
       # export_bindings 会链接 mocr_engine 测试二进制，需要 ort 运行时库。
@@ -114,8 +114,14 @@ jobs:
       - name: Rust clippy (deny warnings)
         run: npm run lint:rust
 
-      - name: Rust check
-        run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+      - name: Rust check (ipaste Tauri)
+        run: cargo check --locked -p ipaste
 
-      - name: Rust tests
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Rust check (ipaste-gpui)
+        run: cargo check --locked -p ipaste-gpui
+
+      - name: Rust tests (ipaste Tauri)
+        run: cargo test --locked -p ipaste
+
+      - name: Rust tests (ipaste-gpui)
+        run: cargo test --locked -p ipaste-gpui

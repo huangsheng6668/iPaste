@@ -9,7 +9,7 @@
 //! 测试不弹真实窗口、不注册热键、不碰系统剪贴板。
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
-use gpui_platform_spike::TextInputWindow;
+use ipaste_gpui::TextInputWindow;
 
 /// 键入内容覆盖字母、空格与数字，确认逐字符输入没有丢字。
 const TYPED_TEXT: &str = "hello gpui 3";

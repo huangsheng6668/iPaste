@@ -15,9 +15,9 @@
     "gen:types": "cargo test --locked --manifest-path src-tauri/Cargo.toml export_bindings",
     "lint": "eslint . --max-warnings 0",
     "lint:fix": "eslint . --fix",
-    "lint:rust": "cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
-    "fmt:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml",
-    "fmt:rust:check": "cargo fmt --manifest-path src-tauri/Cargo.toml -- --check",
+    "lint:rust": "cargo clippy --locked --workspace --all-targets -- -D warnings",
+    "fmt:rust": "cargo fmt --all",
+    "fmt:rust:check": "cargo fmt --all -- --check",
     "build:mocr-engine": "node scripts/build-mocr-engine.mjs"
   },
   "dependencies": {

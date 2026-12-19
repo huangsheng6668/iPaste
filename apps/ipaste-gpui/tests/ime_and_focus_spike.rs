@@ -7,7 +7,7 @@
 //! 复现 Windows `WM_IME_COMPOSITION` 与 macOS `NSTextInputClient` 传入的 UTF-16 区间。
 
 use gpui::{Entity, EntityInputHandler, TestAppContext, VisualTestContext};
-use gpui_platform_spike::TextInputWindow;
+use ipaste_gpui::TextInputWindow;
 
 #[gpui::test]
 fn ime_utf16_cjk_and_surrogate_pair_composition_is_safe(cx: &mut TestAppContext) {

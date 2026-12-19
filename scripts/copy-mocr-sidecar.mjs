@@ -28,13 +28,27 @@ function hostTriple() {
   return line.slice("host:".length).trim();
 }
 
+function workspaceTargetDir() {
+  const output = execFileSync(
+    "cargo",
+    ["metadata", "--format-version", "1", "--no-deps"],
+    { cwd: root, encoding: "utf8" },
+  );
+  const meta = JSON.parse(output);
+  if (!meta.target_directory) {
+    throw new Error("cargo metadata did not report target_directory");
+  }
+  return meta.target_directory;
+}
+
 const triple = buildTarget || hostTriple();
 const ext = process.platform === "win32" ? ".exe" : "";
-// 交叉编译时 cargo 产物位于 target/<triple>/release/ 下
+// 交叉编译时 cargo 产物位于 <target_directory>/<triple>/release/ 下
+const targetRoot = workspaceTargetDir();
 const releaseDir = buildTarget
-  ? path.join("target", buildTarget, "release")
-  : path.join("target", "release");
-const source = path.join(manifestDir, releaseDir, `mocr_engine${ext}`);
+  ? path.join(targetRoot, buildTarget, "release")
+  : path.join(targetRoot, "release");
+const source = path.join(releaseDir, `mocr_engine${ext}`);
 const targetDir = path.join(manifestDir, "binaries");
 const target = path.join(targetDir, `mocr_engine-${triple}${ext}`);
 

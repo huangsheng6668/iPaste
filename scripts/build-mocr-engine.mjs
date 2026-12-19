@@ -18,9 +18,10 @@ if (!isSupported) {
 
 const cargoArgs = [
   "build",
+  "--locked",
   "--release",
-  "--manifest-path",
-  "src-tauri/Cargo.toml",
+  "-p",
+  "ipaste",
   "--bin",
   "mocr_engine",
 ];

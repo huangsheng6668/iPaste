@@ -11,7 +11,7 @@ use gpui::{
     div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Entity, Focusable, Render,
     TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions,
 };
-use gpui_platform_spike::{bind_keys, TextInputWindow};
+use ipaste_gpui::{bind_keys, TextInputWindow};
 
 struct SpikeShell {
     input: Entity<TextInputWindow>,
