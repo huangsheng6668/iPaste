@@ -116,3 +116,5 @@ pub const SETTINGS_DEFAULT_WIDTH: f32 = 680.0;
 pub const SETTINGS_DEFAULT_HEIGHT: f32 = 560.0;
 pub const ROW_HEIGHT: f32 = 50.0;
 pub const SPINE_WIDTH: f32 = 2.0;
+pub const CARD_RADIUS: f32 = 8.0;
+pub const CONTROL_RADIUS: f32 = 6.0;

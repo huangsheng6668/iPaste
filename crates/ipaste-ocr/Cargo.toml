@@ -1,0 +1,21 @@
+[package]
+name = "ipaste-ocr"
+version = "1.12.1"
+description = "UI-independent OCR contracts, validation, installer, token splitting, and explicit cloud client for iPaste."
+authors = ["iPaste Contributors"]
+license = "Apache-2.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ipaste-core = { path = "../ipaste-core" }
+base64 = "0.22.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "ico"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

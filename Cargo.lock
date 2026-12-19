@@ -4492,10 +4492,26 @@ version = "1.12.1"
 dependencies = [
  "gpui",
  "ipaste-core",
+ "ipaste-ocr",
  "ipaste-platform",
  "serde_json",
  "tempfile",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "ipaste-ocr"
+version = "1.12.1"
+dependencies = [
+ "base64 0.22.1",
+ "image 0.25.10",
+ "ipaste-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

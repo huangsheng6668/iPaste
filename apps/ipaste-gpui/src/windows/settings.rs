@@ -15,6 +15,7 @@ use crate::theme::{ThemeMode, SPINE_WIDTH};
 use crate::views::settings::about::render_about_section;
 use crate::views::settings::data::render_data_section;
 use crate::views::settings::general::render_general_section;
+use crate::views::settings::ocr::render_ocr_section;
 use crate::views::settings::permissions::render_permissions_section;
 use crate::views::settings::shortcuts::render_shortcuts_section;
 
@@ -25,6 +26,7 @@ pub enum SettingsSection {
     Shortcuts,
     Data,
     Permissions,
+    Ocr,
     About,
 }
 
@@ -98,6 +100,7 @@ impl Render for SettingsWindow {
             (SettingsSection::Shortcuts, strings.settings_shortcuts),
             (SettingsSection::Data, strings.settings_data),
             (SettingsSection::Permissions, strings.settings_permissions),
+            (SettingsSection::Ocr, strings.settings_ocr),
             (SettingsSection::About, strings.settings_about),
         ];
 
@@ -119,6 +122,9 @@ impl Render for SettingsWindow {
                 theme,
             )
             .into_any_element(),
+            SettingsSection::Ocr => {
+                render_ocr_section(&self.settings, strings, theme).into_any_element()
+            }
             SettingsSection::About => render_about_section(
                 env!("CARGO_PKG_VERSION"),
                 &self.release_channel,

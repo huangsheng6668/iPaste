@@ -4,15 +4,18 @@ use gpui::{div, prelude::*, px, Context, IntoElement, Render, Window};
 use ipaste_core::model::Language;
 
 use crate::i18n::strings_for;
+use crate::ocr_state::{reduce_ocr_ui, OcrUiEffect, OcrUiEvent, OcrUiState};
 use crate::theme::ThemeMode;
 use crate::viewer_state::{reduce_viewer, ViewerEffect, ViewerEvent, ViewerState};
 use crate::views::main_panel::toast::render_error_banner;
 use crate::views::viewer::image_stage::render_image_stage;
+use crate::views::viewer::ocr_slot::render_ocr_slot;
 use crate::views::viewer::text_editor::render_text_editor;
 use crate::views::viewer::toolbar::render_viewer_toolbar;
 
 pub struct ClipViewerWindow {
     pub state: ViewerState,
+    pub ocr_state: OcrUiState,
     pub language: Language,
     pub theme_mode: ThemeMode,
 }
@@ -21,6 +24,7 @@ impl ClipViewerWindow {
     pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
         Self {
             state: ViewerState::default(),
+            ocr_state: OcrUiState::default(),
             language: Language::ZhCn,
             theme_mode: ThemeMode::System,
         }
@@ -28,6 +32,12 @@ impl ClipViewerWindow {
 
     pub fn dispatch(&mut self, event: ViewerEvent, cx: &mut Context<Self>) -> Vec<ViewerEffect> {
         let effects = reduce_viewer(&mut self.state, event);
+        cx.notify();
+        effects
+    }
+
+    pub fn dispatch_ocr(&mut self, event: OcrUiEvent, cx: &mut Context<Self>) -> Vec<OcrUiEffect> {
+        let effects = reduce_ocr_ui(&mut self.ocr_state, event);
         cx.notify();
         effects
     }
@@ -77,13 +87,19 @@ impl Render for ClipViewerWindow {
                     .as_ref()
                     .map(|i| i.text.as_str())
                     .unwrap_or("");
-                render_image_stage(
-                    path,
-                    self.state.zoom_percent,
-                    self.state.rotation_degrees,
-                    theme,
-                )
-                .into_any_element()
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(render_image_stage(
+                        path,
+                        self.state.zoom_percent,
+                        self.state.rotation_degrees,
+                        theme,
+                    ))
+                    .child(render_ocr_slot(&self.ocr_state, theme))
+                    .into_any_element()
             } else {
                 render_text_editor(&self.state.draft_text, theme).into_any_element()
             })

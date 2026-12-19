@@ -6,6 +6,7 @@ pub mod events;
 pub mod i18n;
 pub mod keyboard;
 pub mod main_panel_state;
+pub mod ocr_state;
 pub mod search;
 pub mod services;
 mod text_input;

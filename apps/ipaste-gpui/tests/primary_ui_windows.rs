@@ -3,10 +3,15 @@
 use gpui::TestAppContext;
 use ipaste_core::model::{ClipItem, ClipPage, CollectionKind, PanelLayout};
 use ipaste_gpui::main_panel_state::PanelEvent;
+use ipaste_gpui::ocr_state::OcrUiEvent;
 use ipaste_gpui::viewer_state::{ViewerEvent, ViewerHandoff};
 use ipaste_gpui::windows::clip_viewer::ClipViewerWindow;
 use ipaste_gpui::windows::main_panel::MainPanelWindow;
+use ipaste_gpui::windows::ocr_overlay::OcrOverlayWindow;
+use ipaste_gpui::windows::ocr_result::OcrResultWindow;
 use ipaste_gpui::windows::settings::{SettingsSection, SettingsWindow};
+use ipaste_ocr::types::{OcrEngineId, OcrLanguage, OcrResult, OcrWord};
+use ipaste_platform::capture::PhysicalRect;
 
 #[gpui::test]
 fn main_panel_virtualizes_large_page_and_switches_layout_geometry(cx: &mut TestAppContext) {
@@ -118,6 +123,7 @@ fn clip_viewer_and_settings_windows_render_cleanly(cx: &mut TestAppContext) {
         SettingsSection::Shortcuts,
         SettingsSection::Data,
         SettingsSection::Permissions,
+        SettingsSection::Ocr,
         SettingsSection::About,
     ] {
         scx.update(|_window, cx| {
@@ -125,4 +131,68 @@ fn clip_viewer_and_settings_windows_render_cleanly(cx: &mut TestAppContext) {
         });
         scx.run_until_parked();
     }
+}
+
+#[gpui::test]
+fn ocr_overlay_and_result_windows_render_cleanly(cx: &mut TestAppContext) {
+    let (overlay, ocx) = cx
+        .add_window_view(|window, cx| OcrOverlayWindow::new("display-primary".into(), window, cx));
+    ocx.update(|_window, cx| {
+        overlay.update(cx, |o, cx| {
+            o.update_selection(
+                Some(PhysicalRect {
+                    x: 10,
+                    y: 20,
+                    width: 240,
+                    height: 120,
+                }),
+                cx,
+            );
+        });
+    });
+    ocx.run_until_parked();
+    assert!(ocx.read(|app| overlay.read(app).selection.is_some()));
+
+    ocx.update(|_window, cx| {
+        overlay.update(cx, |o, cx| o.cancel(cx));
+    });
+    ocx.run_until_parked();
+    assert!(ocx.read(|app| overlay.read(app).cancelled));
+
+    let (ocr_win, rcx) = cx.add_window_view(OcrResultWindow::new);
+    rcx.update(|_window, cx| {
+        ocr_win.update(cx, |w, cx| {
+            w.dispatch(
+                OcrUiEvent::OpenForImage {
+                    item_id: "shot-1".into(),
+                },
+                cx,
+            );
+            let gen = w.state.generation;
+            w.dispatch(
+                OcrUiEvent::RecognitionCompleted(OcrResult {
+                    generation: gen,
+                    text: "Hello GPUI OCR".into(),
+                    detected_languages: vec!["en".into()],
+                    engine_id: OcrEngineId::Local,
+                    words: vec![OcrWord {
+                        text: "Hello".into(),
+                        left: 0.1,
+                        top: 0.1,
+                        width: 0.2,
+                        height: 0.1,
+                        confidence: 99.0,
+                        line_index: 0,
+                        word_index: 0,
+                    }],
+                    error: None,
+                }),
+                cx,
+            );
+            w.dispatch(OcrUiEvent::SelectLanguage(OcrLanguage::Ja), cx);
+            w.dispatch(OcrUiEvent::ToggleCollapse, cx);
+        });
+    });
+    rcx.run_until_parked();
+    assert!(rcx.read(|app| ocr_win.read(app).state.collapsed));
 }
