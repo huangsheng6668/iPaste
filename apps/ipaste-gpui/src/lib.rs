@@ -1,9 +1,18 @@
-//! iPaste 原生 GPUI 桌面入口（Foundation 引导层 + 文本输入骨架）。
+//! iPaste 原生 GPUI 桌面入口（Foundation 引导层 + Primary UI 状态/视图/窗口）。
 
+pub mod app;
 pub mod bootstrap;
 pub mod events;
+pub mod i18n;
+pub mod keyboard;
+pub mod main_panel_state;
+pub mod search;
 pub mod services;
 mod text_input;
+pub mod theme;
+pub mod viewer_state;
+pub mod views;
+pub mod windows;
 
 pub use bootstrap::AppBootstrap;
 pub use events::EventBus;
