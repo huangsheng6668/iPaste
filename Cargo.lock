@@ -4495,6 +4495,7 @@ dependencies = [
  "ipaste-ocr",
  "ipaste-platform",
  "ipaste-sync",
+ "ipaste-updater",
  "serde_json",
  "tempfile",
  "unicode-segmentation",
@@ -4538,6 +4539,19 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.18",
  "uuid",
+]
+
+[[package]]
+name = "ipaste-updater"
+version = "1.12.1"
+dependencies = [
+ "minisign-verify",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

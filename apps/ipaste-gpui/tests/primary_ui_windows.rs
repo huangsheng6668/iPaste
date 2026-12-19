@@ -14,6 +14,7 @@ use ipaste_gpui::windows::settings::{SettingsSection, SettingsWindow};
 use ipaste_ocr::types::{OcrEngineId, OcrLanguage, OcrResult, OcrWord};
 use ipaste_platform::capture::PhysicalRect;
 use ipaste_sync::lan::service::{LanDeviceView, PendingApproval};
+use ipaste_updater::service::UpdaterState;
 
 #[gpui::test]
 fn main_panel_virtualizes_large_page_and_switches_layout_geometry(cx: &mut TestAppContext) {
@@ -243,4 +244,45 @@ fn pair_approval_event_reaches_ui_under_event_flood(cx: &mut TestAppContext) {
     assert_eq!(dev.send_mode, AutoSyncMode::All);
     assert_eq!(dev.recv_mode, AutoSyncMode::Off);
     assert!(dev.revoked);
+}
+
+#[gpui::test]
+fn about_settings_renders_all_updater_states(cx: &mut TestAppContext) {
+    let (settings, scx) = cx.add_window_view(SettingsWindow::new);
+    scx.update(|_window, cx| {
+        settings.update(cx, |s, cx| s.select_section(SettingsSection::About, cx));
+    });
+
+    let states = [
+        UpdaterState::Idle,
+        UpdaterState::Checking,
+        UpdaterState::UpToDate {
+            current_version: "1.12.1".into(),
+        },
+        UpdaterState::Available {
+            version: "1.13.0".into(),
+            notes: Some("Native GPUI".into()),
+        },
+        UpdaterState::Downloading {
+            version: "1.13.0".into(),
+            downloaded_bytes: 512,
+            total_bytes: Some(1024),
+        },
+        UpdaterState::Verifying {
+            version: "1.13.0".into(),
+        },
+        UpdaterState::ReadyToInstall {
+            version: "1.13.0".into(),
+        },
+        UpdaterState::Error {
+            message: "signature mismatch".into(),
+        },
+    ];
+
+    for state in states {
+        scx.update(|_window, cx| {
+            settings.update(cx, |s, cx| s.set_updater_state(state.clone(), cx));
+        });
+        scx.run_until_parked();
+    }
 }

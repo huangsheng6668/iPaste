@@ -9,6 +9,7 @@ use ipaste_core::util::{
     DEFAULT_APPEND_COPY_TIMEOUT_MINUTES, DEFAULT_OCR_SHORTCUT, DEFAULT_RETENTION_DAYS,
     DEFAULT_SHORTCUT,
 };
+use ipaste_updater::service::UpdaterState;
 
 use crate::i18n::strings_for;
 use crate::theme::{ThemeMode, SPINE_WIDTH};
@@ -39,6 +40,7 @@ pub struct SettingsWindow {
     pub accessibility_granted: bool,
     pub screen_recording_granted: bool,
     pub release_channel: String,
+    pub updater_state: UpdaterState,
 }
 
 impl SettingsWindow {
@@ -49,12 +51,18 @@ impl SettingsWindow {
             theme_mode: ThemeMode::System,
             accessibility_granted: false,
             screen_recording_granted: false,
-            release_channel: "preview".to_string(),
+            release_channel: "native-gpui-preview".to_string(),
+            updater_state: UpdaterState::Idle,
         }
     }
 
     pub fn select_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.active_section = section;
+        cx.notify();
+    }
+
+    pub fn set_updater_state(&mut self, state: UpdaterState, cx: &mut Context<Self>) {
+        self.updater_state = state;
         cx.notify();
     }
 }
@@ -134,6 +142,7 @@ impl Render for SettingsWindow {
             SettingsSection::About => render_about_section(
                 env!("CARGO_PKG_VERSION"),
                 &self.release_channel,
+                &self.updater_state,
                 strings,
                 theme,
             )
