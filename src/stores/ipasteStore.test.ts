@@ -1,12 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
-import type { ClipItem, ClipPage, ClipTypeFilter } from "../types";
+import type { AppSnapshot, ClipItem, ClipPage, ClipTypeFilter } from "../types";
 import { clipMatchesTypeFilter } from "../lib/clipSearch";
+import { useCategoryStore } from "./categoryStore";
 
 vi.mock("../lib/ipasteApi", () => ({
   ipasteApi: {
     listClips: vi.fn(),
     deleteClip: vi.fn(),
+    snapshot: vi.fn(),
   },
 }));
 
@@ -316,5 +318,83 @@ describe("类型筛选（全部/文本/图片）", () => {
 
     expect(store.typeFilter).toBe("all");
     expect(listClipsMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("分类循环顺序（动作页签移除后）", () => {
+  function seedCategories(ids: string[]) {
+    useCategoryStore().categories = ids.map((id, index) => ({
+      id,
+      name: `Category ${id}`,
+      color: "#0D9488",
+      sortOrder: index,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    }));
+  }
+
+  it("allCategoryIds = history → 用户分类，末尾不再有 automation 空位", () => {
+    const store = useIpasteStore();
+    seedCategories(["work", "home"]);
+
+    expect(store.allCategoryIds).toEqual(["history", "work", "home"]);
+    expect(store.allCategoryIds).not.toContain("automation");
+  });
+
+  it("没有分类时循环只剩 history（Tab 不应在 history 与空位之间来回）", () => {
+    const store = useIpasteStore();
+    expect(store.allCategoryIds).toEqual(["history"]);
+  });
+
+  it("选中态若残留已移除的 automation 页签，load() 后回落到 history", async () => {
+    const store = useIpasteStore();
+    // 旧版本可能把 selectedCategoryId 持久化为 "automation"；此处直接写入残留值。
+    store.selectedCategoryId = "automation";
+    // load() 需要的快照接口：本文件其余用例不调用 snapshot，这里补一个空快照。
+    vi.mocked(ipasteApi.snapshot).mockResolvedValue({
+      clips: [],
+      hasMoreClips: false,
+      clipTotalCount: 0,
+      clipTextCount: 0,
+      clipImageCount: 0,
+      categories: [],
+      categoryItems: [],
+      shortcut: "CommandOrControl+Shift+V",
+      isListening: true,
+      isAppendCopyEnabled: false,
+      settings: {
+        shortcut: "CommandOrControl+Shift+V",
+        ocrShortcut: "CommandOrControl+Shift+O",
+        retentionDays: 30,
+        appendCopyTimeoutMinutes: 10,
+        panelOpenBehavior: "history",
+        panelLayout: "top",
+        ocrMode: "fast",
+        ocrEngine: "local",
+        language: "en",
+        cloud: { apiAddress: "", apiKey: "", enabled: false, lastConnectedAt: null },
+        cloudOcr: {
+          openaiProfiles: [],
+          openaiActiveProfileId: "",
+          openaiBaseUrl: "",
+          openaiModel: "",
+          openaiApiKey: "",
+          openaiPrompts: [],
+        },
+      },
+    } satisfies AppSnapshot);
+
+    await store.load();
+
+    expect(store.selectedCategoryId).toBe("history");
+  });
+
+  it("activatePanelDefault：残留 automation 选中态回落到 history", () => {
+    const store = useIpasteStore();
+    store.selectedCategoryId = "automation";
+
+    store.activatePanelDefault();
+
+    expect(store.selectedCategoryId).toBe("history");
   });
 });

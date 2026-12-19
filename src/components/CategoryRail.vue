@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { Plus, Zap } from "lucide-vue-next";
+import { Plus } from "lucide-vue-next";
 import { useDragSort } from "../composables/useDragSort";
 import CategoryRow from "./category/CategoryRow.vue";
 import CategoryContextMenu from "./category/CategoryContextMenu.vue";
@@ -473,17 +473,6 @@ function countLabel(count: number | undefined) {
         @recolor="updateColor(category, $event)"
         @close-color-picker="closeColorPicker"
       />
-
-      <button
-        type="button"
-        class="category-chip category-chip-actions"
-        :class="{ 'category-chip-active': selectedCategoryId === 'automation' }"
-        tabindex="-1"
-        @click="selectCategory('automation')"
-      >
-        <Zap class="size-4" />
-        <span class="category-chip-label">{{ t("automation.entry") }}</span>
-      </button>
     </nav>
 
     <div class="category-create-wrap flex shrink-0 items-center gap-2">

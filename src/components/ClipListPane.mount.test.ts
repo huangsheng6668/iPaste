@@ -26,7 +26,6 @@ function mountPane(overrides: { listRef?: (el: HTMLElement | null) => void } = {
       draggingItemKey: null,
       itemDropTargetKey: null,
       itemDropSide: null,
-      visibleActions: [],
       fallbackGroups: [],
       itemCategoryTags: () => [],
       itemDragStyle: () => undefined,

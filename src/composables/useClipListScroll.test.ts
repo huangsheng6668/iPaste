@@ -120,14 +120,14 @@ describe("useClipListScroll 选中滚动", () => {
     raf.mockRestore();
   });
 
-  it("自动化列表选中 clip-card-selected 的卡片仍在可视区外顶部时向上滚", () => {
+  it("选中卡片在可视区外顶部时向上滚", () => {
     const raf = useSyncRaf();
-    const store = createStore({ selectedCategoryId: "automation" });
+    const store = createStore();
     const scroll = useClipListScroll({ store });
     const element = createScroller({ scrollHeight: 2000, scrollTop: 500, clientHeight: 400 });
     element.getBoundingClientRect = () => ({ top: 0, bottom: 400, left: 0, right: 0 }) as DOMRect;
     element.querySelector = ((selector: string) =>
-      selector.includes("clip-card-selected") ? createSelectedCard({ top: -40, bottom: 0 }) : null) as typeof element.querySelector;
+      selector.includes("clip-mini-card-selected") ? createSelectedCard({ top: -40, bottom: 0 }) : null) as typeof element.querySelector;
     scroll.clipListElement.value = element;
 
     scroll.scheduleSelectedClipScroll();

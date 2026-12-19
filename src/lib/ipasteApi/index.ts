@@ -3,7 +3,6 @@ import { categoriesApi } from "./categories";
 import { settingsApi } from "./settings";
 import { ocrApi } from "./ocr";
 import { deviceSyncApi } from "./deviceSync";
-import { automationsApi } from "./automations";
 import { call } from "./call";
 
 export { call } from "./call";
@@ -14,7 +13,6 @@ export const ipasteApi = {
   ...settingsApi,
   ...ocrApi,
   ...deviceSyncApi,
-  ...automationsApi,
   setMainWindowDragging(dragging: boolean) {
     return call<void>("set_main_window_dragging", { dragging });
   },

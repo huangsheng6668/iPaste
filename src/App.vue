@@ -3,10 +3,6 @@ import { subscribe, type UnlistenFn } from "./platform/events";
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { AlertCircle } from "lucide-vue-next";
 import ClipContextMenu from "./components/ClipContextMenu.vue";
-import AutomationContextMenu from "./components/AutomationContextMenu.vue";
-import AutomationDetailDialog from "./components/AutomationDetailDialog.vue";
-import AutomationEditorDialog from "./components/AutomationEditorDialog.vue";
-import AutomationImportPreviewDialog from "./components/AutomationImportPreviewDialog.vue";
 // 辅助窗口按 kind 懒加载：5 类窗口共用同一份 App.vue 入口，静态导入会让每个
 // 窗口（含全局快捷键即时拉起的 OCR 遮罩/结果窗）都先下载全量组件代码再渲染
 // 一个分支。拆成异步 chunk 后各窗口只拉取自己需要的部分，遮罩窗可见更快。
@@ -25,7 +21,6 @@ import KeyboardActionBar from "./components/KeyboardActionBar.vue";
 import UpdateDialog from "./components/UpdateDialog.vue";
 import { useUpdater } from "./composables/useUpdater";
 import { useAppEvents } from "./composables/useAppEvents";
-import { useAutomationFlow } from "./composables/useAutomationFlow";
 import { useClipContextMenu } from "./composables/useClipContextMenu";
 import { useClipListScroll } from "./composables/useClipListScroll";
 import { useDragSort } from "./composables/useDragSort";
@@ -44,17 +39,15 @@ import { ipasteApi } from "./lib/ipasteApi";
 import { useIpasteStore } from "./stores/ipasteStore";
 import { useSettingsStore } from "./stores/settingsStore";
 import { useCategoryStore } from "./stores/categoryStore";
-import { useAutomationStore } from "./stores/automationStore";
 import { useCloudSyncStore } from "./stores/cloudSyncStore";
 import { showError, useUiStore } from "./stores/uiStore";
 import { SEND_TARGET_ALL } from "./lib/deviceDisplay";
 import { IPASTE_EVENTS } from "./types/generated/events";
-import type { AutomationAction, Category, CategoryItem, ClipViewItem } from "./types";
+import type { Category, CategoryItem, ClipViewItem } from "./types";
 
 const store = useIpasteStore();
 const settingsStore = useSettingsStore();
 const categoryStore = useCategoryStore();
-const automationStore = useAutomationStore();
 const cloudSyncStore = useCloudSyncStore();
 const updater = useUpdater();
 // 窗口类型的唯一来源（useWindowRoute）：模板与脚本都读同一个值。
@@ -133,48 +126,16 @@ const {
   clearQuickPreviewTimer,
 } = quickPreview;
 
-const automationFlow = useAutomationFlow(store, hidePanelFromUi);
-const {
-  automationEditorOpen,
-  automationEditorAction,
-  automationContextMenu,
-  automationDetailOpen,
-  automationDetailAction,
-  importPreviewOpen,
-  importPreviewItems,
-  confirmImportAutomations,
-  cancelImportAutomations,
-  importFileInput,
-  selectActionCard,
-  runSelectedAction,
-  openAutomationEditor,
-  saveAutomation,
-  deleteAutomationAction,
-  copyAutomationCommand,
-  openAutomationContextMenu,
-  closeAutomationContextMenu,
-  openAutomationDetail,
-  exportAllAutomations,
-  triggerImport,
-  onImportFileSelected,
-  watchClosePanelRequest,
-} = automationFlow;
-
 const panelKeyboard = usePanelKeyboard({
-  // store 派生的面板态：键位表据此决定落点（automation 页签 vs 条目列表）。
+  // store 派生的面板态：键位表据此决定落点。
   context: () => ({
-    isAutomationMode: store.selectedCategoryId === "automation",
     hasSearchQuery: store.search.trim() !== "",
   }),
   dispatch: dispatchPanelCommand,
   quickPreview,
   clipMenu,
   closeFloatingLayers,
-  isModalOpen: () =>
-    automationEditorOpen.value ||
-    importPreviewOpen.value ||
-    automationDetailOpen.value ||
-    updater.updateDialogOpen.value,
+  isModalOpen: () => updater.updateDialogOpen.value,
   isEditingName: () => editingClipKey.value !== null || editingCategoryId.value !== null,
 });
 const { handleKeydown, handleKeyup } = panelKeyboard;
@@ -276,8 +237,6 @@ onMounted(async () => {
   setupWatches();
 
   await store.load();
-  await automationStore.loadAutomations();
-  watchClosePanelRequest();
   await useAppEvents(store);
   if (isTauri) {
     scheduleSilentUpdateCheck();
@@ -463,13 +422,6 @@ function selectClipCard(index: number) {
   store.setSelectedIndex(index);
 }
 
-/** 移动 automation 选择：与原实现的上下界钳制一致。 */
-function moveAutomationSelection(delta: number) {
-  automationStore.selectedActionIndex = delta > 0
-    ? Math.min(automationStore.selectedActionIndex + delta, Math.max(automationStore.visibleActions.length - 1, 0))
-    : Math.max(automationStore.selectedActionIndex + delta, 0);
-}
-
 function focusSearchInput() {
   const input = document.querySelector<HTMLInputElement>(".raycast-search-input");
   input?.focus();
@@ -481,71 +433,40 @@ function focusSearchInput() {
  * 键位判定在 panelKeymap，这里只负责"按当前页签执行哪段副作用"。
  */
 function dispatchPanelCommand(command: PanelCommand, ctx: PanelContext) {
-  const selectedAction = () => automationStore.visibleActions[automationStore.selectedActionIndex];
-
   switch (command.type) {
     case "move":
-      if (ctx.isAutomationMode) {
-        moveAutomationSelection(command.delta);
-      } else {
-        store.moveSelection(command.delta);
-      }
+      store.moveSelection(command.delta);
       return;
 
     case "activate":
-      if (ctx.isAutomationMode) {
-        const action = selectedAction();
-        if (action) runSelectedAction(action);
-      } else {
-        void store.applySelected();
-      }
+      void store.applySelected();
       return;
 
-    case "copy":
-      if (ctx.isAutomationMode) {
-        const action = selectedAction();
-        if (action) void copyAutomationCommand(action);
+    case "copy": {
+      const item = store.visibleItems[store.selectedIndex];
+      if (item) void store.copyItem(item);
+      return;
+    }
+
+    case "delete": {
+      const item = store.visibleItems[store.selectedIndex];
+      if (!item) return;
+
+      const key = contextItemKey(item);
+      // 键盘两击确认统一走 deleteConfirm；pendingDeleteContextKey 只属于右键菜单。
+      if (pendingDeleteByKey.value === key) {
+        void clipMenu.deleteSelectedItem(item);
       } else {
-        const item = store.visibleItems[store.selectedIndex];
-        if (item) void store.copyItem(item);
+        pendingDeleteByKey.value = key;
       }
       return;
-
-    case "delete":
-      if (ctx.isAutomationMode) {
-        const action = selectedAction();
-        if (action) void deleteAutomationAction(action);
-      } else {
-        const item = store.visibleItems[store.selectedIndex];
-        if (!item) return;
-
-        const key = contextItemKey(item);
-        // 键盘两击确认统一走 deleteConfirm；pendingDeleteContextKey 只属于右键菜单。
-        if (pendingDeleteByKey.value === key) {
-          void clipMenu.deleteSelectedItem(item);
-        } else {
-          pendingDeleteByKey.value = key;
-        }
-      }
-      return;
+    }
 
     case "openViewer": {
       const item = store.visibleItems[store.selectedIndex];
       if (item) void openClipViewer(item);
       return;
     }
-
-    case "editAction": {
-      const action = selectedAction();
-      if (action) openAutomationEditor(action);
-      return;
-    }
-
-    case "toggleCategory":
-      closeFloatingLayers();
-      finishEditingCategory();
-      store.selectCategory(store.selectedCategoryId === "automation" ? "history" : "automation");
-      return;
 
     case "cycleCategory": {
       const categoryIds = store.allCategoryIds;
@@ -592,9 +513,6 @@ function dispatchPanelCommand(command: PanelCommand, ctx: PanelContext) {
         return;
       }
       void hidePanelFromUi();
-      return;
-
-    case "none":
       return;
   }
 }
@@ -661,13 +579,11 @@ function scheduleSilentUpdateCheck() {
 }
 
 const selectedClipItem = computed(() => store.visibleItems[store.selectedIndex] ?? null);
-const selectedAutomationAction = computed(() => automationStore.visibleActions[automationStore.selectedActionIndex] ?? null);
 
 const nextCategoryLabel = computed(() => {
   const categoryNamesById = new Map<string, string>([
     ["history", t("category.history")],
     ...categoryStore.categories.map((c) => [c.id, categoryDisplayName(c.name)] as const),
-    ["automation", t("automation.entry")],
   ]);
   const ids = store.allCategoryIds;
   const currentIndex = ids.indexOf(store.selectedCategoryId);
@@ -764,7 +680,7 @@ const nextCategoryLabel = computed(() => {
       <ClipListPane
         :list-ref="setClipListElement"
         :items="store.visibleItems"
-        :selected-index="store.selectedCategoryId === 'automation' ? automationStore.selectedActionIndex : store.selectedIndex"
+        :selected-index="store.selectedIndex"
         :selected-category-id="store.selectedCategoryId"
         :type-filter="store.typeFilter"
         :has-search-query="store.search.trim() !== ''"
@@ -776,7 +692,6 @@ const nextCategoryLabel = computed(() => {
         :dragging-item-key="draggingItemKey"
         :item-drop-target-key="itemDropTargetKey"
         :item-drop-side="itemDropSide"
-        :visible-actions="automationStore.visibleActions"
         :fallback-groups="store.fallbackGroups"
         :item-category-tags="itemCategoryTags"
         :item-drag-style="itemDragStyle"
@@ -792,31 +707,20 @@ const nextCategoryLabel = computed(() => {
         @reorder-pointer-down="startItemDrag"
         @hover-preview="hoverPreviewItem"
         @leave-preview="clearHoveredPreviewItem"
-        @select-action="(action) => selectActionCard(automationStore.visibleActions.findIndex((a: AutomationAction) => a.id === action.id))"
-        @run-action="runSelectedAction"
-        @edit-action="openAutomationEditor"
-        @delete-action="deleteAutomationAction"
-        @copy-action="copyAutomationCommand"
-        @open-action-context-menu="openAutomationContextMenu($event.action, { clientX: $event.x, clientY: $event.y } as MouseEvent)"
-        @create-action="openAutomationEditor(null)"
       />
 
       <!-- Right Pane: Real-Time Inspector Preview -->
       <ClipInspectorPane
         :item="selectedClipItem"
-        :automation-action="selectedAutomationAction"
-        :mode="store.selectedCategoryId === 'automation' ? 'actions' : 'clip'"
         @copy="store.copyItem"
         @apply="store.applyItem"
         @expand="openClipViewer"
         @ocr="(item) => openClipViewer(item, true)"
-        @run-automation="runSelectedAction"
       />
     </div>
 
     <!-- Bottom Keyboard Action Bar -->
     <KeyboardActionBar
-      :mode="store.selectedCategoryId === 'automation' ? 'automation' : 'history'"
       :is-mac="isMacOs"
       :next-category-name="nextCategoryLabel"
     />
@@ -846,49 +750,5 @@ const nextCategoryLabel = computed(() => {
       @schedule-close-send-submenu="scheduleCloseSendSubmenu"
       @reset-pending-delete="resetPendingDelete"
     />
-
-    <AutomationEditorDialog
-      :open="automationEditorOpen"
-      :action="automationEditorAction"
-      @save="saveAutomation"
-      @cancel="automationEditorOpen = false"
-    />
-
-    <AutomationImportPreviewDialog
-      :open="importPreviewOpen"
-      :items="importPreviewItems"
-      @confirm="void confirmImportAutomations()"
-      @cancel="cancelImportAutomations"
-    />
-
-    <AutomationDetailDialog
-      :open="automationDetailOpen"
-      :action="automationDetailAction"
-      @run="(action) => { runSelectedAction(action); automationDetailOpen = false; }"
-      @close="automationDetailOpen = false"
-    />
-
-    <AutomationContextMenu
-      v-if="automationContextMenu"
-      :automation="automationContextMenu.action"
-      :x="automationContextMenu.x"
-      :y="automationContextMenu.y"
-      @run="runSelectedAction(automationContextMenu.action)"
-      @edit="openAutomationEditor(automationContextMenu.action)"
-      @copy="copyAutomationCommand(automationContextMenu.action)"
-      @detail="openAutomationDetail(automationContextMenu.action)"
-      @delete="deleteAutomationAction(automationContextMenu.action)"
-      @import="triggerImport"
-      @export="exportAllAutomations"
-      @close="closeAutomationContextMenu"
-    />
-
-    <input
-      ref="importFileInput"
-      type="file"
-      accept=".json"
-      class="hidden"
-      @change="onImportFileSelected"
-    >
   </main>
 </template>

@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type CSSProperties, type ComponentPublicInstance } from "vue";
-import { Image, Inbox, Type, Zap } from "lucide-vue-next";
+import { Image, Inbox, Type } from "lucide-vue-next";
 import ClipCard from "./ClipCard.vue";
-import AutomationCard from "./AutomationCard.vue";
 import { t } from "../i18n";
 import { categoryColorVars } from "../lib/categoryColors";
 import { contextItemKey } from "../lib/clipKeys";
 import { categoryDisplayName } from "../lib/format";
-import type { AutomationAction, Category, CategoryItem, ClipTypeFilter, ClipViewItem } from "../types";
+import type { Category, CategoryItem, ClipTypeFilter, ClipViewItem } from "../types";
 
 const props = defineProps<{
   // 根节点 .raycast-left-pane 是滚动容器；父组件经此拿到 DOM 以做触底加载与选中滚动
@@ -25,7 +24,6 @@ const props = defineProps<{
   draggingItemKey: string | null;
   itemDropTargetKey: string | null;
   itemDropSide: "before" | "after" | null;
-  visibleActions: AutomationAction[];
   fallbackGroups: { category: Category; items: CategoryItem[] }[];
   itemCategoryTags: (item: ClipViewItem) => Category[];
   itemDragStyle: (item: ClipViewItem) => CSSProperties | undefined;
@@ -44,14 +42,6 @@ const emit = defineEmits<{
   reorderPointerDown: [payload: { item: ClipViewItem; index: number; event: PointerEvent }];
   hoverPreview: [item: ClipViewItem];
   leavePreview: [item: ClipViewItem];
-  // Automation events
-  selectAction: [action: AutomationAction];
-  runAction: [action: AutomationAction];
-  editAction: [action: AutomationAction];
-  deleteAction: [action: AutomationAction];
-  copyAction: [action: AutomationAction];
-  openActionContextMenu: [payload: { action: AutomationAction; x: number; y: number }];
-  createAction: [];
 }>();
 
 function forwardListRef(el: Element | ComponentPublicInstance | null) {
@@ -199,50 +189,8 @@ const emptyState = computed(() => {
     class="raycast-left-pane"
     @scroll="handleScroll"
   >
-    <!-- Automations list if automation category selected -->
-    <template v-if="selectedCategoryId === 'automation'">
-      <div
-        v-if="visibleActions.length"
-        class="flex flex-col gap-1.5"
-      >
-        <AutomationCard
-          v-for="(action, index) in visibleActions"
-          :key="action.id"
-          :action="action"
-          :selected="selectedIndex === index"
-          @click="emit('selectAction', action)"
-          @run="emit('runAction', action)"
-          @edit="emit('editAction', action)"
-          @delete="emit('deleteAction', action)"
-          @copy="emit('copyAction', action)"
-          @open-context-menu="emit('openActionContextMenu', { action, x: $event.x, y: $event.y })"
-        />
-      </div>
-      <div
-        v-else
-        class="empty-state py-12"
-      >
-        <div class="empty-state-icon">
-          <Zap class="size-6 text-[var(--accent)]" />
-        </div>
-        <h2 class="text-sm font-semibold text-[var(--text-1)]">
-          {{ t("automation.entry") }}
-        </h2>
-        <p class="text-xs text-[var(--text-3)]">
-          {{ t("automation.noActions") }}
-        </p>
-        <button
-          type="button"
-          class="btn-primary mt-3 text-xs"
-          @click="emit('createAction')"
-        >
-          {{ t("automation.newAction") }}
-        </button>
-      </div>
-    </template>
-
     <!-- Search fallback groups -->
-    <template v-else-if="fallbackGroups.length">
+    <template v-if="fallbackGroups.length">
       <div class="flex flex-col gap-3">
         <section
           v-for="group in fallbackGroups"

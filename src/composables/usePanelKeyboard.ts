@@ -12,7 +12,7 @@ type ClipMenuApi = ReturnType<typeof useClipContextMenu>;
 
 export type PanelKeyboardDeps = {
   /** store 派生的面板态（每次按键实时求值）；事件目标相关的搜索框判定由本层补全。 */
-  context: () => Pick<PanelContext, "isAutomationMode" | "hasSearchQuery">;
+  context: () => Pick<PanelContext, "hasSearchQuery">;
   /** 命令落点：App.vue 注入，逐条对应拆分前各分支体的实现。 */
   dispatch: PanelDispatch;
   /** 快速预览与右键菜单的按键优先级（先于键位表处理）。 */

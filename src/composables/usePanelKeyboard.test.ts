@@ -76,7 +76,7 @@ function setupDeps(overrides: Record<string, unknown> = {}) {
   const closeFloatingLayers = vi.fn();
 
   const deps = {
-    context: () => ({ isAutomationMode: false, hasSearchQuery: false }),
+    context: () => ({ hasSearchQuery: false }),
     dispatch,
     quickPreview,
     clipMenu,
@@ -104,20 +104,14 @@ describe("usePanelKeyboard 路由：命令派发", () => {
     keyboard.handleKeydown(event);
 
     expect(lastCommand(dispatch)).toEqual({ type: "activate" });
-    expect(lastContext(dispatch).isAutomationMode).toBe(false);
     expect(event.defaultPrevented).toBe(true);
   });
 
-  it("Enter：automation 页签下上下文标记为 automation", () => {
-    const { deps, dispatch } = setupDeps({
-      context: () => ({ isAutomationMode: true, hasSearchQuery: false }),
-    });
-    const keyboard = usePanelKeyboard(deps);
+  it("Enter：上下文只含搜索态，不再有动作页签标记", () => {
+    const { deps, dispatch } = setupDeps();
+    usePanelKeyboard(deps).handleKeydown(createFakeEvent({ key: "Enter" }));
 
-    keyboard.handleKeydown(createFakeEvent({ key: "Enter" }));
-
-    expect(lastCommand(dispatch)).toEqual({ type: "activate" });
-    expect(lastContext(dispatch).isAutomationMode).toBe(true);
+    expect(lastContext(dispatch)).not.toHaveProperty("isAutomationMode");
   });
 
   it("Ctrl+C：派发 copy", () => {
@@ -146,14 +140,10 @@ describe("usePanelKeyboard 路由：命令派发", () => {
     expect(event.defaultPrevented).toBe(false);
   });
 
-  it("Space：非搜索框派发 openViewer；automation 页签派发 none；搜索框内不接管", () => {
+  it("Space：非搜索框派发 openViewer（作用于当前 history/category 条目）；搜索框内不接管", () => {
     const history = setupDeps();
     usePanelKeyboard(history.deps).handleKeydown(createFakeEvent({ key: " " }));
     expect(lastCommand(history.dispatch)).toEqual({ type: "openViewer" });
-
-    const automation = setupDeps({ context: () => ({ isAutomationMode: true, hasSearchQuery: false }) });
-    usePanelKeyboard(automation.deps).handleKeydown(createFakeEvent({ key: " " }));
-    expect(lastCommand(automation.dispatch)).toEqual({ type: "none" });
 
     const search = setupDeps();
     const searchEvent = createFakeEvent({ key: " ", target: createSearchInput(null) });
@@ -162,12 +152,24 @@ describe("usePanelKeyboard 路由：命令派发", () => {
     expect(searchEvent.defaultPrevented).toBe(false);
   });
 
-  it("Ctrl+K / Tab / Shift+Tab：分别派发切换与循环命令", () => {
+  it("Ctrl/Cmd+K：动作页签快捷键已移除，不派发任何命令（也不 preventDefault）", () => {
+    const { deps, dispatch } = setupDeps();
+    const event = createFakeEvent({ key: "k", ctrlKey: true });
+    usePanelKeyboard(deps).handleKeydown(event);
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(event.defaultPrevented).toBe(false);
+
+    const mac = setupDeps();
+    const macEvent = createFakeEvent({ key: "K", metaKey: true });
+    usePanelKeyboard(mac.deps).handleKeydown(macEvent);
+    expect(mac.dispatch).not.toHaveBeenCalled();
+    expect(macEvent.defaultPrevented).toBe(false);
+  });
+
+  it("Tab / Shift+Tab：派发分类循环命令（history 与用户分类之间循环，无动作页签空位）", () => {
     const keyboardSetup = setupDeps();
     const keyboard = usePanelKeyboard(keyboardSetup.deps);
-
-    keyboard.handleKeydown(createFakeEvent({ key: "k", ctrlKey: true }));
-    expect(lastCommand(keyboardSetup.dispatch)).toEqual({ type: "toggleCategory" });
 
     keyboard.handleKeydown(createFakeEvent({ key: "Tab" }));
     expect(lastCommand(keyboardSetup.dispatch)).toEqual({ type: "cycleCategory", delta: 1 });
@@ -176,7 +178,7 @@ describe("usePanelKeyboard 路由：命令派发", () => {
     expect(lastCommand(keyboardSetup.dispatch)).toEqual({ type: "cycleCategory", delta: -1 });
   });
 
-  it("Backspace / Delete：派发 delete（搜索框内不接管）", () => {
+  it("Backspace / Delete：只对 history/category 条目派发 delete（搜索框内不接管）", () => {
     const backspace = setupDeps();
     usePanelKeyboard(backspace.deps).handleKeydown(createFakeEvent({ key: "Backspace" }));
     expect(lastCommand(backspace.dispatch)).toEqual({ type: "delete" });
@@ -186,19 +188,19 @@ describe("usePanelKeyboard 路由：命令派发", () => {
     expect(inSearch.dispatch).not.toHaveBeenCalled();
   });
 
-  it("E：automation 页签派发 editAction，普通页签不接管", () => {
-    const automation = setupDeps({ context: () => ({ isAutomationMode: true, hasSearchQuery: false }) });
-    usePanelKeyboard(automation.deps).handleKeydown(createFakeEvent({ key: "e" }));
-    expect(lastCommand(automation.dispatch)).toEqual({ type: "editAction" });
+  it("E：动作编辑键已移除，不派发任何命令（搜索框外与搜索框内皆然）", () => {
+    const outside = setupDeps();
+    usePanelKeyboard(outside.deps).handleKeydown(createFakeEvent({ key: "e" }));
+    expect(outside.dispatch).not.toHaveBeenCalled();
 
-    const history = setupDeps();
-    usePanelKeyboard(history.deps).handleKeydown(createFakeEvent({ key: "e" }));
-    expect(history.dispatch).not.toHaveBeenCalled();
+    const inSearch = setupDeps();
+    usePanelKeyboard(inSearch.deps).handleKeydown(createFakeEvent({ key: "E", target: createSearchInput(null) }));
+    expect(inSearch.dispatch).not.toHaveBeenCalled();
   });
 
   it("Escape：派发 escape，搜索态在上下文里标记", () => {
     const { deps, dispatch } = setupDeps({
-      context: () => ({ isAutomationMode: false, hasSearchQuery: true }),
+      context: () => ({ hasSearchQuery: true }),
     });
     const keyboard = usePanelKeyboard(deps);
 

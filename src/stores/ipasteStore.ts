@@ -71,7 +71,6 @@ export const useIpasteStore = defineStore("ipaste", () => {
   const selectedCategoryId = ref<string>("history");
   const selectedIndex = ref(0);
   const search = ref("");
-  const closePanelRequested = ref(false);
   const isListening = ref(true);
   const isAppendCopyEnabled = ref(false);
   const isLoading = ref(false);
@@ -112,8 +111,8 @@ export const useIpasteStore = defineStore("ipaste", () => {
     category.categories.find((entry) => entry.id === selectedCategoryId.value),
   );
 
-  /** 键盘循环切换分类用的完整顺序：history → 自定义分类 → automation。 */
-  const allCategoryIds = computed(() => ["history", ...category.categories.map((entry) => entry.id), "automation"]);
+  /** 键盘循环切换分类用的完整顺序：history → 自定义分类。 */
+  const allCategoryIds = computed(() => ["history", ...category.categories.map((entry) => entry.id)]);
 
   // 包装对象走 WeakMap 缓存（lib/clipViewItems）：底层条目不变则引用不变，
   // 避免每次重算生成全新对象导致全列表卡片重渲染。
@@ -677,6 +676,5 @@ export const useIpasteStore = defineStore("ipaste", () => {
     patchItem,
     applyCaptured,
     applyClipUpdate,
-    closePanelRequested,
   };
 });

@@ -11,7 +11,6 @@
 export type ClipType = "text" | "link" | "color" | "image" | "file" | "html";
 /** 历史面板的类型筛选："text" 涵盖一切可搜索的文本类（text/link/color/html/file），"image" 仅图片。 */
 export type ClipTypeFilter = "all" | "text" | "image";
-export type AutomationStatus = "idle" | "running" | "success" | "failed" | "timed_out";
 export type SyncState = "local" | "syncing" | "synced" | "conflict";
 
 import type { ClipItem as ClipItemGen } from "./types/generated/ClipItem";
@@ -28,10 +27,6 @@ import type { OcrMode } from "./types/generated/OcrMode";
 import type { PanelLayout } from "./types/generated/PanelLayout";
 import type { PanelOpenBehavior } from "./types/generated/PanelOpenBehavior";
 import type { OcrInstallStatus as OcrInstallStatusGen } from "./types/generated/OcrInstallStatus";
-import type { AutomationAction as AutomationActionGen } from "./types/generated/AutomationAction";
-import type { AutomationRunSummary as AutomationRunSummaryGen } from "./types/generated/AutomationRunSummary";
-import type { AutomationRunDetail as AutomationRunDetailGen } from "./types/generated/AutomationRunDetail";
-import type { AutomationInput } from "./types/generated/AutomationInput";
 import type { ClipboardCaptured } from "./types/generated/ClipboardCaptured";
 import type { SettingsChanged } from "./types/generated/SettingsChanged";
 import type { ClipUpdate } from "./types/generated/ClipUpdate";
@@ -75,15 +70,9 @@ export type SearchResult =
 
 export type OcrInstallStatus = Omit<OcrInstallStatusGen, "mode"> & { mode: OcrMode | "mocr" };
 
-export type AutomationRunSummary = Omit<AutomationRunSummaryGen, "status"> & { status: AutomationStatus };
-
-export type AutomationRunDetail = Omit<AutomationRunDetailGen, "status"> & { status: AutomationStatus };
-
-export type AutomationAction = Omit<AutomationActionGen, "lastRun"> & { lastRun: AutomationRunSummary | null };
-
 // —— 直接再导出（形状与前端现状一致）——
 
-export type { AppInfo, AutomationInput, CloudSettings, ClipUpdate, OcrInstallProgress, ImageOcrResult, ImageOcrWord };
+export type { AppInfo, CloudSettings, ClipUpdate, OcrInstallProgress, ImageOcrResult, ImageOcrWord };
 export type { ScreenshotSelection, OcrResultPayload };
 export type { AppSettings, Language, OcrEngine, OcrMode, PanelLayout, PanelOpenBehavior };
 export type { CloudOcrSettings } from "./types/generated/CloudOcrSettings";
@@ -132,9 +121,3 @@ export type ClipUpdatedEvent = {
   item: ClipItem | CategoryItem;
   mergedFromId?: string;
 };
-
-// automation.rs 的三个事件 payload 由 serde_json::json! 内联构造，无 Rust 结构体，
-// 暂留前端手写（第 2 阶段拆 ocr/automation 时再评估是否建结构体）。
-export type AutomationRunStartedEvent = { runId: string; automationId: string; startedAt: string };
-export type AutomationRunOutputEvent = { runId: string; automationId: string; stream: "stdout" | "stderr"; chunk: string };
-export type AutomationRunFinishedEvent = { runId: string; automationId: string; status: AutomationStatus; exitCode?: number | null; startedAt: string; finishedAt: string };

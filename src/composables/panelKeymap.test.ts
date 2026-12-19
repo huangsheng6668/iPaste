@@ -19,7 +19,6 @@ function keyEvent(init: {
 
 function context(overrides: Partial<PanelContext> = {}): PanelContext {
   return {
-    isAutomationMode: false,
     isSearchTarget: false,
     hasSearchQuery: false,
     hasSearchSelection: false,
@@ -30,14 +29,12 @@ function context(overrides: Partial<PanelContext> = {}): PanelContext {
 const primary = { ctrlKey: true };
 
 describe("commandFor：组合键（Ctrl/Cmd）", () => {
-  it("K：切换 automation 与普通页签（含 Cmd 变体）", () => {
-    expect(commandFor(keyEvent({ key: "k", ...primary }), context())).toEqual({ type: "toggleCategory" });
-    expect(commandFor(keyEvent({ key: "K", metaKey: true }), context())).toEqual({ type: "toggleCategory" });
-  });
-
-  it("K：带 Shift / Alt 不匹配（原实现同样要求无这两者）", () => {
+  it("K：动作页签已移除——Ctrl/Cmd+K 不再映射任何命令（不得静默改绑）", () => {
+    expect(commandFor(keyEvent({ key: "k", ...primary }), context())).toBeNull();
+    expect(commandFor(keyEvent({ key: "K", metaKey: true }), context())).toBeNull();
     expect(commandFor(keyEvent({ key: "k", ctrlKey: true, shiftKey: true }), context())).toBeNull();
     expect(commandFor(keyEvent({ key: "k", ctrlKey: true, altKey: true }), context())).toBeNull();
+    expect(commandFor(keyEvent({ key: "k", ...primary }), context({ isSearchTarget: true }))).toBeNull();
   });
 
   it("F：聚焦搜索", () => {
@@ -73,34 +70,42 @@ describe("commandFor：Tab / Escape / Enter", () => {
     expect(commandFor(keyEvent({ key: "Escape" }), context({ isSearchTarget: true, hasSearchQuery: true }))).toEqual({ type: "escape" });
   });
 
-  it("Enter：激活（搜索框内同样生效，与原实现一致）", () => {
+  it("Enter：只激活当前选中的 history/category 条目（搜索框内同样生效，与原实现一致）", () => {
     expect(commandFor(keyEvent({ key: "Enter" }), context())).toEqual({ type: "activate" });
     expect(commandFor(keyEvent({ key: "Enter" }), context({ isSearchTarget: true }))).toEqual({ type: "activate" });
   });
 });
 
 describe("commandFor：Space / E / 删除", () => {
-  it("Space：普通页签打开查看器；automation 页签消费但不动作；搜索框内放行", () => {
+  it("Space：打开查看器；搜索框内放行（动作页签的「消费但不动作」分支已随功能移除）", () => {
     expect(commandFor(keyEvent({ key: " " }), context())).toEqual({ type: "openViewer" });
     expect(commandFor(keyEvent({ key: "Spacebar" }), context())).toEqual({ type: "openViewer" });
-    expect(commandFor(keyEvent({ key: " " }), context({ isAutomationMode: true }))).toEqual({ type: "none" });
     expect(commandFor(keyEvent({ key: " " }), context({ isSearchTarget: true }))).toBeNull();
   });
 
-  it("E：仅 automation 页签且不在搜索框内可编辑动作", () => {
-    expect(commandFor(keyEvent({ key: "e" }), context({ isAutomationMode: true }))).toEqual({ type: "editAction" });
-    expect(commandFor(keyEvent({ key: "E" }), context({ isAutomationMode: true }))).toEqual({ type: "editAction" });
+  it("E：动作编辑键已移除——任何情况下都不产生命令（不得静默改绑）", () => {
     expect(commandFor(keyEvent({ key: "e" }), context())).toBeNull();
-    expect(commandFor(keyEvent({ key: "e" }), context({ isAutomationMode: true, isSearchTarget: true }))).toBeNull();
-    expect(commandFor(keyEvent({ key: "e", ctrlKey: true }), context({ isAutomationMode: true }))).toBeNull();
-    expect(commandFor(keyEvent({ key: "e", altKey: true }), context({ isAutomationMode: true }))).toBeNull();
+    expect(commandFor(keyEvent({ key: "E" }), context())).toBeNull();
+    expect(commandFor(keyEvent({ key: "e" }), context({ isSearchTarget: true }))).toBeNull();
+    expect(commandFor(keyEvent({ key: "e", ctrlKey: true }), context())).toBeNull();
+    expect(commandFor(keyEvent({ key: "e", altKey: true }), context())).toBeNull();
   });
 
-  it("Backspace / Delete：不在搜索框内时删除", () => {
+  it("Backspace / Delete：只作用于 history/category 条目（搜索框内不生效）", () => {
     expect(commandFor(keyEvent({ key: "Backspace" }), context())).toEqual({ type: "delete" });
     expect(commandFor(keyEvent({ key: "Delete" }), context())).toEqual({ type: "delete" });
     expect(commandFor(keyEvent({ key: "Backspace" }), context({ isSearchTarget: true }))).toBeNull();
     expect(commandFor(keyEvent({ key: "Delete" }), context({ isSearchTarget: true }))).toBeNull();
+  });
+
+  it("键位表不再存在「已消费但不动作」的 none 命令", () => {
+    const keys = [" ", "e", "Enter", "Delete", "Backspace", "Tab", "Escape", "k"];
+    for (const key of keys) {
+      for (const isSearchTarget of [false, true]) {
+        const command = commandFor(keyEvent({ key, ctrlKey: key === "k" }), context({ isSearchTarget }));
+        expect(command?.type).not.toBe("none");
+      }
+    }
   });
 });
 

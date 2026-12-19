@@ -6,12 +6,9 @@ import { t } from "../i18n";
 import type { I18nKey } from "../i18n";
 import { useUiStore } from "../stores/uiStore";
 import { useSettingsStore } from "../stores/settingsStore";
-import { useAutomationStore } from "../stores/automationStore";
 import type { useIpasteStore } from "../stores/ipasteStore";
 import type {
   AppendCopyChangedEvent,
-  AutomationRunFinishedEvent,
-  AutomationRunStartedEvent,
   CapturedEvent,
   ClipUpdatedEvent,
   ListeningChangedEvent,
@@ -25,16 +22,14 @@ import type { PairRequested } from "../types/generated/PairRequested";
 type IpasteStore = ReturnType<typeof useIpasteStore>;
 
 /**
- * 主窗口的全局事件接线（原 ipasteStore.bindEvents + store 底部的 automation 事件块）。
- * 搬家逻辑零改动：数据写回仍经 store 的 refs/actions；automation 事件直接操作
- * store 的 automations/closePanelRequested。
+ * 主窗口的全局事件接线（原 ipasteStore.bindEvents）。
+ * 搬家逻辑零改动：数据写回仍经 store 的 refs/actions。
  */
 export async function useAppEvents(store: IpasteStore): Promise<void> {
   if (!isTauri) return;
 
   const ui = useUiStore();
   const settings = useSettingsStore();
-  const automation = useAutomationStore();
 
   // 面板可见性跟踪：隐藏期间跳过事件驱动的列表更新（捕获/条目变更/同步
   // 刷新）——隐藏的 webview 不需要为每条剪贴板事件跑响应式更新；面板重新
@@ -89,27 +84,6 @@ export async function useAppEvents(store: IpasteStore): Promise<void> {
       ocrCloudKeyMissing: "ocrScreenshot.errorOcrCloudKeyMissing",
     };
     ui.pushToast(t(keyByCode[payload.code] ?? "ocrScreenshot.recognizeFailed"));
-  });
-
-  await subscribe<AutomationRunStartedEvent>(IPASTE_EVENTS.automationRunStarted, (payload) => {
-    const { automationId, runId, startedAt } = payload;
-    const action = automation.automations.find((entry) => entry.id === automationId);
-    if (action) {
-      action.lastRun = { id: runId, status: "running", startedAt, finishedAt: null, exitCode: null, durationMs: null };
-    }
-  });
-  // 运行输出事件（EVENT_AUTOMATION_RUN_OUTPUT）不在前端累积：详情面板按
-  // runId 从后端读已截断的日志，前端逐 chunk 拼接只会在内存里堆出无界副本
-  //（此前每个 run 最多驻留 400KB 且运行结束后从不清理）。
-  await subscribe<AutomationRunFinishedEvent>(IPASTE_EVENTS.automationRunFinished, (payload) => {
-    const { automationId, status, exitCode, finishedAt } = payload;
-    const action = automation.automations.find((entry) => entry.id === automationId);
-    if (action?.lastRun) {
-      action.lastRun = { ...action.lastRun, status, exitCode: exitCode ?? null, finishedAt };
-    }
-    if (action?.closePanelOnSuccess && status === "success") {
-      store.closePanelRequested = true;
-    }
   });
 
   // Batch content events are coalesced, but an event during a load still needs

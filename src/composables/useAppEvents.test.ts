@@ -44,3 +44,17 @@ it("refreshes silently during append-copy and keeps changes during an in-flight 
     vi.useRealTimers();
   }
 });
+
+it("useAppEvents 不再订阅任何动作（automation）事件", async () => {
+  setActivePinia(createPinia());
+  await useAppEvents(useIpasteStore());
+
+  const subscribed = [...handlers.keys()];
+  // 动作事件的三个常量（automationRunStarted/Output/Finished）已随功能从
+  // IPASTE_EVENTS 删除，无法再按常量名引用；这里按事件值兜底——旧事件名都含
+  // "automation"，任何以别名重新订阅的动作事件同样会被这条正则拦下。
+  expect(subscribed.filter((event) => /automation/i.test(event))).toEqual([]);
+  // 既有非动作事件仍在订阅（证明上面的「空」不是因为整体没订阅而空洞通过）
+  expect(subscribed).toContain(IPASTE_EVENTS.clipboardCaptured);
+  expect(subscribed).toContain(IPASTE_EVENTS.deviceContentChanged);
+});

@@ -11,18 +11,15 @@ import {
   Maximize2,
   ScanText,
 } from "lucide-vue-next";
-import AutomationDetailPane from "./AutomationDetailPane.vue";
 import { clipImageSrc, clipThumbnailSrc } from "../lib/clipMedia";
 import { clipTypeIcon } from "../lib/clipTypeIcons";
 import { parseColorFormats } from "../lib/colorFormat";
 import { t } from "../i18n";
 import { clipMetricText, formatTime, isCodeText, lineCountText, textStats, typeLabel } from "../lib/format";
-import type { AutomationAction, ClipViewItem } from "../types";
+import type { ClipViewItem } from "../types";
 
 const props = defineProps<{
   item?: ClipViewItem | null;
-  automationAction?: AutomationAction | null;
-  mode?: "clip" | "actions";
 }>();
 
 const emit = defineEmits<{
@@ -30,7 +27,6 @@ const emit = defineEmits<{
   apply: [item: ClipViewItem];
   expand: [item: ClipViewItem];
   ocr: [item: ClipViewItem];
-  runAutomation: [action: AutomationAction];
 }>();
 
 const copiedFormat = ref<string | null>(null);
@@ -103,16 +99,8 @@ const linkHostname = computed(() => {
 
 <template>
   <aside class="clip-inspector">
-    <!-- Automation Detail View -->
-    <template v-if="mode === 'actions'">
-      <AutomationDetailPane
-        :action="automationAction ?? null"
-        @run="automationAction && emit('runAutomation', automationAction)"
-      />
-    </template>
-
     <!-- Clip Item Inspector View -->
-    <template v-else-if="item">
+    <template v-if="item">
       <!-- Inspector Header -->
       <div class="clip-inspector-header">
         <div class="clip-inspector-header-left">

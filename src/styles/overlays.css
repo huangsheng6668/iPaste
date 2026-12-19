@@ -339,18 +339,3 @@
   color: var(--danger);
 }
 
-/* ---- automation detail modal ------------------------------------------- */
-
-.automation-detail-panel {
-  display: flex;
-  height: 80vh;
-  width: 520px;
-  max-width: 90vw;
-  flex-direction: column;
-  overflow: hidden;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--r-lg);
-  background: var(--surface);
-  box-shadow: var(--shadow-dialog);
-  animation: dialog-in var(--dur-base) var(--ease-out);
-}
