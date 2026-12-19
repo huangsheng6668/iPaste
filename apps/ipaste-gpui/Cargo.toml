@@ -11,6 +11,7 @@ publish = false
 ipaste-core = { path = "../../crates/ipaste-core" }
 ipaste-ocr = { path = "../../crates/ipaste-ocr" }
 ipaste-platform = { path = "../../crates/ipaste-platform" }
+ipaste-sync = { path = "../../crates/ipaste-sync" }
 # 锁定 Phase 0 验证通过的 gpui 0.2.2（Rust 1.95.0）；平台后端内置于 gpui。
 # test-support 仅放在 dev-dependencies，避免 Windows/macOS 正常构建引入 blade-graphics/wayland/x11。
 gpui = { version = "=0.2.2", default-features = false, features = [

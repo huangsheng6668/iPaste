@@ -1,17 +1,19 @@
 //! Primary UI GPUI 窗口级集成测试（在 TestAppContext 上验证主面板、查看器与设置窗口渲染与状态契约）。
 
 use gpui::TestAppContext;
-use ipaste_core::model::{ClipItem, ClipPage, CollectionKind, PanelLayout};
+use ipaste_core::model::{AutoSyncMode, ClipItem, ClipPage, CollectionKind, PanelLayout};
 use ipaste_gpui::main_panel_state::PanelEvent;
 use ipaste_gpui::ocr_state::OcrUiEvent;
 use ipaste_gpui::viewer_state::{ViewerEvent, ViewerHandoff};
 use ipaste_gpui::windows::clip_viewer::ClipViewerWindow;
+use ipaste_gpui::windows::lan_sync::LanSyncWindow;
 use ipaste_gpui::windows::main_panel::MainPanelWindow;
 use ipaste_gpui::windows::ocr_overlay::OcrOverlayWindow;
 use ipaste_gpui::windows::ocr_result::OcrResultWindow;
 use ipaste_gpui::windows::settings::{SettingsSection, SettingsWindow};
 use ipaste_ocr::types::{OcrEngineId, OcrLanguage, OcrResult, OcrWord};
 use ipaste_platform::capture::PhysicalRect;
+use ipaste_sync::lan::service::{LanDeviceView, PendingApproval};
 
 #[gpui::test]
 fn main_panel_virtualizes_large_page_and_switches_layout_geometry(cx: &mut TestAppContext) {
@@ -124,6 +126,7 @@ fn clip_viewer_and_settings_windows_render_cleanly(cx: &mut TestAppContext) {
         SettingsSection::Data,
         SettingsSection::Permissions,
         SettingsSection::Ocr,
+        SettingsSection::CloudSync,
         SettingsSection::About,
     ] {
         scx.update(|_window, cx| {
@@ -195,4 +198,49 @@ fn ocr_overlay_and_result_windows_render_cleanly(cx: &mut TestAppContext) {
     });
     rcx.run_until_parked();
     assert!(rcx.read(|app| ocr_win.read(app).state.collapsed));
+}
+
+#[gpui::test]
+fn pair_approval_event_reaches_ui_under_event_flood(cx: &mut TestAppContext) {
+    let (lan_win, lcx) = cx.add_window_view(LanSyncWindow::new);
+    lcx.update(|_window, cx| {
+        lan_win.update(cx, |w, cx| {
+            w.devices.push(LanDeviceView {
+                node_id: "node-peer-1".into(),
+                device_name: "MacBook Pro".into(),
+                send_mode: AutoSyncMode::TextOnly,
+                recv_mode: AutoSyncMode::TextOnly,
+                revoked: false,
+            });
+            w.record_status_flood(200, cx);
+            w.push_pair_approval(
+                PendingApproval {
+                    peer_id: "node-new-peer".into(),
+                    device_name: "Workstation".into(),
+                },
+                cx,
+            );
+            w.record_status_flood(500, cx);
+        });
+    });
+    lcx.run_until_parked();
+
+    assert_eq!(
+        lcx.read(|app| lan_win.read(app).pending_approvals.len()),
+        1,
+        "高频状态事件洪峰下绝不能丢弃配对审批请求"
+    );
+
+    lcx.update(|_window, cx| {
+        lan_win.update(cx, |w, cx| {
+            assert!(w.update_device_modes("node-peer-1", AutoSyncMode::All, AutoSyncMode::Off, cx));
+            assert!(w.revoke_device("node-peer-1", cx));
+        });
+    });
+    lcx.run_until_parked();
+
+    let dev = lcx.read(|app| lan_win.read(app).devices[0].clone());
+    assert_eq!(dev.send_mode, AutoSyncMode::All);
+    assert_eq!(dev.recv_mode, AutoSyncMode::Off);
+    assert!(dev.revoked);
 }

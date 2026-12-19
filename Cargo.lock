@@ -4494,6 +4494,7 @@ dependencies = [
  "ipaste-core",
  "ipaste-ocr",
  "ipaste-platform",
+ "ipaste-sync",
  "serde_json",
  "tempfile",
  "unicode-segmentation",
@@ -4523,6 +4524,20 @@ dependencies = [
  "keyring",
  "serde",
  "tempfile",
+]
+
+[[package]]
+name = "ipaste-sync"
+version = "1.12.1"
+dependencies = [
+ "chrono",
+ "ipaste-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "uuid",
 ]
 
 [[package]]

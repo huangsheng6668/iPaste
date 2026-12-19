@@ -1,4 +1,5 @@
 pub mod clip_viewer;
+pub mod lan_sync;
 pub mod main_panel;
 pub mod ocr_overlay;
 pub mod ocr_result;

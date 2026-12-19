@@ -6,6 +6,7 @@ members = [
     "crates/ipaste-core",
     "crates/ipaste-platform",
     "crates/ipaste-ocr",
+    "crates/ipaste-sync",
 ]
 
 # 发布产物优化（从 src-tauri/Cargo.toml 上移至根工作区，所有成员共用）：
