@@ -2,8 +2,11 @@
 //!
 //! 证明锁定版本的 GPUI 能在本机跑通「带文本输入的窗口」：键入的文本真的进入输入框，
 //! 窗口随后干净关闭。输入只通过 GPUI 自己的测试支持（`TestAppContext::simulate_input`）
-//! 注入，走的是 `Window::handle_input` 注册的输入处理器路径（与平台 IME 同一条链路）；
-//! 不弹真实窗口、不注册热键、不碰系统剪贴板。
+//! 注入，走的是 `Window::handle_input` 注册的输入处理器路径。这条路径只从
+//! `PlatformInputHandler` 起与平台 IME 共用后续处理：`simulate_input` 固定以空 range
+//! 调 `replace_text_in_range`，不经过平台 IME 消息，也不覆盖标记文本
+//! （`replace_and_mark_text_in_range`），所以本测试不能当作 IME 已验证。
+//! 测试不弹真实窗口、不注册热键、不碰系统剪贴板。
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use gpui_platform_spike::TextInputWindow;

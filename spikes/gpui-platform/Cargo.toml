@@ -14,16 +14,24 @@ publish = false
 # （E0658，tracking issue #144426），其 gpui-macros 还用了未稳定的 str::trim_prefix
 # （E0658，tracking issue #142312）。这两处已对照本机 1.95.0 的 rust-src 核实。
 # 该发布线没有配套的 gpui_platform crate（crates.io 上只有 0.3.0），平台后端内置在 gpui 里。
-# 特性说明：
+# 特性说明（gpui 的上游默认特性为 font-kit、wayland、x11、windows-manifest）：
 # - test-support：必需。提供 TestAppContext / simulate_input / simulate_close 等测试支持，
 #   gpui 仅在开启它（或自身 test 构建）时才编译并导出 test_context 与 test 平台。
+#   它同时会带回上游默认里的 wayland、x11（均为 Linux 专用）。
 # - windows-manifest：不是本测试通过所必需的（去掉后从零构建并通过 1/1）。它只控制
 #   gpui 的 build.rs 是否把 resources/windows/gpui.rc 嵌进最终 exe——内容是声明
-#   PerMonitorV2 DPI 感知的 Windows 应用清单 + Common-Controls v6 依赖；它同时是
-#   gpui 在 Windows 上的默认特性。保留它是为真实窗口预留默认行为，对测试无影响。
-# - 不开 screen-capture、inspector、macos-blade（三者均为 gpui 0.2.2 真实存在的特性；
+#   PerMonitorV2 DPI 感知的 Windows 应用清单 + Common-Controls v6 依赖。
+#   保留它是为真实窗口维持上游默认行为，对测试无影响。
+# - font-kit：在本机（Windows）上是空操作——gpui 只在 macOS / Linux / FreeBSD 上声明了
+#   这个可选依赖，Windows 的文本走 DirectWrite，与它无关。但必须显式开着：关掉
+#   `default-features` 后它不会自动带回，而 macOS 上没有它时 gpui 会改用
+#   NoopTextSystem（platform/mac/platform.rs）——一个只返回占位度量的空实现，
+#   渲染不出真实文字。
+# - 上游默认里的 font-kit、windows-manifest 均已保留；wayland、x11 由 test-support 带回。
+#   不开 screen-capture、inspector、macos-blade（三者均为 gpui 0.2.2 真实存在的特性；
 #   其中 macos-blade 仅在 macOS 上生效）。
 gpui = { version = "=0.2.2", default-features = false, features = [
+    "font-kit",
     "test-support",
     "windows-manifest",
 ] }
