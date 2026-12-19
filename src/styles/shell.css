@@ -762,7 +762,7 @@
   font-weight: var(--fw-regular);
 }
 
-/* 搜索行是面板焦点：快捷动作图标安静蛰伏，悬停/激活才显色 */
+/* 搜索行是面板焦点：行内图标按钮安静蛰伏，悬停/激活才显色 */
 .raycast-search-row .icon-button {
   color: var(--text-3);
 }
