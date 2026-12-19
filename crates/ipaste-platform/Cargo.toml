@@ -1,0 +1,17 @@
+[package]
+name = "ipaste-platform"
+version = "1.12.1"
+description = "OS path resolution, cross-version migration lease, instance locking, system credentials, and narrow platform ports for iPaste."
+authors = ["iPaste Contributors"]
+license = "Apache-2.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ipaste-core = { path = "../ipaste-core" }
+dirs = "7.0.0"
+keyring = { version = "3", features = ["windows-native", "apple-native"] }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"

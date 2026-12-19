@@ -8,6 +8,8 @@ edition = "2021"
 publish = false
 
 [dependencies]
+ipaste-core = { path = "../../crates/ipaste-core" }
+ipaste-platform = { path = "../../crates/ipaste-platform" }
 # 锁定 Phase 0 验证通过的 gpui 0.2.2（Rust 1.95.0）；平台后端内置于 gpui。
 # test-support 仅放在 dev-dependencies，避免 Windows/macOS 正常构建引入 blade-graphics/wayland/x11。
 gpui = { version = "=0.2.2", default-features = false, features = [
@@ -23,6 +25,7 @@ gpui = { version = "=0.2.2", default-features = false, features = [
     "windows-manifest",
 ] }
 serde_json = "1"
+tempfile = "3"
 
 # gpui 0.2.2 的 actions! 宏展开的旧版 inventory 使用了 target_os = "qnx"，
 # 在 rustc 1.95.0 上会触发 unexpected_cfgs；只放行该已知值，保留其余 cfg 检查。

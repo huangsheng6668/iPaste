@@ -7,6 +7,7 @@ import vue from "eslint-plugin-vue";
 // 而 CI 上这些目录不存在、lint 反而通过——本地与 CI 行为不一致最难排查。
 // 尤其注意 .worktrees/：里面是整份项目副本，漏了会被重复扫描一遍。
 const GITIGNORED_LOCAL_DIRS = [
+  "target/**",
   "dist/**",
   "dist-ssr/**",
   "node_modules/**",

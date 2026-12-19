@@ -114,14 +114,16 @@ jobs:
       - name: Rust clippy (deny warnings)
         run: npm run lint:rust
 
+      - name: Rust check (ipaste-core & ipaste-platform)
+        run: |
+          cargo check --locked -p ipaste-core
+          cargo check --locked -p ipaste-platform
+
       - name: Rust check (ipaste Tauri)
         run: cargo check --locked -p ipaste
 
       - name: Rust check (ipaste-gpui)
         run: cargo check --locked -p ipaste-gpui
 
-      - name: Rust tests (ipaste Tauri)
-        run: cargo test --locked -p ipaste
-
-      - name: Rust tests (ipaste-gpui)
-        run: cargo test --locked -p ipaste-gpui
+      - name: Rust tests (workspace)
+        run: cargo test --locked --workspace

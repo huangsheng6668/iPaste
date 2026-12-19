@@ -4439,6 +4439,8 @@ dependencies = [
  "hostname",
  "http",
  "image 0.25.10",
+ "ipaste-core",
+ "ipaste-platform",
  "iroh",
  "keyring",
  "objc2",
@@ -4468,12 +4470,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipaste-core"
+version = "1.12.1"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "image 0.25.10",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "ts-rs",
+ "uuid",
+]
+
+[[package]]
 name = "ipaste-gpui"
 version = "1.12.1"
 dependencies = [
  "gpui",
+ "ipaste-core",
+ "ipaste-platform",
  "serde_json",
+ "tempfile",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "ipaste-platform"
+version = "1.12.1"
+dependencies = [
+ "dirs 7.0.0",
+ "ipaste-core",
+ "keyring",
+ "serde",
+ "tempfile",
 ]
 
 [[package]]

@@ -12,6 +12,8 @@ const files = {
   tauriConfig: "src-tauri/tauri.conf.json",
   cargoToml: "src-tauri/Cargo.toml",
   gpuiCargoToml: "apps/ipaste-gpui/Cargo.toml",
+  coreCargoToml: "crates/ipaste-core/Cargo.toml",
+  platformCargoToml: "crates/ipaste-platform/Cargo.toml",
   cargoLock: "Cargo.lock",
 };
 
@@ -69,7 +71,7 @@ async function getCurrentBranch() {
 function updateCargoLock(cargoLock, version) {
   // Change only workspace package entries, without resolving any dependencies.
   let next = cargoLock;
-  for (const pkgName of ["ipaste", "ipaste-gpui"]) {
+  for (const pkgName of ["ipaste", "ipaste-gpui", "ipaste-core", "ipaste-platform"]) {
     const pattern = new RegExp(
       `^(\\[\\[package\\]\\]\\r?\\nname = "${pkgName}"\\r?\\nversion = ")[^"]+("\\r?$)`,
       "m",
@@ -116,6 +118,8 @@ async function main() {
 
   await updateCargoToml(files.cargoToml, nextVersion);
   await updateCargoToml(files.gpuiCargoToml, nextVersion);
+  await updateCargoToml(files.coreCargoToml, nextVersion);
+  await updateCargoToml(files.platformCargoToml, nextVersion);
   await writeFile(files.cargoLock, cargoLock);
 
   const currentBranch = await getCurrentBranch();
@@ -125,7 +129,7 @@ async function main() {
   console.log("");
   console.log("接下来可以这样提交并触发 release actions：");
   console.log("");
-  console.log("  git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml apps/ipaste-gpui/Cargo.toml Cargo.lock");
+  console.log("  git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml apps/ipaste-gpui/Cargo.toml crates/ipaste-core/Cargo.toml crates/ipaste-platform/Cargo.toml Cargo.lock");
   console.log(`  git commit -m "chore: release v${nextVersion}"`);
   console.log(`  git tag v${nextVersion}`);
   console.log(`  git push origin ${currentBranch}`);
