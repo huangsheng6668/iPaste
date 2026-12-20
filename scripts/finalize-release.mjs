@@ -6,6 +6,7 @@ import path from "node:path";
 
 import {
   buildChannelManifest,
+  readTrackVersion,
   resolveReleaseChannel,
 } from "./lib/release-channels.mjs";
 
@@ -19,8 +20,8 @@ if (!repo) {
 }
 
 const channel = resolveReleaseChannel(process.env.RELEASE_CHANNEL);
-const packageVersion = JSON.parse(await readFile("package.json", "utf8")).version;
-const tag = process.env.RELEASE_TAG?.trim() || `${channel.tagPrefix}${packageVersion}`;
+const trackVersion = await readTrackVersion(channel);
+const tag = process.env.RELEASE_TAG?.trim() || `${channel.tagPrefix}${trackVersion}`;
 const version =
   process.env.RELEASE_VERSION?.trim() ||
   tag.replace(new RegExp(`^${escapeRegex(channel.tagPrefix)}`), "").replace(/^v/, "");

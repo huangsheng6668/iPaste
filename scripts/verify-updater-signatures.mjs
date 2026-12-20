@@ -1,5 +1,9 @@
 import { readFile } from "node:fs/promises";
-import { verifySignatureRecords } from "./lib/release-channels.mjs";
+import {
+  readTrackVersion,
+  resolveReleaseChannel,
+  verifySignatureRecords,
+} from "./lib/release-channels.mjs";
 
 // 更新器开启了 `requireSignedVersion`（src-tauri/tauri.conf.json），要求每个更新包
 // 的 minisign trusted comment 里带 `version:<版本>`，由 Tauri CLI >= 2.11.5 在
@@ -14,8 +18,9 @@ if (!artifactPathsJson) {
   throw new Error("TAURI_ARTIFACT_PATHS is not set.");
 }
 
-const packageVersion = JSON.parse(await readFile("package.json", "utf8")).version;
-const expectedVersion = (process.env.EXPECTED_VERSION?.trim() || packageVersion).replace(/^v/, "");
+const channel = resolveReleaseChannel(process.env.RELEASE_CHANNEL);
+const trackVersion = await readTrackVersion(channel);
+const expectedVersion = (process.env.EXPECTED_VERSION?.trim() || trackVersion).replace(/^v/, "");
 
 const artifactPaths = JSON.parse(artifactPathsJson);
 if (!Array.isArray(artifactPaths)) {

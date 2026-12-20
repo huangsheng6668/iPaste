@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 /**
@@ -109,6 +110,29 @@ export function requiredFilesForChannel(channel, version) {
     return [...new Set(entries.map(([, file]) => file))];
   }
   return [...new Set(entries.map((entry) => entry.file))];
+}
+
+/**
+ * 读取指定通道对应的轨道版本号：
+ * - `native-gpui-preview` / `native-gpui`：从 `apps/ipaste-gpui/Cargo.toml` 读取（兼容期内为 1.0.0）。
+ * - `legacy-tauri`：从 `package.json` 读取（兼容期内维持 1.12.1，避免 Semver 降级拒绝）。
+ */
+export async function readTrackVersion(channel, rootDir = ".") {
+  if (channel.isNativeGpui) {
+    const cargoPath = path.join(rootDir, "apps/ipaste-gpui/Cargo.toml");
+    const content = await readFile(cargoPath, "utf8");
+    const match = content.match(/^version\s*=\s*"([^"]+)"/m);
+    if (!match) {
+      throw new Error(`未能在 ${cargoPath} 中找到 package version 字段`);
+    }
+    return match[1];
+  }
+  const pkgPath = path.join(rootDir, "package.json");
+  const pkg = JSON.parse(await readFile(pkgPath, "utf8"));
+  if (!pkg?.version) {
+    throw new Error(`未能在 ${pkgPath} 中找到 version 字段`);
+  }
+  return pkg.version;
 }
 
 /**

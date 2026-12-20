@@ -575,3 +575,24 @@ fn legacy_tauri_and_native_gpui_channels_are_distinct() {
         UpdateChannel::NativeGpuiChannel.manifest_rel_path()
     );
 }
+
+#[test]
+fn native_gpui_1_0_0_accepts_1_0_1_and_rejects_downgrade() {
+    let upgrade = r#"{"version":"1.0.1","platforms":{"windows-x86_64":{"url":"https://example.com/iPaste-gpui_1.0.1.exe","signature":"s"}}}"#;
+    let parsed = evaluate_manifest(upgrade, "1.0.0", "windows-x86_64", false)
+        .expect("1.0.0 -> 1.0.1 应放行")
+        .expect("存在更高版本");
+    assert_eq!(parsed.version, "1.0.1");
+
+    let equal = r#"{"version":"1.0.0","platforms":{"windows-x86_64":{"url":"https://example.com/iPaste-gpui_1.0.0.exe","signature":"s"}}}"#;
+    assert_eq!(
+        evaluate_manifest(equal, "1.0.0", "windows-x86_64", false).unwrap(),
+        None
+    );
+
+    let downgrade = r#"{"version":"0.9.9","platforms":{"windows-x86_64":{"url":"https://example.com/iPaste-gpui_0.9.9.exe","signature":"s"}}}"#;
+    assert!(matches!(
+        evaluate_manifest(downgrade, "1.0.0", "windows-x86_64", false),
+        Err(ManifestError::DowngradeRejected { .. })
+    ));
+}
