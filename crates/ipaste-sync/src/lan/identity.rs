@@ -72,9 +72,10 @@ impl DeviceIdentity {
 }
 
 fn map_credential_error(err: ipaste_core::error::AppError) -> IdentityError {
-    if err.message.contains("格式损坏") {
+    let msg = err.to_string();
+    if msg.contains("格式损坏") {
         IdentityError::CorruptIdentity
     } else {
-        IdentityError::Store(err.to_string())
+        IdentityError::Store(msg)
     }
 }
