@@ -44,8 +44,14 @@ pub fn render_about_section(
             format!("Verifying minisign signature for v{version}..."),
             false,
         ),
+        UpdaterState::Installing { version } => {
+            (format!("Staging verified update v{version}..."), false)
+        }
         UpdaterState::ReadyToInstall { version } => {
             (format!("v{version} verified and ready to install"), false)
+        }
+        UpdaterState::RestartPending { version } => {
+            (format!("v{version} installed — restart required"), false)
         }
         UpdaterState::Error { message } => (format!("Update error: {message}"), true),
     };

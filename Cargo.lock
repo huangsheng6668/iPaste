@@ -4545,11 +4545,14 @@ dependencies = [
 name = "ipaste-updater"
 version = "1.12.1"
 dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
  "minisign-verify",
  "reqwest",
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
 ]

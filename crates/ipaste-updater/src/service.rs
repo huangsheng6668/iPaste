@@ -1,4 +1,4 @@
-//! 原生更新器状态机与编排服务（检查 -> 下载 -> 验签 -> 启动安装）。
+//! 原生更新器状态机与编排服务（检查 -> 下载 -> 验签 -> 安装/待重启）。
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -31,7 +31,13 @@ pub enum UpdaterState {
     Verifying {
         version: String,
     },
+    Installing {
+        version: String,
+    },
     ReadyToInstall {
+        version: String,
+    },
+    RestartPending {
         version: String,
     },
     Error {

@@ -4,6 +4,7 @@ use gpui::TestAppContext;
 use ipaste_core::model::{AutoSyncMode, ClipItem, ClipPage, CollectionKind, PanelLayout};
 use ipaste_gpui::main_panel_state::PanelEvent;
 use ipaste_gpui::ocr_state::OcrUiEvent;
+use ipaste_gpui::updater::{UpdateDialogEvent, UpdateDialogPhase};
 use ipaste_gpui::viewer_state::{ViewerEvent, ViewerHandoff};
 use ipaste_gpui::windows::clip_viewer::ClipViewerWindow;
 use ipaste_gpui::windows::lan_sync::LanSyncWindow;
@@ -11,6 +12,7 @@ use ipaste_gpui::windows::main_panel::MainPanelWindow;
 use ipaste_gpui::windows::ocr_overlay::OcrOverlayWindow;
 use ipaste_gpui::windows::ocr_result::OcrResultWindow;
 use ipaste_gpui::windows::settings::{SettingsSection, SettingsWindow};
+use ipaste_gpui::windows::update_dialog::UpdateDialogWindow;
 use ipaste_ocr::types::{OcrEngineId, OcrLanguage, OcrResult, OcrWord};
 use ipaste_platform::capture::PhysicalRect;
 use ipaste_sync::lan::service::{LanDeviceView, PendingApproval};
@@ -271,7 +273,13 @@ fn about_settings_renders_all_updater_states(cx: &mut TestAppContext) {
         UpdaterState::Verifying {
             version: "1.13.0".into(),
         },
+        UpdaterState::Installing {
+            version: "1.13.0".into(),
+        },
         UpdaterState::ReadyToInstall {
+            version: "1.13.0".into(),
+        },
+        UpdaterState::RestartPending {
             version: "1.13.0".into(),
         },
         UpdaterState::Error {
@@ -285,4 +293,66 @@ fn about_settings_renders_all_updater_states(cx: &mut TestAppContext) {
         });
         scx.run_until_parked();
     }
+}
+
+#[gpui::test]
+fn update_dialog_reopen_does_not_duplicate_install_and_renders_all_states(cx: &mut TestAppContext) {
+    let (dlg, dcx) = cx.add_window_view(UpdateDialogWindow::new);
+    dcx.update(|_window, cx| {
+        dlg.update(cx, |w, cx| {
+            let eff = w.dispatch(UpdateDialogEvent::StartCheck, cx);
+            assert_eq!(eff.len(), 1);
+            w.dispatch(
+                UpdateDialogEvent::UpdateAvailable {
+                    version: "1.13.0".into(),
+                    notes: Some("Verified GPUI candidate".into()),
+                },
+                cx,
+            );
+            let first = w.dispatch(UpdateDialogEvent::RequestInstall, cx);
+            assert_eq!(first.len(), 1);
+            let gen = w.state.generation;
+            w.dispatch(UpdateDialogEvent::CloseOrHide, cx);
+            w.dispatch(UpdateDialogEvent::Open, cx);
+            let dup = w.dispatch(UpdateDialogEvent::RequestInstall, cx);
+            assert!(dup.is_empty(), "关闭并重开更新窗口绝不能重复触发安装");
+            w.dispatch(
+                UpdateDialogEvent::DownloadProgress {
+                    generation: gen,
+                    version: "1.13.0".into(),
+                    downloaded_bytes: 512,
+                    total_bytes: Some(1024),
+                },
+                cx,
+            );
+            w.dispatch(
+                UpdateDialogEvent::BeginVerifying {
+                    generation: gen,
+                    version: "1.13.0".into(),
+                },
+                cx,
+            );
+            w.dispatch(
+                UpdateDialogEvent::BeginInstalling {
+                    generation: gen,
+                    version: "1.13.0".into(),
+                },
+                cx,
+            );
+            w.dispatch(
+                UpdateDialogEvent::RestartRequired {
+                    generation: gen,
+                    version: "1.13.0".into(),
+                },
+                cx,
+            );
+        });
+    });
+    dcx.run_until_parked();
+    assert_eq!(
+        dcx.read(|app| dlg.read(app).state.phase.clone()),
+        UpdateDialogPhase::RestartPending {
+            version: "1.13.0".into()
+        }
+    );
 }
