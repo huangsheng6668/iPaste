@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { verifySignatureRecords } from "./lib/release-channels.mjs";
 
 // 更新器开启了 `requireSignedVersion`（src-tauri/tauri.conf.json），要求每个更新包
 // 的 minisign trusted comment 里带 `version:<版本>`，由 Tauri CLI >= 2.11.5 在
@@ -26,15 +27,19 @@ if (signatureFiles.length === 0) {
   throw new Error(`No updater signature files found in artifact paths: ${artifactPathsJson}`);
 }
 
-const failures = [];
-for (const file of signatureFiles) {
-  const signedVersion = readSignedVersion(await readFile(file, "utf8"));
-  if (signedVersion === null) {
-    failures.push(`${file}: signature has no \`version:\` in its trusted comment (Tauri CLI < 2.11.5?)`);
-  } else if (signedVersion.replace(/^v/, "") !== expectedVersion) {
-    failures.push(`${file}: signature is bound to version ${signedVersion}, expected ${expectedVersion}`);
-  } else {
-    console.log(`OK ${file} -> version ${signedVersion}`);
+const records = await Promise.all(
+  signatureFiles.map(async (file) => ({
+    file,
+    content: await readFile(file, "utf8"),
+  })),
+);
+const failures = verifySignatureRecords({
+  expectedVersion,
+  records,
+});
+if (failures.length === 0) {
+  for (const file of signatureFiles) {
+    console.log(`OK ${file} -> version ${expectedVersion}`);
   }
 }
 
@@ -49,17 +54,3 @@ if (failures.length > 0) {
 }
 
 console.log(`All ${signatureFiles.length} updater signature(s) are bound to version ${expectedVersion}.`);
-
-function readSignedVersion(signatureBase64) {
-  const decoded = Buffer.from(signatureBase64.trim(), "base64").toString("utf8");
-  const trustedComment = decoded
-    .split(/\r?\n/)
-    .find((line) => line.startsWith("trusted comment: "));
-  if (!trustedComment) return null;
-
-  const versionField = trustedComment
-    .slice("trusted comment: ".length)
-    .split("\t")
-    .find((field) => field.startsWith("version:"));
-  return versionField ? versionField.slice("version:".length) : null;
-}

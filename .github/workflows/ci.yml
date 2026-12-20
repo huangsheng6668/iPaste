@@ -40,6 +40,9 @@ jobs:
       - name: Frontend tests
         run: npm test
 
+      - name: Release channel script tests
+        run: npm run test:scripts
+
       - name: Frontend build + typecheck
         run: npm run build
 
@@ -114,10 +117,13 @@ jobs:
       - name: Rust clippy (deny warnings)
         run: npm run lint:rust
 
-      - name: Rust check (ipaste-core & ipaste-platform)
+      - name: Rust check (workspace crates)
         run: |
           cargo check --locked -p ipaste-core
           cargo check --locked -p ipaste-platform
+          cargo check --locked -p ipaste-ocr
+          cargo check --locked -p ipaste-sync
+          cargo check --locked -p ipaste-updater
 
       - name: Rust check (ipaste Tauri)
         run: cargo check --locked -p ipaste

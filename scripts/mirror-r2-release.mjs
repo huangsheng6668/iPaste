@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { planR2Mirror, resolveReleaseChannel } from "./lib/release-channels.mjs";
 
+const channel = resolveReleaseChannel(process.env.RELEASE_CHANNEL);
+const dryRun = process.env.R2_DRY_RUN === "1";
 const releaseDir = process.env.R2_RELEASE_DIR ?? "dist/r2-release";
 const ocrAssetDir = process.env.OCR_ASSET_OUTPUT_DIR ?? "output/ocr-assets";
 const manifestEndpoint = process.env.IPASTE_UPDATER_R2_ENDPOINT?.trim();
@@ -21,58 +24,53 @@ if (!manifestEndpoint) {
   process.exit(0);
 }
 
-const missing = requiredEnv.filter((key) => !process.env[key]?.trim());
-if (missing.length > 0) {
-  throw new Error(`Missing required R2 secrets: ${missing.join(", ")}.`);
+if (!dryRun) {
+  const missing = requiredEnv.filter((key) => !process.env[key]?.trim());
+  if (missing.length > 0) {
+    throw new Error(`Missing required R2 secrets: ${missing.join(", ")}.`);
+  }
 }
 
-const endpointUrl = new URL(manifestEndpoint);
-if (endpointUrl.protocol !== "https:") {
-  throw new Error("IPASTE_UPDATER_R2_ENDPOINT must use https.");
-}
-if (endpointUrl.search || endpointUrl.hash) {
-  throw new Error("IPASTE_UPDATER_R2_ENDPOINT must not include a query string or hash.");
-}
-
-const manifestKey = trimSlashes(endpointUrl.pathname) || "latest.json";
-const manifestFileName = path.posix.basename(manifestKey);
-if (!manifestFileName.endsWith(".json")) {
-  throw new Error("IPASTE_UPDATER_R2_ENDPOINT must point to a JSON manifest file.");
-}
-
-const keyPrefix = normalizePrefix(path.posix.dirname(manifestKey));
-const manifestBaseUrl = parentUrl(manifestEndpoint);
 const releaseFiles = await collectFiles(releaseDir);
-const latestJsonPath = selectLatestJson(releaseFiles);
+const latestJsonPath = selectChannelManifest(releaseFiles, channel.manifestFileName);
 const manifest = JSON.parse(await readFile(latestJsonPath, "utf8"));
-const version = normalizeVersion(manifest.version ?? manifest.name);
-const releaseId = `v${version}`;
-const releasePrefix = joinKey(keyPrefix, "releases", releaseId);
-const releaseBaseUrl = appendUrl(manifestBaseUrl, "releases", releaseId);
+const assetFiles = releaseFiles.filter((file) => path.basename(file) !== channel.manifestFileName);
+const plan = planR2Mirror({
+  channel,
+  manifestEndpoint,
+  manifest,
+  assetNames: assetFiles.map((file) => path.basename(file)),
+});
+const { keyPrefix, releaseId, releasePrefix, manifestKey, patchedManifest, uploads } = plan;
 const ocrPrefix = ocrR2BaseUrl ? r2KeyPrefixFromUrl(ocrR2BaseUrl) : "";
 
-const assetFiles = releaseFiles.filter((file) => path.basename(file) !== "latest.json");
-const assetsByName = new Map(assetFiles.map((file) => [path.basename(file), file]));
-
-rewriteManifestUrls(manifest, assetsByName, releaseBaseUrl);
-
 const tempDir = await mkdtemp(path.join(tmpdir(), "ipaste-r2-"));
-const patchedLatestJson = path.join(tempDir, "latest.json");
-await writeFile(patchedLatestJson, `${JSON.stringify(manifest, null, 2)}\n`);
+const patchedManifestPath = path.join(tempDir, channel.manifestFileName);
+await writeFile(patchedManifestPath, `${JSON.stringify(patchedManifest, null, 2)}\n`);
+
+if (dryRun) {
+  console.log(JSON.stringify({ channel: channel.id, releaseId, manifestKey, uploads }, null, 2));
+  process.exit(0);
+}
 
 for (const file of assetFiles) {
   const key = joinKey(releasePrefix, path.basename(file));
   uploadFile(file, key, contentTypeFor(file), "public, max-age=31536000, immutable");
 }
 
-uploadFile(patchedLatestJson, joinKey(releasePrefix, "latest.json"), "application/json", "public, max-age=31536000, immutable");
-uploadFile(patchedLatestJson, manifestKey, "application/json", "public, max-age=60");
-if (ocrPrefix) {
+uploadFile(
+  patchedManifestPath,
+  joinKey(releasePrefix, channel.manifestFileName),
+  "application/json",
+  "public, max-age=31536000, immutable",
+);
+uploadFile(patchedManifestPath, manifestKey, "application/json", "public, max-age=60");
+if (ocrPrefix && !channel.isNativeGpui) {
   await uploadOcrAssets(ocrPrefix);
 }
 pruneOldReleases(keyPrefix, Number.parseInt(process.env.R2_KEEP_RELEASES ?? "3", 10));
 
-console.log(`Mirrored iPaste ${releaseId} to R2 and updated ${manifestEndpoint}.`);
+console.log(`Mirrored iPaste ${releaseId} [${channel.id}] to R2 and updated ${manifestEndpoint}.`);
 
 async function uploadOcrAssets(ocrPrefix) {
   if (!await isDirectory(ocrAssetDir)) {
@@ -130,48 +128,16 @@ async function isDirectory(dir) {
   }
 }
 
-function selectLatestJson(files) {
+function selectChannelManifest(files, fileName) {
   const candidates = files
-    .filter((file) => path.basename(file) === "latest.json")
+    .filter((file) => path.basename(file) === fileName)
     .sort((a, b) => a.length - b.length);
 
   if (candidates.length === 0) {
-    throw new Error(`No latest.json found in ${releaseDir}.`);
+    throw new Error(`No ${fileName} found in ${releaseDir}.`);
   }
 
   return candidates[0];
-}
-
-function normalizeVersion(value) {
-  const version = String(value ?? "").trim().replace(/^v/, "");
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
-    throw new Error(`Invalid release version in latest.json: ${value}`);
-  }
-  return version;
-}
-
-function rewriteManifestUrls(manifest, assetsByName, releaseBaseUrl) {
-  if (manifest.platforms && typeof manifest.platforms === "object") {
-    for (const platform of Object.values(manifest.platforms)) {
-      rewritePlatformUrl(platform, assetsByName, releaseBaseUrl);
-    }
-    return;
-  }
-
-  rewritePlatformUrl(manifest, assetsByName, releaseBaseUrl);
-}
-
-function rewritePlatformUrl(platform, assetsByName, releaseBaseUrl) {
-  if (!platform?.url) {
-    throw new Error("latest.json is missing an updater package URL.");
-  }
-
-  const filename = decodeURIComponent(path.posix.basename(new URL(platform.url).pathname));
-  if (!assetsByName.has(filename)) {
-    throw new Error(`latest.json references ${filename}, but it was not found in ${releaseDir}.`);
-  }
-
-  platform.url = appendUrl(releaseBaseUrl, filename);
 }
 
 function uploadFile(file, key, contentType, cacheControl) {

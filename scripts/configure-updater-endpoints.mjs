@@ -1,4 +1,12 @@
 import { appendFile, readFile, writeFile } from "node:fs/promises";
+import { resolveReleaseChannel } from "./lib/release-channels.mjs";
+
+const channel = resolveReleaseChannel(process.env.RELEASE_CHANNEL);
+if (channel.isNativeGpui) {
+  throw new Error(
+    `configure-updater-endpoints.mjs only mutates legacy src-tauri/tauri.conf.json; refusing for channel "${channel.id}".`,
+  );
+}
 
 const configPath = "src-tauri/tauri.conf.json";
 const r2Endpoint = process.env.IPASTE_UPDATER_R2_ENDPOINT?.trim();

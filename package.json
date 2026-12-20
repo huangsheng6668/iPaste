@@ -12,6 +12,7 @@
     "tauri": "tauri",
     "release": "node scripts/bump-version.mjs",
     "test": "vitest run",
+    "test:scripts": "node --test scripts/release-channels.node-test.mjs",
     "gen:types": "cargo test --locked --manifest-path src-tauri/Cargo.toml export_bindings",
     "lint": "eslint . --max-warnings 0",
     "lint:fix": "eslint . --fix",
