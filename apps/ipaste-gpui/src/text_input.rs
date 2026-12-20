@@ -10,9 +10,9 @@ use std::ops::Range;
 use gpui::{
     actions, canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size, App, Bounds,
     Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Focusable, GlobalElementId, IntoElement, KeyBinding, LayoutId, PaintQuad, Pixels,
-    Point, Render, ShapedLine, SharedString, Style, Subscription, TextRun, UTF16Selection,
-    UnderlineStyle, Window,
+    EventEmitter, FocusHandle, Focusable, GlobalElementId, IntoElement, KeyBinding, LayoutId,
+    PaintQuad, Pixels, Point, Render, ShapedLine, SharedString, Style, Subscription, TextRun,
+    UTF16Selection, UnderlineStyle, Window,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -44,6 +44,13 @@ pub fn utf16_offset_in_str(s: &str, utf16_offset: usize) -> usize {
     utf8_offset
 }
 
+/// 文本输入视图发出的高层事件（避免在 IME 组合中间态频繁触发搜索查询）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextInputEvent {
+    Changed(String),
+    EscapePressed,
+}
+
 /// 单行文本输入框（UTF-16 安全 + IME 组合态 + 激活态监听）。
 pub struct TextInputWindow {
     focus_handle: FocusHandle,
@@ -55,8 +62,11 @@ pub struct TextInputWindow {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_active: bool,
+    close_window_on_escape: bool,
     _activation_subscription: Subscription,
 }
+
+impl EventEmitter<TextInputEvent> for TextInputWindow {}
 
 impl TextInputWindow {
     /// 创建视图并抢焦点，监听窗口激活状态，并注册 should-close 处理器。
@@ -81,8 +91,29 @@ impl TextInputWindow {
             last_layout: None,
             last_bounds: None,
             is_active,
+            close_window_on_escape: true,
             _activation_subscription: activation_subscription,
         }
+    }
+
+    /// 配置非组合态下按 Escape 是否直接关闭宿主窗口（主面板内应设为 `false` 并监听 `EscapePressed`）。
+    pub fn set_close_window_on_escape(&mut self, enabled: bool) {
+        self.close_window_on_escape = enabled;
+    }
+
+    /// 是否存在非空文本选区（用于放行搜索框内 `Ctrl/Cmd+C`）。
+    pub fn has_selection(&self) -> bool {
+        !self.selected_range.is_empty()
+    }
+
+    /// 编程式更新文本（不触发 `Changed` 事件，防止 Escape 清空时递归查询）。
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let len = text.len();
+        self.content = text.to_string().into();
+        self.selected_range = len..len;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
     }
 
     /// 输入框当前文本。
@@ -171,8 +202,10 @@ impl TextInputWindow {
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_composing() {
             self.replace_text_in_range(None, "", window, cx);
-        } else {
+        } else if self.close_window_on_escape {
             window.remove_window();
+        } else {
+            cx.emit(TextInputEvent::EscapePressed);
         }
     }
 }
@@ -276,6 +309,7 @@ impl EntityInputHandler for TextInputWindow {
         self.selection_reversed = false;
         self.marked_range = None;
         cx.notify();
+        cx.emit(TextInputEvent::Changed(self.content.to_string()));
     }
 
     fn replace_and_mark_text_in_range(

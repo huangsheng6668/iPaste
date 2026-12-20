@@ -19,4 +19,4 @@ pub mod windows;
 pub use bootstrap::AppBootstrap;
 pub use events::EventBus;
 pub use services::{AppCommands, AppContext, NativeAppConfig, UiTask};
-pub use text_input::{bind_keys, utf16_offset_in_str, TextInputWindow};
+pub use text_input::{bind_keys, utf16_offset_in_str, TextInputEvent, TextInputWindow};

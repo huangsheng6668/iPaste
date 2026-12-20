@@ -6,17 +6,21 @@
 //! - `AppContext::open` 仅对 `bootstrap` 模块可见，强制全部启动经由 `AppBootstrap::start`；
 //! - 有序关闭：停止接单 → 注销平台热键/监听 → 回收工作线程 → 释放 Store 与 `SingleInstanceLock`（幂等）。
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::thread::{self, JoinHandle};
 
 use ipaste_core::error::AppError;
 use ipaste_core::events::AppEvent;
 use ipaste_core::model::{
-    AppSettings, Category, CategoryItem, ClipItem, ClipPage, CollectionKind, CoreSnapshot,
-    PasteRequest, PasteResult, SearchResult, SettingsPatch,
+    AppSettings, CapturedClipboardItem, Category, CategoryItem, ClipItem, ClipPage, CollectionKind,
+    CoreSnapshot, PasteRequest, PasteResult, SearchResult, SettingsPatch,
 };
 use ipaste_core::store::Store;
+use ipaste_core::util::hash_text;
 use ipaste_platform::instance::SingleInstanceLock;
 use ipaste_platform::paths::{AppPaths, DataProfile};
 use ipaste_platform::ports::PlatformPorts;
@@ -92,32 +96,127 @@ fn current_min_os_floor() -> &'static str {
     }
 }
 
-/// 不透明单次消费任务句柄：封装后台 worker 完成结果，供 GPUI 异步任务或测试消费。
+struct UiTaskSlot<T> {
+    result: Option<Result<T, AppError>>,
+    closed: bool,
+    waker: Option<Waker>,
+}
+
+struct UiTaskSender<T> {
+    state: Arc<(Mutex<UiTaskSlot<T>>, Condvar)>,
+    sent: bool,
+}
+
+impl<T> UiTaskSender<T> {
+    fn send(mut self, outcome: Result<T, AppError>) {
+        self.sent = true;
+        let (lock, cvar) = &*self.state;
+        let waker = if let Ok(mut slot) = lock.lock() {
+            slot.result = Some(outcome);
+            slot.closed = true;
+            slot.waker.take()
+        } else {
+            None
+        };
+        cvar.notify_all();
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+impl<T> Drop for UiTaskSender<T> {
+    fn drop(&mut self) {
+        if self.sent {
+            return;
+        }
+        let (lock, cvar) = &*self.state;
+        let waker = if let Ok(mut slot) = lock.lock() {
+            if slot.result.is_none() {
+                slot.result = Some(Err(AppError::internal("后台服务已关闭，请求未完成")));
+            }
+            slot.closed = true;
+            slot.waker.take()
+        } else {
+            None
+        };
+        cvar.notify_all();
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+/// 不透明单次消费任务句柄：同时支持同步 `recv()`、`try_recv()` 与 GPUI 异步 `await`（零新依赖）。
 pub struct UiTask<T> {
-    rx: mpsc::Receiver<Result<T, AppError>>,
+    state: Arc<(Mutex<UiTaskSlot<T>>, Condvar)>,
 }
 
 impl<T> UiTask<T> {
-    fn from_receiver(rx: mpsc::Receiver<Result<T, AppError>>) -> Self {
-        Self { rx }
+    fn channel() -> (UiTaskSender<T>, Self) {
+        let state = Arc::new((
+            Mutex::new(UiTaskSlot {
+                result: None,
+                closed: false,
+                waker: None,
+            }),
+            Condvar::new(),
+        ));
+        (
+            UiTaskSender {
+                state: Arc::clone(&state),
+                sent: false,
+            },
+            Self { state },
+        )
     }
 
     fn failed(err: AppError) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let _ = tx.send(Err(err));
-        Self { rx }
+        let (tx, rx) = Self::channel();
+        tx.send(Err(err));
+        rx
     }
 
-    /// 阻塞等待结果（供后台/测试消费；GPUI 视图应通过 `BackgroundExecutor` 轮询或异步桥接）。
+    /// 阻塞等待结果（供后台/测试消费；GPUI 视图应直接 `.await`）。
     pub fn recv(self) -> Result<T, AppError> {
-        self.rx
-            .recv()
-            .map_err(|_| AppError::internal("后台服务已关闭，请求未完成"))?
+        let (lock, cvar) = &*self.state;
+        let mut slot = lock
+            .lock()
+            .map_err(|_| AppError::internal("任务结果锁中毒"))?;
+        while slot.result.is_none() && !slot.closed {
+            slot = cvar
+                .wait(slot)
+                .map_err(|_| AppError::internal("任务等待锁中毒"))?;
+        }
+        slot.result
+            .take()
+            .unwrap_or_else(|| Err(AppError::internal("后台服务已关闭，请求未完成")))
     }
 
     /// 非阻塞轮询结果。
     pub fn try_recv(&self) -> Option<Result<T, AppError>> {
-        self.rx.try_recv().ok()
+        let (lock, _) = &*self.state;
+        let mut slot = lock.lock().ok()?;
+        slot.result.take()
+    }
+}
+
+impl<T> Future for UiTask<T> {
+    type Output = Result<T, AppError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let (lock, _) = &*self.state;
+        let Ok(mut slot) = lock.lock() else {
+            return Poll::Ready(Err(AppError::internal("任务结果锁中毒")));
+        };
+        if let Some(res) = slot.result.take() {
+            return Poll::Ready(res);
+        }
+        if slot.closed {
+            return Poll::Ready(Err(AppError::internal("后台服务已关闭，请求未完成")));
+        }
+        slot.waker = Some(cx.waker().clone());
+        Poll::Pending
     }
 }
 
@@ -148,18 +247,18 @@ impl AppCommands {
         let Some(sender) = guard.as_ref() else {
             return UiTask::failed(AppError::internal("后台工作队列已关闭"));
         };
-        let (res_tx, res_rx) = mpsc::channel();
+        let (res_tx, res_rx) = UiTask::channel();
         let job: WorkJob = Box::new(move |store, ports, events| {
             let outcome = f(store, ports, events);
             if let Err(ref err) = outcome {
                 events.publish(AppEvent::from_error(None, err));
             }
-            let _ = res_tx.send(outcome);
+            res_tx.send(outcome);
         });
         if sender.send(job).is_err() {
             return UiTask::failed(AppError::internal("后台工作队列已关闭"));
         }
-        UiTask::from_receiver(res_rx)
+        res_rx
     }
 
     pub fn snapshot(&self) -> UiTask<CoreSnapshot> {
@@ -290,6 +389,80 @@ impl AppCommands {
                 result: result.clone(),
             });
             Ok(result)
+        })
+    }
+
+    /// 仅当隔离库为空时写入 8 条多类型合成示例记录与 2 个演示分类，方便冒烟测试。
+    pub fn seed_demo_if_empty(&self) -> UiTask<usize> {
+        self.dispatch(|store, _, _| {
+            let snap = store.snapshot()?;
+            if !snap.page.clips.is_empty() {
+                return Ok(0);
+            }
+
+            let samples: [(&str, &str, Option<&str>); 8] = [
+                (
+                    "text",
+                    "iPaste GPUI 1.0.0 native preview ready for Windows & macOS smoke testing.",
+                    Some("Release Note"),
+                ),
+                (
+                    "text",
+                    "中文检索与输入法候选窗测试：按下 Enter 粘贴，Escape 先清空搜索词。",
+                    Some("中文示例"),
+                ),
+                (
+                    "text",
+                    "日本語とコードスニペット: 検索テストとカテゴリ切替の確認用データ",
+                    Some("日本語サンプル"),
+                ),
+                (
+                    "text",
+                    "fn main() { println!(\"Hello from iPaste GPUI 1.0.0\"); }",
+                    Some("Rust Snippet"),
+                ),
+                (
+                    "link",
+                    "https://example.invalid/ipaste-gpui-1.0.0",
+                    Some("Preview Endpoint"),
+                ),
+                ("color", "#0F766E", Some("Accent Teal")),
+                (
+                    "text",
+                    "# Checklist\n- Main panel Top/Side layout\n- CJK IME composition\n- Search fallback",
+                    Some("Smoke Checklist"),
+                ),
+                (
+                    "text",
+                    "🚀 GPUI 1.0.0 native preview — zero WebView2 dependency",
+                    Some("Emoji Sample"),
+                ),
+            ];
+
+            let mut inserted_ids = Vec::with_capacity(samples.len());
+            for (clip_type, body, display_name) in samples {
+                let preview_text = body.lines().next().unwrap_or(body).to_string();
+                let (clip, _, _) = store.insert_captured_item(CapturedClipboardItem {
+                    clip_type: clip_type.to_string(),
+                    content_hash: hash_text(body),
+                    preview_text,
+                    text: body.to_string(),
+                    image_bytes: None,
+                    display_name: display_name.map(str::to_string),
+                })?;
+                inserted_ids.push(clip.id);
+            }
+
+            let cat_common = store.create_category("常用片段".to_string(), "#0F766E".to_string())?;
+            let cat_code = store.create_category("开发代码".to_string(), "#0284C7".to_string())?;
+            if let Some(id) = inserted_ids.get(1) {
+                store.save_clip_to_category(id, &cat_common.id)?;
+            }
+            if let Some(id) = inserted_ids.get(3) {
+                store.save_clip_to_category(id, &cat_code.id)?;
+            }
+
+            Ok(inserted_ids.len())
         })
     }
 }

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use gpui::{div, prelude::*, px, IntoElement};
+use gpui::{div, prelude::*, px, App, IntoElement, MouseButton, Window};
 
 use crate::i18n::PrimaryUiStrings;
 use crate::theme::{ThemeTokens, ROW_HEIGHT};
@@ -24,14 +24,20 @@ pub fn visible_window_range(
     start..end
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ClipListViewport {
+    pub scroll_anchor: usize,
+    pub height_px: f32,
+}
+
 pub fn render_clip_list(
     rows: &[ClipRowModel],
     selected_id: Option<&str>,
-    scroll_anchor: usize,
-    viewport_height_px: f32,
+    viewport: ClipListViewport,
     has_search: bool,
     strings: PrimaryUiStrings,
     theme: ThemeTokens,
+    on_select_row: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
 ) -> (impl IntoElement, usize) {
     if rows.is_empty() {
         let empty_text = if has_search {
@@ -52,7 +58,7 @@ pub fn render_clip_list(
         return (empty_view, 0);
     }
 
-    let range = visible_window_range(rows.len(), scroll_anchor, viewport_height_px, 4);
+    let range = visible_window_range(rows.len(), viewport.scroll_anchor, viewport.height_px, 4);
     let rendered_count = range.len();
 
     let list_view = div()
@@ -64,7 +70,14 @@ pub fn render_clip_list(
         .overflow_hidden()
         .children(rows[range].iter().map(|row| {
             let is_selected = selected_id == Some(row.id.as_str());
-            render_clip_row(row, is_selected, theme)
+            let row_id = row.id.clone();
+            let on_click = on_select_row.clone();
+            render_clip_row(row, is_selected, theme).on_mouse_down(
+                MouseButton::Left,
+                move |_ev, window, cx| {
+                    on_click(row_id.clone(), window, cx);
+                },
+            )
         }));
 
     (list_view, rendered_count)

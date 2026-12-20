@@ -136,6 +136,8 @@ impl MainPanelState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelEvent {
     SearchTextChanged(String),
+    SelectItem(String),
+    SetTypeFilter(TypeFilter),
     Command(PanelCommand),
     HistoryPageLoaded {
         request_id: u64,
@@ -229,6 +231,28 @@ pub fn reduce_panel(state: &mut MainPanelState, event: PanelEvent) -> Vec<PanelE
             state.loading = true;
             state.error = None;
             state.quick_preview.pending_item_id = None;
+            vec![PanelEffect::QueryHistory {
+                request_id: state.search_request_id,
+                offset: 0,
+                search: state.search_text.clone(),
+                type_filter: state.type_filter,
+            }]
+        }
+        PanelEvent::SelectItem(id) => {
+            if state.visible_ids().iter().any(|x| x == &id) {
+                state.selected_id = Some(id);
+                state.quick_preview.pending_item_id = None;
+            }
+            Vec::new()
+        }
+        PanelEvent::SetTypeFilter(filter) => {
+            if state.type_filter == filter {
+                return Vec::new();
+            }
+            state.type_filter = filter;
+            state.search_request_id = state.search_request_id.wrapping_add(1);
+            state.loading = true;
+            state.error = None;
             vec![PanelEffect::QueryHistory {
                 request_id: state.search_request_id,
                 offset: 0,

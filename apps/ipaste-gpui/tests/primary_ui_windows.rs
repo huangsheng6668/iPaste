@@ -259,28 +259,28 @@ fn about_settings_renders_all_updater_states(cx: &mut TestAppContext) {
         UpdaterState::Idle,
         UpdaterState::Checking,
         UpdaterState::UpToDate {
-            current_version: "1.12.1".into(),
+            current_version: "1.0.0".into(),
         },
         UpdaterState::Available {
-            version: "1.13.0".into(),
+            version: "1.0.1".into(),
             notes: Some("Native GPUI".into()),
         },
         UpdaterState::Downloading {
-            version: "1.13.0".into(),
+            version: "1.0.1".into(),
             downloaded_bytes: 512,
             total_bytes: Some(1024),
         },
         UpdaterState::Verifying {
-            version: "1.13.0".into(),
+            version: "1.0.1".into(),
         },
         UpdaterState::Installing {
-            version: "1.13.0".into(),
+            version: "1.0.1".into(),
         },
         UpdaterState::ReadyToInstall {
-            version: "1.13.0".into(),
+            version: "1.0.1".into(),
         },
         UpdaterState::RestartPending {
-            version: "1.13.0".into(),
+            version: "1.0.1".into(),
         },
         UpdaterState::Error {
             message: "signature mismatch".into(),
@@ -304,7 +304,7 @@ fn update_dialog_reopen_does_not_duplicate_install_and_renders_all_states(cx: &m
             assert_eq!(eff.len(), 1);
             w.dispatch(
                 UpdateDialogEvent::UpdateAvailable {
-                    version: "1.13.0".into(),
+                    version: "1.0.1".into(),
                     notes: Some("Verified GPUI candidate".into()),
                 },
                 cx,
@@ -319,7 +319,7 @@ fn update_dialog_reopen_does_not_duplicate_install_and_renders_all_states(cx: &m
             w.dispatch(
                 UpdateDialogEvent::DownloadProgress {
                     generation: gen,
-                    version: "1.13.0".into(),
+                    version: "1.0.1".into(),
                     downloaded_bytes: 512,
                     total_bytes: Some(1024),
                 },
@@ -328,21 +328,21 @@ fn update_dialog_reopen_does_not_duplicate_install_and_renders_all_states(cx: &m
             w.dispatch(
                 UpdateDialogEvent::BeginVerifying {
                     generation: gen,
-                    version: "1.13.0".into(),
+                    version: "1.0.1".into(),
                 },
                 cx,
             );
             w.dispatch(
                 UpdateDialogEvent::BeginInstalling {
                     generation: gen,
-                    version: "1.13.0".into(),
+                    version: "1.0.1".into(),
                 },
                 cx,
             );
             w.dispatch(
                 UpdateDialogEvent::RestartRequired {
                     generation: gen,
-                    version: "1.13.0".into(),
+                    version: "1.0.1".into(),
                 },
                 cx,
             );
@@ -352,7 +352,139 @@ fn update_dialog_reopen_does_not_duplicate_install_and_renders_all_states(cx: &m
     assert_eq!(
         dcx.read(|app| dlg.read(app).state.phase.clone()),
         UpdateDialogPhase::RestartPending {
-            version: "1.13.0".into()
+            version: "1.0.1".into()
         }
     );
+}
+
+#[gpui::test]
+fn main_panel_loads_isolated_store_and_executes_search_with_fallback(cx: &mut TestAppContext) {
+    fn wait_for(
+        vcx: &mut gpui::VisualTestContext,
+        mut pred: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            vcx.run_until_parked();
+            if pred(vcx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for background worker to deliver GPUI state update"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_ctx =
+        ipaste_gpui::app::start_preview_context(dir.path().to_path_buf()).expect("preview ctx");
+    let commands = app_ctx.commands();
+    let seeded = commands.seed_demo_if_empty().recv().expect("seed demo");
+    assert_eq!(seeded, 8);
+    // 二次调用幂等不重复写入
+    assert_eq!(commands.seed_demo_if_empty().recv().expect("seed again"), 0);
+
+    let (view, vcx) =
+        cx.add_window_view(|window, cx| MainPanelWindow::new(Some(commands), window, cx));
+    wait_for(vcx, |vcx| {
+        vcx.read(|app| view.read(app).state.page.clips.len() == 8)
+    });
+
+    assert_eq!(vcx.read(|app| view.read(app).state.page.clips.len()), 8);
+    assert_eq!(vcx.read(|app| view.read(app).state.categories.len()), 2);
+
+    // 中文检索经后台 worker 返回过滤结果
+    vcx.update(|window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.dispatch_and_run(PanelEvent::SearchTextChanged("中文".into()), window, cx);
+        });
+    });
+    wait_for(vcx, |vcx| {
+        vcx.read(|app| !view.read(app).state.loading && view.read(app).state.page.clips.len() == 1)
+    });
+    assert_eq!(vcx.read(|app| view.read(app).state.page.clips.len()), 1);
+    let hit_id = vcx
+        .read(|app| view.read(app).state.selected_id.clone())
+        .expect("should select matched row");
+
+    // 删除记录并校验 SQLite 持久化删除
+    vcx.update(|window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.dispatch_and_run(
+                PanelEvent::Command(ipaste_gpui::keyboard::PanelCommand::Delete),
+                window,
+                cx,
+            );
+        });
+    });
+    wait_for(vcx, |vcx| {
+        vcx.read(|app| view.read(app).state.visible_ids())
+            .iter()
+            .all(|id| id != &hit_id)
+    });
+    assert!(vcx
+        .read(|app| view.read(app).state.visible_ids())
+        .iter()
+        .all(|id| id != &hit_id));
+
+    let remaining = app_ctx
+        .commands()
+        .snapshot()
+        .recv()
+        .expect("snapshot")
+        .page
+        .total_count;
+    assert_eq!(remaining, 7);
+    app_ctx.shutdown();
+}
+
+#[test]
+fn launch_options_parse_and_safe_data_dir_guard() {
+    use ipaste_gpui::app::{assert_safe_isolated_data_dir, InitialWindow, LaunchOptions};
+    use std::path::Path;
+
+    let opts = LaunchOptions::parse([
+        "--data-dir",
+        "fixture-dir",
+        "--seed-demo",
+        "--popup",
+        "--frameless",
+        "--layout",
+        "side",
+        "--window",
+        "settings",
+        "--bench-ready-exit",
+    ])
+    .expect("parse options");
+    assert_eq!(opts.data_dir.as_deref(), Some(Path::new("fixture-dir")));
+    assert!(opts.seed_demo);
+    assert!(opts.popup);
+    assert!(opts.frameless);
+    assert_eq!(opts.layout_override, Some(PanelLayout::Side));
+    assert_eq!(opts.initial_window, InitialWindow::Settings);
+    assert!(opts.bench_ready_exit);
+
+    assert!(LaunchOptions::parse(["--unknown"]).is_err());
+
+    assert!(assert_safe_isolated_data_dir(Path::new(
+        r"C:\Users\alice\AppData\Roaming\com.ipaste.desktop"
+    ))
+    .is_err());
+    assert!(assert_safe_isolated_data_dir(Path::new(
+        r"\\?\C:\Users\alice\AppData\Roaming\com.ipaste.desktop"
+    ))
+    .is_err());
+    assert!(assert_safe_isolated_data_dir(Path::new(
+        r"C:\Temp\..\Users\alice\AppData\Roaming\com.ipaste.desktop"
+    ))
+    .is_err());
+    assert!(assert_safe_isolated_data_dir(Path::new(
+        "/Users/alice/Library/Application Support/com.ipaste.desktop"
+    ))
+    .is_err());
+
+    let temp_fixture = std::env::temp_dir().join("ipaste-gpui-safe-fixture");
+    assert!(assert_safe_isolated_data_dir(&temp_fixture).is_ok());
 }

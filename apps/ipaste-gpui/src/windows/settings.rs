@@ -1,6 +1,6 @@
 //! GPUI 设置窗口壳（原生标题栏，2px 青绿激活脊线侧栏；脱敏 `AppSettings`，无明文凭据）。
 
-use gpui::{div, prelude::*, px, Context, IntoElement, Render, Window};
+use gpui::{div, prelude::*, px, Context, IntoElement, MouseButton, Render, Window};
 use ipaste_core::model::{
     AppSettings, CloudOcrSettings, CloudSettings, Language, OcrEngine, OcrMode, PanelLayout,
     PanelOpenBehavior,
@@ -97,7 +97,7 @@ pub fn default_masked_settings() -> AppSettings {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let system_dark = matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
@@ -170,6 +170,7 @@ impl Render for SettingsWindow {
                         div()
                             .px(px(12.))
                             .py(px(7.))
+                            .cursor_pointer()
                             .border_l(px(if active { SPINE_WIDTH } else { 0.0 }))
                             .border_color(theme.accent)
                             .bg(if active {
@@ -183,6 +184,12 @@ impl Render for SettingsWindow {
                             } else {
                                 theme.text_2
                             })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _window, cx| {
+                                    this.select_section(sec, cx);
+                                }),
+                            )
                             .child(label)
                     })),
             )

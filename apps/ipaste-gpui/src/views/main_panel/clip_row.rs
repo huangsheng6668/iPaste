@@ -1,6 +1,6 @@
 //! 单条平铺账本行（Hairline Ledger：50px 定高 + 左侧 2px 青绿脊线，无嵌套卡片、无 HTML 渲染）。
 
-use gpui::{div, prelude::*, px, IntoElement};
+use gpui::{div, prelude::*, px, Div};
 
 use crate::theme::{ThemeTokens, ROW_HEIGHT, SPINE_WIDTH};
 
@@ -14,10 +14,11 @@ pub struct ClipRowModel {
     pub is_pinned: bool,
 }
 
-pub fn render_clip_row(row: &ClipRowModel, selected: bool, theme: ThemeTokens) -> impl IntoElement {
+pub fn render_clip_row(row: &ClipRowModel, selected: bool, theme: ThemeTokens) -> Div {
     div()
         .w_full()
         .h(px(ROW_HEIGHT))
+        .cursor_pointer()
         .border_b_1()
         .border_color(theme.border_hairline)
         .border_l(px(if selected { SPINE_WIDTH } else { 0.0 }))

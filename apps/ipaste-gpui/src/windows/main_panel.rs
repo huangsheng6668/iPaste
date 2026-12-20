@@ -1,25 +1,38 @@
 //! GPUI 主面板窗口壳（默认 560×620，side 布局 720×620；严格消费 `MainPanelState` 与 `AppCommands`）。
 
-use gpui::{div, prelude::*, px, Context, Entity, IntoElement, Render, Window};
-use ipaste_core::model::{Language, PanelLayout};
+use std::time::Instant;
 
+use gpui::{
+    div, prelude::*, px, Context, Entity, Focusable, IntoElement, KeyDownEvent, Render,
+    Subscription, Window,
+};
+use ipaste_core::model::{CollectionKind, Language, PanelLayout, PasteRequest};
+
+use crate::app::{
+    open_clip_viewer_window_for_item, open_lan_sync_window, open_settings_window_with_commands,
+    open_update_dialog_window,
+};
 use crate::i18n::strings_for;
+use crate::keyboard::{command_for, KeyEvent, PanelCommand, PanelContext};
 use crate::main_panel_state::{
     reduce_panel, MainPanelState, PanelCollection, PanelEffect, PanelEvent,
 };
 use crate::services::AppCommands;
-use crate::text_input::TextInputWindow;
+use crate::text_input::{TextInputEvent, TextInputWindow};
 use crate::theme::{
-    ThemeMode, ThemeTokens, PANEL_DEFAULT_HEIGHT, PANEL_DEFAULT_WIDTH, PANEL_SIDE_WIDTH,
+    ThemeMode, ThemeTokens, PANEL_DEFAULT_HEIGHT, PANEL_DEFAULT_WIDTH, PANEL_SIDE_WIDTH, ROW_HEIGHT,
 };
-use crate::views::main_panel::action_bar::render_action_bar;
+use crate::viewer_state::ViewerHandoff;
+use crate::views::main_panel::action_bar::{render_action_bar, ActionBarButton};
 use crate::views::main_panel::category_rail::render_category_rail;
-use crate::views::main_panel::clip_list::render_clip_list;
+use crate::views::main_panel::clip_list::{render_clip_list, ClipListViewport};
 use crate::views::main_panel::clip_row::ClipRowModel;
 use crate::views::main_panel::inspector::render_inspector;
 use crate::views::main_panel::search_bar::render_search_bar;
 use crate::views::main_panel::toast::{render_error_banner, render_toast};
 use crate::views::main_panel::type_filter::render_type_filter;
+
+const HISTORY_PAGE_LIMIT: usize = 80;
 
 pub struct MainPanelWindow {
     pub state: MainPanelState,
@@ -28,27 +41,428 @@ pub struct MainPanelWindow {
     pub language: Language,
     pub theme_mode: ThemeMode,
     pub last_rendered_row_count: usize,
+    layout_override: Option<PanelLayout>,
+    bench_start: Option<Instant>,
+    bench_emitted: bool,
+    last_viewport_height_px: f32,
+    next_aux_request_id: u64,
     commands: Option<AppCommands>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl MainPanelWindow {
     pub fn new(commands: Option<AppCommands>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search_input = cx.new(|cx| TextInputWindow::new(window, cx));
-        Self {
+        Self::new_with_options(commands, None, None, window, cx)
+    }
+
+    pub fn new_with_options(
+        commands: Option<AppCommands>,
+        layout_override: Option<PanelLayout>,
+        bench_start: Option<Instant>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_input = cx.new(|cx| {
+            let mut input = TextInputWindow::new(window, cx);
+            input.set_close_window_on_escape(false);
+            input
+        });
+
+        let sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _entity, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(text) => {
+                    this.dispatch_and_run(PanelEvent::SearchTextChanged(text.clone()), window, cx);
+                }
+                TextInputEvent::EscapePressed => {
+                    this.dispatch_and_run(PanelEvent::Command(PanelCommand::Escape), window, cx);
+                }
+            },
+        );
+
+        let mut panel = Self {
             state: MainPanelState::default(),
             search_input,
-            layout: PanelLayout::Top,
+            layout: layout_override.unwrap_or(PanelLayout::Top),
             language: Language::ZhCn,
             theme_mode: ThemeMode::System,
             last_rendered_row_count: 0,
+            layout_override,
+            bench_start,
+            bench_emitted: false,
+            last_viewport_height_px: 440.0,
+            next_aux_request_id: 1,
             commands,
+            _subscriptions: vec![sub],
+        };
+
+        if panel.commands.is_some() {
+            panel.load_initial_snapshot(window, cx);
         }
+
+        panel
+    }
+
+    fn load_initial_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cmds) = self.commands.clone() else {
+            return;
+        };
+        let task = cmds.snapshot();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update_in(cx, |panel, window, cx| match outcome {
+                Ok(snap) => {
+                    if panel.layout_override.is_none() {
+                        panel.layout = snap.settings.panel_layout;
+                    }
+                    panel.language = snap.settings.language;
+                    let loaded_count = snap.page.clips.len();
+                    panel.dispatch(
+                        PanelEvent::CategoriesLoaded {
+                            categories: snap.categories,
+                        },
+                        cx,
+                    );
+                    panel.dispatch(
+                        PanelEvent::HistoryPageLoaded {
+                            request_id: 0,
+                            page: snap.page,
+                            append: false,
+                        },
+                        cx,
+                    );
+                    if let Some(started) = panel.bench_start {
+                        if !panel.bench_emitted {
+                            panel.bench_emitted = true;
+                            window.on_next_frame(move |window, _cx| {
+                                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                                println!(
+                                    "{{\"event\":\"first_interactive_frame\",\"version\":\"{}\",\"clips_loaded\":{},\"elapsed_ms\":{:.2}}}",
+                                    env!("CARGO_PKG_VERSION"),
+                                    loaded_count,
+                                    elapsed_ms
+                                );
+                                let _ = std::io::Write::flush(&mut std::io::stdout());
+                                window.remove_window();
+                            });
+                            window.refresh();
+                        }
+                    }
+                }
+                Err(err) => {
+                    panel.dispatch(PanelEvent::LoadError(err.to_string()), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn dispatch(&mut self, event: PanelEvent, cx: &mut Context<Self>) -> Vec<PanelEffect> {
         let effects = reduce_panel(&mut self.state, event);
+        self.keep_selection_in_view();
         cx.notify();
         effects
+    }
+
+    /// 派发状态事件并执行全部异步/窗口副作用（不阻塞主线程）。
+    pub fn dispatch_and_run(
+        &mut self,
+        event: PanelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let effects = self.dispatch(event, cx);
+        for effect in effects {
+            self.run_effect(effect, window, cx);
+        }
+    }
+
+    fn run_effect(&mut self, effect: PanelEffect, window: &mut Window, cx: &mut Context<Self>) {
+        match effect {
+            PanelEffect::QueryHistory {
+                request_id,
+                offset,
+                search,
+                type_filter,
+            } => {
+                if search.is_empty() && self.search_input.read(cx).text() != "" {
+                    self.search_input.update(cx, |input, cx| {
+                        input.set_text("", cx);
+                    });
+                }
+                let Some(cmds) = self.commands.clone() else {
+                    return;
+                };
+                if search.trim().is_empty() {
+                    let task = cmds.list_history_page(
+                        request_id,
+                        offset,
+                        HISTORY_PAGE_LIMIT,
+                        String::new(),
+                        type_filter.as_db_str().to_string(),
+                    );
+                    cx.spawn(async move |this, cx| {
+                        let outcome = task.await;
+                        let _ = this.update(cx, |panel, cx| match outcome {
+                            Ok(Some(page)) => {
+                                panel.dispatch(
+                                    PanelEvent::HistoryPageLoaded {
+                                        request_id,
+                                        page,
+                                        append: offset > 0,
+                                    },
+                                    cx,
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                panel.dispatch(PanelEvent::LoadError(err.to_string()), cx);
+                            }
+                        });
+                    })
+                    .detach();
+                } else {
+                    let task = cmds.search_with_fallback(
+                        request_id,
+                        offset,
+                        HISTORY_PAGE_LIMIT,
+                        search,
+                        type_filter.as_db_str().to_string(),
+                    );
+                    cx.spawn(async move |this, cx| {
+                        let outcome = task.await;
+                        let _ = this.update(cx, |panel, cx| match outcome {
+                            Ok(Some(result)) => {
+                                panel.dispatch(
+                                    PanelEvent::SearchResultLoaded { request_id, result },
+                                    cx,
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                panel.dispatch(PanelEvent::LoadError(err.to_string()), cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            PanelEffect::QueryCategory {
+                request_id,
+                category_id,
+            } => {
+                let Some(cmds) = self.commands.clone() else {
+                    return;
+                };
+                let task = cmds.list_category_items(category_id.clone());
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |panel, cx| match outcome {
+                        Ok(items) => {
+                            panel.dispatch(
+                                PanelEvent::CategoryItemsLoaded {
+                                    request_id,
+                                    category_id,
+                                    items,
+                                },
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            panel.dispatch(PanelEvent::LoadError(err.to_string()), cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            PanelEffect::FocusSearchInput => {
+                let focus_handle = self.search_input.read(cx).focus_handle(cx);
+                window.focus(&focus_handle);
+            }
+            PanelEffect::HidePanel => {
+                window.remove_window();
+            }
+            PanelEffect::ActivateItem { id, .. } | PanelEffect::CopyItem { id, .. } => {
+                let Some(cmds) = self.commands.clone() else {
+                    return;
+                };
+                let Some(req) = self.build_paste_request(&id) else {
+                    return;
+                };
+                let req_id = self.next_request_id();
+                let task = cmds.apply_clip(req_id, req);
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |panel, cx| match outcome {
+                        Ok(res) => {
+                            let msg = if res.pasted_to_target {
+                                "已粘贴所选片段"
+                            } else if res.copied_to_clipboard {
+                                "已复制到剪贴板"
+                            } else {
+                                "隔离 Preview 模式：已模拟操作（未触碰系统剪贴板）"
+                            };
+                            panel.dispatch(PanelEvent::ActionToast(msg.to_string()), cx);
+                        }
+                        Err(err) => {
+                            panel.dispatch(PanelEvent::ActionToast(err.to_string()), cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            PanelEffect::DeleteItem { id, collection } => {
+                if !matches!(collection, PanelCollection::History) {
+                    return;
+                }
+                let Some(cmds) = self.commands.clone() else {
+                    return;
+                };
+                let task = cmds.delete_clip(id.clone());
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |panel, cx| match outcome {
+                        Ok(true) => {
+                            panel.dispatch(PanelEvent::RowRemoved { id }, cx);
+                            panel.dispatch(PanelEvent::ActionToast("已删除记录".to_string()), cx);
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            panel.dispatch(PanelEvent::ActionToast(err.to_string()), cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            PanelEffect::OpenViewer { id, collection } => {
+                let kind = match collection {
+                    PanelCollection::History => CollectionKind::History,
+                    PanelCollection::Category { .. } => CollectionKind::Category,
+                };
+                let req_id = self.next_request_id();
+                let handoff = ViewerHandoff {
+                    item_id: id.clone(),
+                    collection: kind,
+                    original_history_id: matches!(kind, CollectionKind::History).then_some(id),
+                    request_id: req_id,
+                };
+                open_clip_viewer_window_for_item(cx, self.commands.clone(), Some(handoff));
+            }
+            PanelEffect::PersistCategoryOrder { .. } => {}
+        }
+    }
+
+    fn next_request_id(&mut self) -> u64 {
+        let id = self.next_aux_request_id;
+        self.next_aux_request_id = self.next_aux_request_id.wrapping_add(1);
+        id
+    }
+
+    fn build_paste_request(&self, id: &str) -> Option<PasteRequest> {
+        if let Some(clip) = self.state.page.clips.iter().find(|c| c.id == id) {
+            return Some(PasteRequest {
+                history_id: clip.id.clone(),
+                clip_type: clip.clip_type.clone(),
+                text: clip.text.clone(),
+            });
+        }
+        if let Some(item) = self.state.category_items.iter().find(|i| i.id == id) {
+            return Some(PasteRequest {
+                history_id: item.clip_snapshot_id.clone(),
+                clip_type: item.clip_type.clone(),
+                text: item.text.clone(),
+            });
+        }
+        self.state
+            .fallback_groups
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .find(|i| i.id == id)
+            .map(|item| PasteRequest {
+                history_id: item.clip_snapshot_id.clone(),
+                clip_type: item.clip_type.clone(),
+                text: item.text.clone(),
+            })
+    }
+
+    fn keep_selection_in_view(&mut self) {
+        let Some(sel_idx) = self.state.selected_index() else {
+            return;
+        };
+        let visible_rows = ((self.last_viewport_height_px / ROW_HEIGHT).floor() as usize).max(1);
+        if sel_idx < self.state.scroll_anchor {
+            self.state.scroll_anchor = sel_idx;
+        } else if sel_idx >= self.state.scroll_anchor + visible_rows {
+            self.state.scroll_anchor = sel_idx + 1 - visible_rows;
+        }
+    }
+
+    fn toggle_layout(&mut self, cx: &mut Context<Self>) {
+        self.layout = match self.layout {
+            PanelLayout::Top => PanelLayout::Side,
+            PanelLayout::Side => PanelLayout::Top,
+        };
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let (is_search_target, has_search_selection, is_composing) = {
+            let input = self.search_input.read(cx);
+            (
+                input.focus_handle(cx).is_focused(window),
+                input.has_selection(),
+                input.is_composing(),
+            )
+        };
+        if is_composing {
+            return;
+        }
+
+        let mods = &ev.keystroke.modifiers;
+        let primary = mods.platform || mods.control;
+        let key_str = ev.keystroke.key.as_str();
+
+        if primary && !mods.alt && !mods.shift && key_str == "," {
+            open_settings_window_with_commands(cx, self.commands.clone());
+            cx.stop_propagation();
+            return;
+        }
+        if primary && !mods.alt && mods.shift && key_str.eq_ignore_ascii_case("l") {
+            open_lan_sync_window(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if primary && !mods.alt && !mods.shift && key_str.eq_ignore_ascii_case("l") {
+            self.toggle_layout(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // 搜索框聚焦时的 Escape 由 TextInputWindow::on_escape 经事件发出，避免重复执行
+        if is_search_target
+            && (key_str.eq_ignore_ascii_case("escape") || key_str.eq_ignore_ascii_case("esc"))
+        {
+            return;
+        }
+
+        let ke = KeyEvent {
+            key: key_str.to_string(),
+            ctrl: mods.control,
+            meta: mods.platform,
+            alt: mods.alt,
+            shift: mods.shift,
+        };
+        let pctx = PanelContext {
+            is_search_target,
+            has_search_query: !self.state.search_text.is_empty(),
+            has_search_selection,
+            is_composing,
+        };
+        if let Some(cmd) = command_for(&ke, pctx) {
+            self.dispatch_and_run(PanelEvent::Command(cmd), window, cx);
+            cx.stop_propagation();
+        }
     }
 
     pub fn commands(&self) -> Option<&AppCommands> {
@@ -122,7 +536,7 @@ impl MainPanelWindow {
 }
 
 impl Render for MainPanelWindow {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let system_dark = matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
@@ -138,16 +552,30 @@ impl Render for MainPanelWindow {
             .cloned();
 
         let viewport_h = f32::from(window.bounds().size.height).max(200.0) - 160.0;
+        self.last_viewport_height_px = viewport_h;
+
+        let panel_entity_row = cx.entity().downgrade();
         let (list_el, rendered_count) = render_clip_list(
             &rows,
             self.state.selected_id.as_deref(),
-            self.state.scroll_anchor,
-            viewport_h,
+            ClipListViewport {
+                scroll_anchor: self.state.scroll_anchor,
+                height_px: viewport_h,
+            },
             !self.state.search_text.is_empty(),
             strings,
             theme,
+            move |id, window, cx| {
+                let _ = panel_entity_row.update(cx, |panel, cx| {
+                    panel.dispatch_and_run(PanelEvent::SelectItem(id), window, cx);
+                });
+            },
         );
         self.last_rendered_row_count = rendered_count;
+
+        let panel_entity_tab = cx.entity().downgrade();
+        let panel_entity_filter = cx.entity().downgrade();
+        let panel_entity_bar = cx.entity().downgrade();
 
         let show_inspector = self.layout == PanelLayout::Side;
 
@@ -157,6 +585,7 @@ impl Render for MainPanelWindow {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_key_down(cx.listener(Self::on_key_down))
             .child(render_search_bar(
                 self.search_input.clone(),
                 self.state.is_append_copy_enabled,
@@ -170,6 +599,15 @@ impl Render for MainPanelWindow {
                 &self.state.collection,
                 strings,
                 theme,
+                move |index, window, cx| {
+                    let _ = panel_entity_tab.update(cx, |panel, cx| {
+                        panel.dispatch_and_run(
+                            PanelEvent::Command(PanelCommand::SelectCategoryIndex { index }),
+                            window,
+                            cx,
+                        );
+                    });
+                },
             ))
             .when(
                 matches!(self.state.collection, PanelCollection::History),
@@ -181,6 +619,15 @@ impl Render for MainPanelWindow {
                         self.state.page.image_count,
                         strings,
                         theme,
+                        move |filter, window, cx| {
+                            let _ = panel_entity_filter.update(cx, |panel, cx| {
+                                panel.dispatch_and_run(
+                                    PanelEvent::SetTypeFilter(filter),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        },
                     ))
                 },
             )
@@ -199,6 +646,19 @@ impl Render for MainPanelWindow {
                     }),
             )
             .child(render_toast(self.state.toast.as_deref(), theme))
-            .child(render_action_bar(strings, theme))
+            .child(render_action_bar(
+                strings,
+                theme,
+                move |btn, _window, cx| {
+                    let _ = panel_entity_bar.update(cx, |panel, cx| match btn {
+                        ActionBarButton::ToggleLayout => panel.toggle_layout(cx),
+                        ActionBarButton::OpenLanSync => open_lan_sync_window(cx),
+                        ActionBarButton::OpenUpdates => open_update_dialog_window(cx),
+                        ActionBarButton::OpenSettings => {
+                            open_settings_window_with_commands(cx, panel.commands.clone());
+                        }
+                    });
+                },
+            ))
     }
 }
