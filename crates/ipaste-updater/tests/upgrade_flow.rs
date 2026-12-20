@@ -13,7 +13,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use ipaste_updater::download::{download_to_staging, DownloadConfig, DownloadError};
+use ipaste_updater::download::{
+    download_to_staging, download_to_staging_with_trusted_redirects,
+    fetch_text_with_trusted_redirects, DownloadConfig, DownloadError,
+};
 use ipaste_updater::install::{
     AlwaysHealthyProbe, HealthProbe, InstallError, InstallFailpoint, InstallTarget,
     RecordingInstallerLauncher, StagedInstaller,
@@ -286,4 +289,54 @@ fn staged_installer_rejects_path_traversal() {
     };
     let err = StagedInstaller::install(artifact, &bad_target, &AlwaysHealthyProbe).unwrap_err();
     assert!(matches!(err, InstallError::UnsafePath(_)));
+}
+
+#[test]
+fn trusted_redirect_helpers_follow_allowed_host_and_reject_untrusted_hop() {
+    let final_manifest_url = spawn_mock_http(200, "", br#"{"version":"1.15.0"}"#.to_vec());
+    let redirect_manifest_url = spawn_mock_http(
+        302,
+        &format!("Location: {final_manifest_url}\r\n"),
+        Vec::new(),
+    );
+
+    let cfg = DownloadConfig {
+        max_bytes: 1024 * 1024,
+        connect_timeout: Duration::from_secs(2),
+        request_timeout: Duration::from_secs(5),
+        allow_http_loopback: true,
+        allowed_hosts: vec!["127.0.0.1".into()],
+    };
+
+    let body =
+        fetch_text_with_trusted_redirects(&redirect_manifest_url, &["127.0.0.1"], 4096, &cfg)
+            .unwrap();
+    assert_eq!(body, r#"{"version":"1.15.0"}"#);
+
+    let final_bin_url = spawn_mock_http(200, "", b"trusted-installer-payload".to_vec());
+    let redirect_bin_url =
+        spawn_mock_http(302, &format!("Location: {final_bin_url}\r\n"), Vec::new());
+    let tmp = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    let staged = download_to_staging_with_trusted_redirects(
+        &redirect_bin_url,
+        &["127.0.0.1"],
+        tmp.path(),
+        "iPaste_1.15.0_x64-setup.exe",
+        &cfg,
+        &cancel,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(&staged).unwrap(), b"trusted-installer-payload");
+
+    // 跳转到不在白名单中的第三方主机必须立刻拒绝
+    let untrusted_redirect = spawn_mock_http(
+        302,
+        "Location: https://evil.example.invalid/malware.exe\r\n",
+        Vec::new(),
+    );
+    let err = fetch_text_with_trusted_redirects(&untrusted_redirect, &["127.0.0.1"], 4096, &cfg)
+        .unwrap_err();
+    assert!(matches!(err, DownloadError::InsecureUrl(_)));
 }

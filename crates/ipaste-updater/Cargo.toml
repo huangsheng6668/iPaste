@@ -1,6 +1,6 @@
 [package]
 name = "ipaste-updater"
-version = "1.0.0"
+version = "1.14.0"
 description = "Standalone minisign-verified updater for native GPUI iPaste."
 authors = ["iPaste Contributors"]
 license = "Apache-2.0"

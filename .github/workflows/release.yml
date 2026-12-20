@@ -6,9 +6,94 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
 jobs:
+  resolve-release:
+    name: Resolve version and prepare draft release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve version and verify tag alignment
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node --input-type=module -e "import { assertWorkspaceVersionsAligned } from './scripts/bump-version.mjs'; console.log(await assertWorkspaceVersionsAligned('.'));")"
+          tag="iPaste-v${version}"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_name }}" != "v${version}" ]; then
+            echo "Tag ${{ github.ref_name }} does not match workspace version v${version}" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure draft release exists
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.meta.outputs.version }}"
+          tag="${{ steps.meta.outputs.tag }}"
+          notes_file="$(mktemp)"
+          cat > "$notes_file" <<'EOF'
+          ## 原生 GPUI 桌面架构升级 / Native GPUI desktop architecture
+
+          iPaste 已全面升级为原生 Rust + GPUI 桌面应用（零 WebView2 / 零浏览器内核开销），保留原有本地剪贴板历史数据库、分类快照、系统凭据与设置，并支持从旧版应用内无缝升级。
+
+          iPaste now runs as a native Rust + GPUI desktop app with zero WebView2 overhead. Existing local history, saved categories, credentials, and preferences are preserved across in-app upgrades.
+
+          ## 设备同步兼容性 / Device sync compatibility
+
+          设备同步协议已升级到 v6，v5 与 v6 不能互连。请升级同步双方；现有设备身份、配对记录和同步偏好将保留。升级后若双方都无法重连，请用新邀请恢复连接。
+
+          Device sync uses protocol v6. v5 and v6 cannot connect to each other. Update both devices. Existing identities, pairings, and sync preferences are retained. If neither device can reconnect after updating, use a new invitation.
+
+          ## macOS 首次安装提示
+
+          iPaste 的 macOS 安装包目前未经 Apple 公证，从浏览器下载后可能被 Gatekeeper 拦截并提示「已损坏，无法打开」。这不是文件损坏，可正常使用。
+
+          一键安装脚本（自动安装并清除隔离标记）：
+
+          ```bash
+          bash <(curl -fsSL https://github.com/huangsheng6668/iPaste/releases/latest/download/install-macos.sh)
+          ```
+
+          或手动清除隔离标记：`xattr -dr com.apple.quarantine /Applications/iPaste.app`
+
+          已安装的用户建议使用应用内的「检查更新」，更新包不受 Gatekeeper 限制。
+
+          ## macOS 权限提示
+
+          截图识别文字需要「屏幕录制」权限（与「辅助功能」是两个不同的权限），请在 系统设置 → 隐私与安全性 中开启，并完全重启 iPaste。
+
+          升级 iPaste 后若提示权限未授权，请在对应权限列表中先移除 iPaste 再重新添加并开启，然后重启应用。
+          EOF
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --target "${{ github.sha }}" \
+              --draft \
+              --title "iPaste v${version}" \
+              --notes-file "$notes_file"
+          fi
+
   release:
     name: Release ${{ matrix.name }}
+    needs: resolve-release
     runs-on: ${{ matrix.platform }}
     # 90 分钟：Apple Silicon 腿在 Intel runner 上交叉编译 aarch64 全量冷缓存
     # 实测可达 60+ 分钟（v1.9.0 首跑正是撞 60 分钟超时被取消）。
@@ -16,8 +101,6 @@ jobs:
     permissions:
       contents: write
     env:
-      # Intel runner 交叉编译 Apple Silicon sidecar：构建/拷贝脚本按该变量
-      # 追加 cargo --target 并把产物落位到 externalBin 的目标三元组名下。
       MOCR_BUILD_TARGET: ${{ matrix.crossFromIntel && 'aarch64-apple-darwin' || '' }}
     strategy:
       fail-fast: false
@@ -27,21 +110,23 @@ jobs:
           - name: Windows x64
             platform: windows-latest
             rustTargets: x86_64-pc-windows-msvc
-            args: ""
+            archLabel: x64
+            minOs: "10.0.15063"
+            crossFromIntel: false
           - name: macOS Apple Silicon
-            # GitHub 的 ARM runner 池（macos-15 与 macos-26 实测）在高峰期对本
-            # 仓库长期不分配机器（runner_name=None，连 Set up job 都不开始）。
-            # 改为在 macos-15-intel runner 上交叉编译 aarch64-apple-darwin
-            # （macOS 同 SDK 跨编为官方支持路径；coreml 分发是静态库，不经
-            # Windows 才有的 copy_dylibs 路径）。rust 已钉 1.95.0。
+            # GitHub 的 ARM runner 池在高峰期长期不分配机器，沿用在 macos-15-intel
+            # 上交叉编译 aarch64-apple-darwin 的稳定路径。
             platform: macos-15-intel
             rustTargets: aarch64-apple-darwin
+            archLabel: aarch64
+            minOs: "11.0"
             crossFromIntel: true
-            args: "--target aarch64-apple-darwin"
           - name: macOS Intel
             platform: macos-15-intel
             rustTargets: x86_64-apple-darwin
-            args: "--target x86_64-apple-darwin"
+            archLabel: x64
+            minOs: "10.15.7"
+            crossFromIntel: false
 
     steps:
       - name: Checkout
@@ -57,36 +142,41 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          # 钉住 1.95.0：更新版 cargo 的 build 目录嵌套布局（build/<pkg>/<hash>/out）
-          # 会踩爆 ort-sys 2.0.0-rc.13 copy_dylibs 里 nth(3) 的硬编码深度，
-          # Windows 上 DLL 被复制到不存在的 build/examples、build/deps 而 panic。
-          # 升级 ort-sys 后可解除钉住。
+          # 钉住 1.95.0：避免 ort-sys 2.0.0-rc.13 copy_dylibs 踩中新版 cargo 嵌套目录。
           toolchain: 1.95.0
           targets: ${{ matrix.rustTargets }}
 
-      - name: Install LLVM (libclang for bindgen)
+      - name: Install Windows build tools (LLVM & NSIS)
         if: runner.os == 'Windows'
-        run: choco install llvm -y --no-progress
+        shell: pwsh
+        run: |
+          choco install llvm -y --no-progress
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
+            choco install nsis -y --no-progress
+          }
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
 
-      - name: Install frontend dependencies
+      - name: Install signing CLI dependencies
         run: npm ci
 
-      - name: Configure updater endpoints
-        env:
-          IPASTE_UPDATER_R2_ENDPOINT: ${{ secrets.IPASTE_UPDATER_R2_ENDPOINT }}
-          IPASTE_OCR_R2_BASE_URL: ${{ secrets.IPASTE_OCR_R2_BASE_URL }}
-        run: node scripts/configure-updater-endpoints.mjs
+      - name: Guard forbidden webview dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          deps="$(cargo tree --locked -p ipaste-gpui -e normal)"
+          if echo "$deps" | grep -Eqi '\b(tauri|wry|tao|webview2|ort|onnxruntime|blade-graphics|wayland-client)\b'; then
+            echo "Forbidden dependency detected in ipaste-gpui normal graph!" >&2
+            echo "$deps" | grep -Ei '\b(tauri|wry|tao|webview2|ort|onnxruntime|blade-graphics|wayland-client)\b' >&2
+            exit 1
+          fi
+          echo "FORBIDDEN_DEPS=NONE"
 
       # 预取 ort 的 aarch64 coreml 分发到 ort-sys 的 dfbin 缓存目录：
-      # ort-sys 自带下载器在 macOS runner 上对 cdn.pyke.io 的拉取持续失败，
-      # 且失败时只记日志、仍发射指向缺失目录的链接参数（链接期才爆）。
-      # curl 走系统网络栈 + 重试更稳；sha256 与 ort-sys build/download/dist.tsv
-      # 第 2 行的官方哈希一致，ort-sys 看到 bin_extract_dir 已存在即跳过下载。
+      # 防止 ort-sys 在 macOS runner 上拉取 cdn.pyke.io 失败导致链接期报错。
       - name: Pre-seed ort coreml dist for macOS runners
         if: runner.os == 'macOS' && matrix.rustTargets == 'aarch64-apple-darwin'
         shell: bash
@@ -98,8 +188,6 @@ jobs:
           tmp="$(mktemp -d)"
           curl --retry 5 --retry-delay 5 --retry-all-errors -fsSL "$url" -o "$tmp/pkg.tar.lzma"
           echo "6934874e2e953576d9c1db47ff1af39c62c4f4220dbe6f988e131f72879674c7  $tmp/pkg.tar.lzma" | shasum -a 256 -c -
-          # 归档是裸 LZMA2 流（无 xz/gzip 容器，ort-sys 内部用 lzma-rust2 解），
-          # bsdtar 认不出格式；python3 标准库 FORMAT_RAW + FILTER_LZMA2 可解。
           python3 - "$tmp/pkg.tar.lzma" "$tmp/pkg.tar" <<'PY'
           import lzma, sys
           filters = [{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 26}]
@@ -110,7 +198,6 @@ jobs:
           PY
           mkdir -p "$dest"
           tar -xf "$tmp/pkg.tar" -C "$dest"
-          # 归档若带顶层目录则上提一层（ort-sys 期望库文件直接位于哈希目录内）
           if [ "$(ls -A "$dest" | wc -l)" -eq 1 ] && [ -d "$dest/$(ls -A "$dest")" ]; then
             inner="$(ls -A "$dest")"
             mv "$dest/$inner"/* "$dest/"
@@ -118,18 +205,24 @@ jobs:
           fi
           ls -la "$dest"
 
-      # 独立构建 sidecar：失败在此步骤直接暴露 cargo 原始输出（嵌在
-      # beforeBuildCommand 里会被 tauri-action 聚合为单一退出码），并带
-      # 网络重试（ort 的 onnxruntime 预编译包冷下载偶发抖动）。
-      # Windows 与 macOS Apple Silicon (ARM64) 构建真实 sidecar；Intel Mac 跳过（打包占位）。
+      - name: Build native GPUI release binary
+        shell: bash
+        env:
+          IPASTE_UPDATER_R2_ENDPOINT: ${{ secrets.IPASTE_UPDATER_R2_ENDPOINT }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "${{ matrix.rustTargets }}" -p ipaste-gpui
+
+      # Windows x64 与 macOS Apple Silicon (ARM64) 继续构建独立 mocr_engine sidecar。
       - name: Build mocr_engine sidecar (explicit, with retries)
         if: runner.os == 'Windows' || (runner.os == 'macOS' && matrix.rustTargets == 'aarch64-apple-darwin')
         shell: bash
         run: |
           set -o pipefail
+          mkdir -p dist
           for attempt in 1 2 3; do
             echo "::group::mocr_engine build attempt $attempt"
-            if npm run build:mocr-engine; then
+            if cargo build --locked --release --target "${{ matrix.rustTargets }}" -p ipaste --bin mocr_engine; then
               echo "::endgroup::"
               exit 0
             fi
@@ -140,107 +233,157 @@ jobs:
           echo "mocr_engine build failed after 3 attempts"
           exit 1
 
-      # 导入自签名 macOS 签名证书：建立稳定代码身份，使 TCC 权限
-      # （辅助功能/屏幕录制）在版本升级后依然有效，用户无需反复重新授权。
+      # 导入自签名 macOS 签名证书：稳定代码身份，减少升级后 TCC 权限重授。
       - name: Import macOS signing certificate
+        id: macos-cert
         if: runner.os == 'macOS'
         shell: bash
         env:
           IPASTE_MACOS_SIGNING_CERT: ${{ secrets.IPASTE_MACOS_SIGNING_CERT }}
           IPASTE_MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.IPASTE_MACOS_SIGNING_CERT_PASSWORD }}
         run: |
+          set -euo pipefail
+          if [ -z "${IPASTE_MACOS_SIGNING_CERT}" ]; then
+            echo "has_cert=false" >> "$GITHUB_OUTPUT"
+            echo "IPASTE_MACOS_SIGNING_CERT is empty; falling back to ad-hoc codesign."
+            exit 0
+          fi
           CERT_FILE="$(mktemp -d)/cert.p12"
           KEYCHAIN="ipaste-build.keychain-db"
           echo "$IPASTE_MACOS_SIGNING_CERT" | base64 --decode > "$CERT_FILE"
           security create-keychain -p "$IPASTE_MACOS_SIGNING_CERT_PASSWORD" "$KEYCHAIN"
-          # Rust 编译耗时较长：清除锁定超时与休眠锁定，否则签名时 keychain
-          # 已自动锁定，codesign 在无头环境死等解锁弹窗（实测挂起）。
           security set-keychain-settings "$KEYCHAIN"
           security default-keychain -s "$KEYCHAIN"
           security unlock-keychain -p "$IPASTE_MACOS_SIGNING_CERT_PASSWORD" "$KEYCHAIN"
           security import "$CERT_FILE" -k "$KEYCHAIN" -P "$IPASTE_MACOS_SIGNING_CERT_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$IPASTE_MACOS_SIGNING_CERT_PASSWORD" "$KEYCHAIN"
           security find-identity -v "$KEYCHAIN"
+          echo "has_cert=true" >> "$GITHUB_OUTPUT"
 
-      - name: Build and publish Tauri app
-        id: tauri-build
-        uses: tauri-apps/tauri-action@v0.6.2
+      - name: Package, sign, and upload Windows NSIS installer
+        if: runner.os == 'Windows'
+        shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: iPaste Distribution
-        with:
-          owner: ${{ github.repository_owner }}
-          repo: ${{ github.event.repository.name }}
-          releaseCommitish: main
-          tagName: iPaste-v__VERSION__
-          releaseName: iPaste v__VERSION__
-          releaseBody: |
-            ## 设备同步兼容性 / Device sync compatibility
-
-            设备同步协议已升级到 v6，v5 与 v6 不能互连。请升级同步双方；现有设备身份、配对记录和同步偏好将保留。升级后若双方都无法重连，请用新邀请恢复连接。
-
-            Device sync now uses protocol v6. v5 and v6 cannot connect to each other. Update both devices. Existing identities, pairings, and sync preferences are retained. If neither device can reconnect after updating, use a new invitation.
-
-            ## macOS 首次安装提示
-
-            iPaste 的 macOS 安装包目前未经 Apple 公证，从浏览器下载后可能被 Gatekeeper 拦截并提示「已损坏，无法打开」。这不是文件损坏，可正常使用。
-
-            一键安装脚本（自动安装并清除隔离标记）：
-
-            ```bash
-            bash <(curl -fsSL https://github.com/huangsheng6668/iPaste/releases/latest/download/install-macos.sh)
-            ```
-
-            或手动清除隔离标记：`xattr -dr com.apple.quarantine /Applications/iPaste.app`
-
-            已安装的用户建议使用应用内的「检查更新」，更新包不受 Gatekeeper 限制。
-
-            ## macOS 权限提示
-
-            截图识别文字需要「屏幕录制」权限（与「辅助功能」是两个不同的权限），请在 系统设置 → 隐私与安全性 中开启，并完全重启 iPaste。
-
-            升级 iPaste 后若提示权限未授权，请在对应权限列表中先移除 iPaste 再重新添加并开启（未签名版本每次更新身份都会变化），然后重启应用。
-          releaseDraft: true
-          prerelease: false
-          tauriScript: npm run tauri
-          args: ${{ matrix.args }}
-          retryAttempts: 2
-
-      # requireSignedVersion 要求签名 trusted comment 带 version 字段，由 Tauri CLI
-      # >= 2.11.5 写入。CLI 更老时签出的包会通过构建、发布，却让所有老用户点更新
-      # 时报“更新包校验失败”（MissingSignedVersion）。这里构建后立即校验，缺版本
-      # 直接让 job 失败，避免再发一个装不上的版本。
-      - name: Verify updater signature version binding
-        shell: bash
-        env:
-          TAURI_ARTIFACT_PATHS: ${{ steps.tauri-build.outputs.artifactPaths }}
-        run: node scripts/verify-updater-signatures.mjs
-
-      - name: Verify macOS updater artifacts
-        if: startsWith(matrix.name, 'macOS')
-        shell: bash
         run: |
-          artifact_paths='${{ steps.tauri-build.outputs.artifactPaths }}'
-          echo "$artifact_paths" | jq -e 'any(.[]; test("\\.app\\.tar\\.gz\\.sig$"))' >/dev/null
+          $ErrorActionPreference = "Stop"
+          $version = "${{ needs.resolve-release.outputs.version }}"
+          $tag = "${{ needs.resolve-release.outputs.tag }}"
+          $triple = "${{ matrix.rustTargets }}"
+          $repoRoot = (Get-Location).Path
+          $outDir = Join-Path $repoRoot "dist\release"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-      - name: Upload install script to release
-        if: matrix.name == 'macOS Apple Silicon'
+          $gpuiExe = (Resolve-Path "target\$triple\release\ipaste-gpui.exe").Path
+          $mocrExe = (Resolve-Path "target\$triple\release\mocr_engine.exe").Path
+          $iconIco = (Resolve-Path "src-tauri\icons\icon.ico").Path
+          $nsiScript = (Resolve-Path "scripts\nsis\ipaste-gpui.nsi").Path
+          $outExe = Join-Path $outDir "iPaste_${version}_x64-setup.exe"
+
+          $makensisCmd = Get-Command makensis -ErrorAction SilentlyContinue
+          $makensis = if ($makensisCmd) { $makensisCmd.Source } else { "C:\Program Files (x86)\NSIS\makensis.exe" }
+          if (-not (Test-Path $makensis)) {
+            throw "makensis.exe not found at $makensis"
+          }
+
+          & $makensis /INPUTCHARSET UTF8 /NOCD "/DVERSION=$version" "/DGPUI_EXE=$gpuiExe" "/DMOCR_EXE=$mocrExe" "/DICON_ICO=$iconIco" "/DOUT_FILE=$outExe" $nsiScript
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          node scripts/sign-updater-artifact.mjs --engine tauri $outExe $version $triple
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $sigPath = "${outExe}.sig"
+          $env:EXPECTED_VERSION = $version
+          $env:TAURI_ARTIFACT_PATHS = (ConvertTo-Json -InputObject @($sigPath) -Compress)
+          node scripts/verify-updater-signatures.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          gh release upload $tag $outExe $sigPath --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package, sign, and upload macOS app bundle and DMG
+        if: runner.os == 'macOS'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          version="$(node -p "require('./package.json').version")"
-          gh release upload "iPaste-v${version}" scripts/install-macos.sh --clobber
+          set -euo pipefail
+          version="${{ needs.resolve-release.outputs.version }}"
+          tag="${{ needs.resolve-release.outputs.tag }}"
+          triple="${{ matrix.rustTargets }}"
+          arch_label="${{ matrix.archLabel }}"
+          min_os="${{ matrix.minOs }}"
+          out_dir="dist/release"
+          mkdir -p "$out_dir"
 
-  # 三个平台并发构建时不能让各自写 latest.json（后完成的会覆盖先完成的平台条目），
-  # 也不能在缺平台时把 release 发布出去。这里作为唯一写入者：收齐全部平台资产、
+          stage="$(mktemp -d)"
+          app="${stage}/iPaste.app"
+          mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
+          cp "target/${triple}/release/ipaste-gpui" "${app}/Contents/MacOS/iPaste"
+          chmod +x "${app}/Contents/MacOS/iPaste"
+          if [ -f "target/${triple}/release/mocr_engine" ]; then
+            cp "target/${triple}/release/mocr_engine" "${app}/Contents/MacOS/mocr_engine"
+            chmod +x "${app}/Contents/MacOS/mocr_engine"
+          fi
+          cp "src-tauri/icons/icon.icns" "${app}/Contents/Resources/icon.icns"
+
+          cat > "${app}/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDisplayName</key><string>iPaste</string>
+            <key>CFBundleExecutable</key><string>iPaste</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+            <key>CFBundleIdentifier</key><string>com.ipaste.desktop</string>
+            <key>CFBundleName</key><string>iPaste</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${version}</string>
+            <key>CFBundleVersion</key><string>${version}</string>
+            <key>LSMinimumSystemVersion</key><string>${min_os}</string>
+            <key>LSUIElement</key><true/>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+
+          if [ "${{ steps.macos-cert.outputs.has_cert }}" = "true" ]; then
+            codesign --force --deep --sign "iPaste Distribution" "${app}"
+          else
+            codesign --force --deep --sign - "${app}"
+          fi
+
+          tarball="${out_dir}/iPaste_${arch_label}.app.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "${tarball}" -C "${stage}" "iPaste.app"
+
+          dmg_stage="$(mktemp -d)"
+          cp -R "${app}" "${dmg_stage}/iPaste.app"
+          ln -s /Applications "${dmg_stage}/Applications"
+          dmg_path="${out_dir}/iPaste_${version}_${arch_label}.dmg"
+          hdiutil create -volname "iPaste" -srcfolder "${dmg_stage}" -ov -format UDZO "${dmg_path}"
+
+          node scripts/sign-updater-artifact.mjs --engine tauri "${tarball}" "${version}" "${triple}"
+
+          sig_path="${tarball}.sig"
+          EXPECTED_VERSION="${version}" \
+            TAURI_ARTIFACT_PATHS="[\"${sig_path}\"]" \
+            node scripts/verify-updater-signatures.mjs
+
+          gh release upload "$tag" "${tarball}" "${sig_path}" "${dmg_path}" --clobber
+          if [ "${{ matrix.name }}" = "macOS Apple Silicon" ]; then
+            gh release upload "$tag" scripts/install-macos.sh --clobber
+          fi
+
+  # 三个平台并发构建时由本 job 作为唯一写入者：收齐全部平台资产、
   # 校验签名版本，生成 latest.json 后再把草稿转正，避免用户拿到半成品清单。
   finalize:
     name: Finalize release
     runs-on: ubuntu-latest
-    needs: release
+    needs: [resolve-release, release]
     permissions:
       contents: write
     steps:
@@ -256,12 +399,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.resolve-release.outputs.version }}
         run: node scripts/finalize-release.mjs
 
   mirror-r2:
     name: Mirror release to Cloudflare R2
     runs-on: ubuntu-latest
-    needs: finalize
+    needs: [resolve-release, finalize]
     permissions:
       contents: read
     env:
@@ -279,21 +424,13 @@ jobs:
         with:
           node-version: 22
 
-      - name: Resolve release tag
-        if: env.IPASTE_UPDATER_R2_ENDPOINT != ''
-        id: release-tag
-        shell: bash
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          echo "tag=iPaste-v${version}" >> "$GITHUB_OUTPUT"
-
       - name: Download GitHub release assets
         if: env.IPASTE_UPDATER_R2_ENDPOINT != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p dist/r2-release
-          gh release download "${{ steps.release-tag.outputs.tag }}" \
+          gh release download "${{ needs.resolve-release.outputs.tag }}" \
             --repo "${{ github.repository }}" \
             --dir dist/r2-release \
             --clobber

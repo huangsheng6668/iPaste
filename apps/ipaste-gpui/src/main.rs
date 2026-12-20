@@ -1,15 +1,32 @@
-//! iPaste 原生 GPUI 预览入口（默认仅在临时隔离目录启动，绝不碰生产数据或系统凭据）。
+//! iPaste 原生 GPUI 桌面入口：
+//! - 正常安装启动默认进入生产模式（继承 `com.ipaste.desktop` 数据目录与 `iPaste` 系统凭据、
+//!   后台剪贴板轮询、系统托盘常驻、全局热键唤起与应用内签名更新）；
+//! - 传入 `--data-dir` / `--seed-demo` / `--preview` / `--bench-ready-exit` 时自动进入隔离安全 Preview 模式，
+//!   绝不触碰生产数据、系统凭据、剪贴板、热键或托盘。
 
-use std::time::Instant;
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use gpui::{App, Application};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{App, Application, WindowHandle};
+use ipaste_core::model::Language;
+use ipaste_core::util::{DEFAULT_OCR_SHORTCUT, DEFAULT_SHORTCUT};
 use ipaste_gpui::app::{
     assert_safe_isolated_data_dir, open_clip_viewer_window_for_item, open_lan_sync_window,
-    open_main_panel_window_with_options, open_settings_window_with_commands,
-    open_update_dialog_window, start_preview_context, InitialWindow, LaunchOptions,
+    open_main_panel_window_with_options, open_main_panel_window_with_runtime,
+    open_settings_window_with_commands, open_settings_window_with_runtime,
+    open_update_dialog_window, open_update_dialog_window_with_hook, start_preview_context,
+    start_production_context, InitialWindow, LaunchOptions,
 };
 use ipaste_gpui::assets::IpasteAssets;
 use ipaste_gpui::bind_keys;
+use ipaste_gpui::windows::main_panel::MainPanelWindow;
+use ipaste_gpui::windows::update_dialog::BeforeInstallHook;
+use ipaste_platform::native_hotkey::{HotkeyAction, HotkeyCommand, NativeHotkeyHost};
+use ipaste_platform::native_tray::{NativeTrayHost, TrayAction};
 
 fn main() {
     let opts = match LaunchOptions::parse(std::env::args().skip(1)) {
@@ -20,6 +37,14 @@ fn main() {
         }
     };
 
+    if opts.is_isolated_preview() {
+        run_isolated_preview(opts);
+    } else {
+        run_production(opts);
+    }
+}
+
+fn run_isolated_preview(opts: LaunchOptions) {
     let data_dir = opts
         .data_dir
         .clone()
@@ -42,9 +67,9 @@ fn main() {
         .with_assets(IpasteAssets)
         .run(move |cx: &mut App| {
             bind_keys(cx);
-            let shutdown_ctx = std::rc::Rc::new(app_ctx);
-            let on_close_ctx = std::rc::Rc::clone(&shutdown_ctx);
-            let on_quit_ctx = std::rc::Rc::clone(&shutdown_ctx);
+            let shutdown_ctx = Rc::new(app_ctx);
+            let on_close_ctx = Rc::clone(&shutdown_ctx);
+            let on_quit_ctx = Rc::clone(&shutdown_ctx);
             cx.on_window_closed(move |cx| {
                 if cx.windows().is_empty() {
                     on_close_ctx.shutdown();
@@ -53,7 +78,7 @@ fn main() {
             })
             .detach();
             cx.on_app_quit(move |_cx| {
-                let ctx = std::rc::Rc::clone(&on_quit_ctx);
+                let ctx = Rc::clone(&on_quit_ctx);
                 async move {
                     ctx.shutdown();
                 }
@@ -76,5 +101,187 @@ fn main() {
                 InitialWindow::Update => open_update_dialog_window(cx),
             }
             cx.activate(true);
+        });
+}
+
+fn run_production(opts: LaunchOptions) {
+    let (app_ctx, hotkey_queue) = match start_production_context() {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("启动 iPaste 失败：{err}");
+            std::process::exit(1);
+        }
+    };
+
+    let app_ctx = Arc::new(app_ctx);
+    let commands = app_ctx.commands();
+    let events = app_ctx.subscribe();
+
+    // 预读用户保存的快捷键与语言偏好
+    let (main_shortcut, ocr_shortcut, zh) = match commands.snapshot().recv() {
+        Ok(snap) => (
+            snap.settings.shortcut,
+            snap.settings.ocr_shortcut,
+            matches!(snap.settings.language, Language::System | Language::ZhCn),
+        ),
+        Err(_) => (
+            DEFAULT_SHORTCUT.to_string(),
+            DEFAULT_OCR_SHORTCUT.to_string(),
+            true,
+        ),
+    };
+
+    let shutdown_for_hook = Arc::clone(&app_ctx);
+    let before_install_hook: BeforeInstallHook = Arc::new(move || {
+        shutdown_for_hook.shutdown();
+    });
+
+    Application::new()
+        .with_assets(IpasteAssets)
+        .run(move |cx: &mut App| {
+            bind_keys(cx);
+
+            let on_quit_ctx = Arc::clone(&app_ctx);
+            cx.on_app_quit(move |_cx| {
+                let ctx = Arc::clone(&on_quit_ctx);
+                async move {
+                    ctx.shutdown();
+                }
+            })
+            .detach();
+
+            let tray_host = NativeTrayHost::new(zh).ok();
+            let hotkey_host = NativeHotkeyHost::new(&main_shortcut, &ocr_shortcut).ok();
+            let main_handle: Rc<RefCell<Option<WindowHandle<MainPanelWindow>>>> =
+                Rc::new(RefCell::new(None));
+
+            let toggle_panel = {
+                let main_handle = Rc::clone(&main_handle);
+                let commands = commands.clone();
+                let events = events.clone();
+                let hook = Arc::clone(&before_install_hook);
+                let popup = opts.popup;
+                let frameless = opts.frameless;
+                let layout_override = opts.layout_override;
+                move |cx: &mut App| {
+                    let existing = main_handle.borrow().as_ref().copied();
+                    if let Some(handle) = existing {
+                        let closed = handle
+                            .update(cx, |_view, window, _cx| {
+                                window.remove_window();
+                            })
+                            .is_ok();
+                        *main_handle.borrow_mut() = None;
+                        if closed {
+                            return;
+                        }
+                    }
+                    commands.capture_frontmost_target();
+                    let opened = open_main_panel_window_with_runtime(
+                        cx,
+                        Some(commands.clone()),
+                        Some(events.clone()),
+                        true,
+                        Some(Arc::clone(&hook)),
+                        popup,
+                        frameless,
+                        layout_override,
+                        None,
+                    );
+                    *main_handle.borrow_mut() = opened;
+                    cx.activate(true);
+                }
+            };
+
+            // 首次启动按目标窗口打开（默认展示主面板，便于安装/升级后立即可见）
+            match opts.initial_window {
+                InitialWindow::Main => toggle_panel(cx),
+                InitialWindow::Settings => open_settings_window_with_runtime(
+                    cx,
+                    Some(commands.clone()),
+                    Some(Arc::clone(&before_install_hook)),
+                ),
+                InitialWindow::Viewer => {
+                    open_clip_viewer_window_for_item(cx, Some(commands.clone()), None);
+                }
+                InitialWindow::LanSync => open_lan_sync_window(cx),
+                InitialWindow::Update => {
+                    open_update_dialog_window_with_hook(cx, Some(Arc::clone(&before_install_hook)));
+                }
+            }
+
+            // 主线程 50ms 轻量事件泵：响应托盘点击/菜单、全局热键与热键动态改绑
+            let pump_commands = commands.clone();
+            let pump_hook = Arc::clone(&before_install_hook);
+            let pump_ctx = Arc::clone(&app_ctx);
+            cx.spawn(async move |cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+
+                if let Some(ref hk) = hotkey_host {
+                    for cmd in hotkey_queue.drain_commands() {
+                        match cmd {
+                            HotkeyCommand::UpdateMain(spec) => {
+                                let _ = hk.register_main(&spec);
+                            }
+                            HotkeyCommand::UpdateOcr(spec) => {
+                                let _ = hk.register_ocr(&spec);
+                            }
+                            HotkeyCommand::SetEnabled(false) | HotkeyCommand::UnregisterAll => {
+                                hk.unregister_all();
+                            }
+                            HotkeyCommand::SetEnabled(true) => {}
+                        }
+                    }
+                    for action in hk.poll_actions() {
+                        match action {
+                            HotkeyAction::ToggleMainPanel => {
+                                let _ = cx.update(|app| toggle_panel(app));
+                            }
+                            HotkeyAction::TriggerOcr => {
+                                let _ = cx.update(|app| toggle_panel(app));
+                            }
+                        }
+                    }
+                }
+
+                if let Some(ref tray) = tray_host {
+                    for action in tray.poll_actions() {
+                        match action {
+                            TrayAction::ToggleMainPanel => {
+                                let _ = cx.update(|app| toggle_panel(app));
+                            }
+                            TrayAction::OpenSettings => {
+                                let cmds = pump_commands.clone();
+                                let hook = Arc::clone(&pump_hook);
+                                let _ = cx.update(|app| {
+                                    open_settings_window_with_runtime(app, Some(cmds), Some(hook));
+                                    app.activate(true);
+                                });
+                            }
+                            TrayAction::OpenLanSync => {
+                                let _ = cx.update(|app| {
+                                    open_lan_sync_window(app);
+                                    app.activate(true);
+                                });
+                            }
+                            TrayAction::CheckUpdates => {
+                                let hook = Arc::clone(&pump_hook);
+                                let _ = cx.update(|app| {
+                                    open_update_dialog_window_with_hook(app, Some(hook));
+                                    app.activate(true);
+                                });
+                            }
+                            TrayAction::Quit => {
+                                pump_ctx.shutdown();
+                                let _ = cx.update(|app| app.quit());
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+            .detach();
         });
 }

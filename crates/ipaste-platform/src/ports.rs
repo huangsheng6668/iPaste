@@ -11,11 +11,29 @@ use crate::instance::LegacyProcessProbe;
 pub trait ClipboardPort: Send + Sync {
     fn read_current(&self) -> Result<Option<CapturedClipboardItem>, AppError>;
     fn write_text(&self, text: &str) -> Result<Option<u64>, AppError>;
+
+    /// 返回当前平台剪贴板变更序号（Windows `GetClipboardSequenceNumber` / macOS `changeCount`），用于轮询快路径。
+    fn current_change_id(&self) -> Option<u64> {
+        None
+    }
+
+    /// 将本地图片文件写入系统剪贴板并返回写入后序号。
+    fn write_image_file(&self, _path: &str) -> Result<Option<u64>, AppError> {
+        Ok(None)
+    }
+
+    /// 检查给定 `(change_id, content_hash)` 是否属于本进程回写抑制窗口。
+    fn is_self_write(&self, _change_id: Option<u64>, _content_hash: Option<&str>) -> bool {
+        false
+    }
 }
 
 pub trait PastePort: Send + Sync {
     /// 先写入剪贴板并记录抑制标记，再按目标窗口句柄恢复焦点并安全投递一次粘贴。
     fn apply_clip(&self, request: &PasteRequest) -> Result<PasteResult, AppError>;
+
+    /// 在主面板弹出前捕获当前外部前台应用/窗口句柄，供后续粘贴恢复焦点。
+    fn capture_frontmost_target(&self) {}
 }
 
 pub trait HotkeyPort: Send + Sync {

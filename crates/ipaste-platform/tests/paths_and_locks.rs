@@ -112,3 +112,36 @@ fn second_instance_lock_is_identity_scoped() {
     // 不同身份（Preview）可独立获取自己的实例锁，不与 Production 冲突
     let _preview_lock = SingleInstanceLock::acquire(dir.path(), PREVIEW_BUNDLE_ID).unwrap();
 }
+
+#[test]
+fn stale_dead_pid_lock_is_reclaimed_while_live_pid_remains_blocked() {
+    let dir = TempDir::new().unwrap();
+    let lock_path = SingleInstanceLock::lock_path(dir.path(), PRODUCTION_BUNDLE_ID);
+    // 写入一个必然已退出的超大无效 PID 模拟崩溃残留锁文件
+    std::fs::write(
+        &lock_path,
+        format!("pid=99999999\nidentity={PRODUCTION_BUNDLE_ID}\n"),
+    )
+    .unwrap();
+
+    // 默认旧进程探针应自动回收死 PID 锁并返回未运行
+    let probe = DefaultLegacyProcessProbe;
+    assert!(!probe
+        .is_legacy_process_running(dir.path(), PRODUCTION_BUNDLE_ID)
+        .unwrap());
+    assert!(!lock_path.exists());
+
+    // 单实例锁获取时同样应自动回收死 PID 残留锁
+    std::fs::write(
+        &lock_path,
+        format!("pid=99999999\nidentity={PRODUCTION_BUNDLE_ID}\n"),
+    )
+    .unwrap();
+    let live_lock = SingleInstanceLock::acquire(dir.path(), PRODUCTION_BUNDLE_ID).unwrap();
+    assert!(lock_path.exists());
+
+    // 存活 PID（当前进程）必须继续严格阻断二次获取
+    let busy = SingleInstanceLock::acquire(dir.path(), PRODUCTION_BUNDLE_ID).unwrap_err();
+    assert_eq!(busy.code(), "instance_lock_busy");
+    drop(live_lock);
+}

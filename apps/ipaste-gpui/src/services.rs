@@ -52,6 +52,19 @@ impl NativeAppConfig {
             data_profile: DataProfile::Isolated(data_root),
         }
     }
+
+    /// 正式生产配置：复用 `com.ipaste.desktop` 数据目录与 `iPaste` 系统凭据命名空间，开启真实剪贴板与回贴。
+    pub fn production() -> Self {
+        Self {
+            product_name: "iPaste".to_string(),
+            bundle_id: ipaste_platform::paths::PRODUCTION_BUNDLE_ID.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            target: current_target_label().to_string(),
+            minimum_os_version: current_min_os_floor().to_string(),
+            release_channel: "stable".to_string(),
+            data_profile: DataProfile::Production,
+        }
+    }
 }
 
 fn current_target_label() -> &'static str {
@@ -392,6 +405,30 @@ impl AppCommands {
         })
     }
 
+    /// 仅写回系统剪贴板（用于 `Ctrl/Cmd+C` 复制，不模拟目标窗口粘贴）。
+    pub fn copy_clip_only(&self, request: PasteRequest) -> UiTask<PasteResult> {
+        self.dispatch(move |_store, ports, _| {
+            if request.clip_type == "image" {
+                ports.clipboard.write_image_file(&request.text)?;
+            } else {
+                ports.clipboard.write_text(&request.text)?;
+            }
+            Ok(PasteResult {
+                copied_to_clipboard: true,
+                pasted_to_target: false,
+                fallback_reason: None,
+            })
+        })
+    }
+
+    /// 在主面板显示前记录当前外部焦点窗口/应用，用于后续回贴恢复焦点。
+    pub fn capture_frontmost_target(&self) {
+        std::mem::drop(self.dispatch(move |_store, ports, _| {
+            ports.paste.capture_frontmost_target();
+            Ok(())
+        }));
+    }
+
     /// 仅当隔离库为空时写入 8 条多类型合成示例记录与 2 个演示分类，方便冒烟测试。
     pub fn seed_demo_if_empty(&self) -> UiTask<usize> {
         self.dispatch(|store, _, _| {
@@ -475,6 +512,8 @@ pub struct AppContext {
     events: EventBus,
     commands: AppCommands,
     worker: Mutex<Option<JoinHandle<()>>>,
+    clipboard_poller: Mutex<Option<JoinHandle<()>>>,
+    clipboard_polling: Arc<AtomicBool>,
     store: Mutex<Option<Store>>,
     lock: Mutex<Option<SingleInstanceLock>>,
     shutdown_log: Arc<Mutex<Vec<&'static str>>>,
@@ -519,6 +558,57 @@ impl AppContext {
             latest_search_request_id: Arc::new(AtomicU64::new(0)),
         };
 
+        let clipboard_polling = Arc::new(AtomicBool::new(false));
+        let clipboard_poller = if config.data_profile.is_production() {
+            clipboard_polling.store(true, Ordering::SeqCst);
+            let poll_flag = Arc::clone(&clipboard_polling);
+            let poll_store = store.clone();
+            let poll_ports = Arc::clone(&ports);
+            let poll_events = events.clone();
+            let h = thread::Builder::new()
+                .name("ipaste-clipboard-poller".to_string())
+                .spawn(move || {
+                    let mut last_change_id = poll_ports.clipboard.current_change_id();
+                    let mut last_hash: Option<String> = None;
+                    while poll_flag.load(Ordering::Relaxed) {
+                        thread::sleep(std::time::Duration::from_millis(250));
+                        if !poll_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let cur_change_id = poll_ports.clipboard.current_change_id();
+                        if cur_change_id.is_some() && cur_change_id == last_change_id {
+                            continue;
+                        }
+                        last_change_id = cur_change_id;
+                        if poll_ports.clipboard.is_self_write(cur_change_id, None) {
+                            continue;
+                        }
+                        let Ok(Some(item)) = poll_ports.clipboard.read_current() else {
+                            continue;
+                        };
+                        if last_hash.as_deref() == Some(item.content_hash.as_str()) {
+                            continue;
+                        }
+                        if poll_ports
+                            .clipboard
+                            .is_self_write(cur_change_id, Some(item.content_hash.as_str()))
+                        {
+                            last_hash = Some(item.content_hash);
+                            continue;
+                        }
+                        last_hash = Some(item.content_hash.clone());
+                        if let Ok((clip, total_count, true)) = poll_store.insert_captured_item(item)
+                        {
+                            poll_events.publish(AppEvent::ClipboardCaptured { clip, total_count });
+                        }
+                    }
+                })
+                .ok();
+            h
+        } else {
+            None
+        };
+
         Self {
             config,
             paths,
@@ -526,6 +616,8 @@ impl AppContext {
             events,
             commands,
             worker: Mutex::new(Some(handle)),
+            clipboard_poller: Mutex::new(clipboard_poller),
+            clipboard_polling,
             store: Mutex::new(Some(store)),
             lock: Mutex::new(Some(lock)),
             shutdown_log,
@@ -561,9 +653,15 @@ impl AppContext {
         if let Ok(mut log) = self.shutdown_log.lock() {
             log.push("stop_ingress");
         }
+        self.clipboard_polling.store(false, Ordering::SeqCst);
         self.ports.hotkeys.unregister_all();
         if let Ok(mut log) = self.shutdown_log.lock() {
             log.push("unregister_platform");
+        }
+        if let Ok(mut guard) = self.clipboard_poller.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
         }
         if let Ok(mut guard) = self.commands.tx.lock() {
             guard.take();

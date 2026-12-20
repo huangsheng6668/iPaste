@@ -108,6 +108,10 @@ impl SingleInstanceLock {
         fs::create_dir_all(data_root)
             .map_err(|e| AppError::path_resolution(format!("无法创建实例锁目录：{e}")))?;
         let path = Self::lock_path(data_root, product_identity);
+        // 若存在前一次崩溃/强杀残留的陈旧锁文件（记录的 PID 已退出），自动回收一次
+        if path.exists() && is_lock_file_stale(&path) {
+            let _ = fs::remove_file(&path);
+        }
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -162,8 +166,82 @@ impl LegacyProcessProbe for DefaultLegacyProcessProbe {
         legacy_identity: &str,
     ) -> Result<bool, AppError> {
         let marker = SingleInstanceLock::lock_path(data_root, legacy_identity);
-        Ok(marker.exists())
+        if !marker.exists() {
+            return Ok(false);
+        }
+        // 仅当锁文件记录了明确已退出的陈旧 PID 时回收，无 PID 或 PID 存活时仍严格报告运行中
+        if is_lock_file_stale(&marker) {
+            let _ = fs::remove_file(&marker);
+            return Ok(false);
+        }
+        Ok(true)
     }
+}
+
+fn parse_lock_pid(path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("pid=") {
+            if let Ok(pid) = rest.trim().parse::<u32>() {
+                if pid > 0 {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_lock_file_stale(path: &Path) -> bool {
+    let Some(pid) = parse_lock_pid(path) else {
+        return false;
+    };
+    if pid == std::process::id() {
+        return false;
+    }
+    !is_pid_alive(pid)
+}
+
+#[cfg(target_os = "windows")]
+fn is_pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE as u32
+    }
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return true;
+    };
+    let res = unsafe { kill(pid_i32, 0) };
+    if res == 0 {
+        return true;
+    }
+    // EPERM (1) 表示进程存在但无权发信号；ESRCH (3) 表示进程已退出
+    matches!(std::io::Error::last_os_error().raw_os_error(), Some(1))
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+fn is_pid_alive(_pid: u32) -> bool {
+    true
 }
 
 pub struct LegacyProcessGuard;

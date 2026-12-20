@@ -5,18 +5,23 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    px, size, App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowKind,
-    WindowOptions,
+    px, size, App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions,
 };
 use ipaste_core::credentials::InMemoryCredentialStore;
 use ipaste_core::model::PanelLayout;
+use ipaste_platform::credentials::SystemCredentialStore;
 use ipaste_platform::instance::DefaultLegacyProcessProbe;
-use ipaste_platform::paths::PRODUCTION_BUNDLE_ID;
+use ipaste_platform::native_clipboard::NativeClipboardPort;
+use ipaste_platform::native_hotkey::QueuedHotkeyPort;
+use ipaste_platform::native_paste::NativePastePort;
+use ipaste_platform::paths::{AppPaths, DataProfile, PRODUCTION_BUNDLE_ID};
 use ipaste_platform::ports::{
     NoopClipboardPort, NoopHotkeyPort, NoopPastePort, NoopScreenCapturePort, PlatformPorts,
 };
 
 use crate::bootstrap::AppBootstrap;
+use crate::events::EventBus;
 use crate::services::{AppCommands, AppContext, NativeAppConfig};
 use crate::theme::{
     PANEL_DEFAULT_HEIGHT, PANEL_DEFAULT_WIDTH, PANEL_MIN_HEIGHT, PANEL_MIN_WIDTH, PANEL_SIDE_WIDTH,
@@ -27,7 +32,7 @@ use crate::windows::clip_viewer::ClipViewerWindow;
 use crate::windows::lan_sync::LanSyncWindow;
 use crate::windows::main_panel::MainPanelWindow;
 use crate::windows::settings::SettingsWindow;
-use crate::windows::update_dialog::UpdateDialogWindow;
+use crate::windows::update_dialog::{BeforeInstallHook, UpdateDialogWindow};
 
 /// 启动目标窗口枚举（支持实机冒烟直接打开各辅助窗口）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -40,11 +45,12 @@ pub enum InitialWindow {
     Update,
 }
 
-/// 隔离 Preview CLI 启动参数。
+/// CLI 启动参数（无隔离标志时默认启动生产模式，带 `--data-dir`/`--seed-demo`/`--preview`/`--bench-ready-exit` 时走隔离 Preview）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LaunchOptions {
     pub data_dir: Option<PathBuf>,
     pub seed_demo: bool,
+    pub preview: bool,
     pub popup: bool,
     pub frameless: bool,
     pub layout_override: Option<PanelLayout>,
@@ -53,6 +59,10 @@ pub struct LaunchOptions {
 }
 
 impl LaunchOptions {
+    pub fn is_isolated_preview(&self) -> bool {
+        self.preview || self.data_dir.is_some() || self.seed_demo || self.bench_ready_exit
+    }
+
     pub fn parse<I, S>(args: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
@@ -63,6 +73,8 @@ impl LaunchOptions {
         while let Some(arg) = iter.next() {
             if arg == "--popup" {
                 opts.popup = true;
+            } else if arg == "--preview" {
+                opts.preview = true;
             } else if arg == "--frameless" {
                 opts.frameless = true;
             } else if arg == "--seed-demo" {
@@ -260,6 +272,41 @@ pub fn start_preview_context(
     AppBootstrap::start(config, preview_safe_ports())
 }
 
+/// 构造生产运行时真实原生平台端口（系统凭据库、真实剪贴板、真实粘贴与热键命令队列）。
+pub fn production_ports() -> (PlatformPorts, Arc<QueuedHotkeyPort>) {
+    let clipboard: Arc<dyn ipaste_platform::ports::ClipboardPort> =
+        Arc::new(NativeClipboardPort::new());
+    let paste = Arc::new(NativePastePort::new(Arc::clone(&clipboard)));
+    let hotkeys = Arc::new(QueuedHotkeyPort::new());
+    let ports = PlatformPorts {
+        credentials: Arc::new(SystemCredentialStore::for_profile(&DataProfile::Production)),
+        legacy_probe: Arc::new(DefaultLegacyProcessProbe),
+        clipboard,
+        paste,
+        hotkeys: Arc::clone(&hotkeys) as Arc<dyn ipaste_platform::ports::HotkeyPort>,
+        screen_capture: Arc::new(NoopScreenCapturePort),
+    };
+    (ports, hotkeys)
+}
+
+/// 经 `AppBootstrap::start` 启动正式生产上下文（继承或初始化 `com.ipaste.desktop` 数据目录与系统凭据库）。
+pub fn start_production_context(
+) -> Result<(AppContext, Arc<QueuedHotkeyPort>), ipaste_core::error::AppError> {
+    let paths = AppPaths::for_profile(DataProfile::Production)?;
+    if !paths.data_root.exists() {
+        std::fs::create_dir_all(&paths.data_root).map_err(|e| {
+            ipaste_core::error::AppError::path_resolution(format!(
+                "创建生产数据目录失败：{} ({e})",
+                paths.data_root.display()
+            ))
+        })?;
+    }
+    let config = NativeAppConfig::production();
+    let (ports, hotkeys) = production_ports();
+    let ctx = AppBootstrap::start_with_paths(config, paths, ports)?;
+    Ok((ctx, hotkeys))
+}
+
 pub fn open_main_panel_window(
     cx: &mut App,
     commands: Option<AppCommands>,
@@ -277,6 +324,31 @@ pub fn open_main_panel_window_with_options(
     layout_override: Option<PanelLayout>,
     bench_start: Option<Instant>,
 ) {
+    let _ = open_main_panel_window_with_runtime(
+        cx,
+        commands,
+        None,
+        false,
+        None,
+        popup,
+        frameless,
+        layout_override,
+        bench_start,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn open_main_panel_window_with_runtime(
+    cx: &mut App,
+    commands: Option<AppCommands>,
+    events: Option<EventBus>,
+    is_production: bool,
+    before_install_hook: Option<BeforeInstallHook>,
+    popup: bool,
+    frameless: bool,
+    layout_override: Option<PanelLayout>,
+    bench_start: Option<Instant>,
+) -> Option<WindowHandle<MainPanelWindow>> {
     let width = match layout_override {
         Some(PanelLayout::Side) => PANEL_SIDE_WIDTH,
         _ => PANEL_DEFAULT_WIDTH,
@@ -286,7 +358,7 @@ pub fn open_main_panel_window_with_options(
         None
     } else {
         Some(TitlebarOptions {
-            title: Some(format!("iPaste GPUI v{}", env!("CARGO_PKG_VERSION")).into()),
+            title: Some(format!("iPaste v{}", env!("CARGO_PKG_VERSION")).into()),
             ..Default::default()
         })
     };
@@ -306,11 +378,21 @@ pub fn open_main_panel_window_with_options(
         ..Default::default()
     };
 
-    let _ = cx.open_window(options, move |window, cx| {
+    cx.open_window(options, move |window, cx| {
         cx.new(|cx| {
-            MainPanelWindow::new_with_options(commands, layout_override, bench_start, window, cx)
+            MainPanelWindow::new_with_runtime(
+                commands,
+                events,
+                is_production,
+                before_install_hook,
+                layout_override,
+                bench_start,
+                window,
+                cx,
+            )
         })
-    });
+    })
+    .ok()
 }
 
 pub fn open_clip_viewer_window(cx: &mut App) {
@@ -375,6 +457,14 @@ pub fn open_settings_window(cx: &mut App) {
 }
 
 pub fn open_settings_window_with_commands(cx: &mut App, commands: Option<AppCommands>) {
+    open_settings_window_with_runtime(cx, commands, None);
+}
+
+pub fn open_settings_window_with_runtime(
+    cx: &mut App,
+    commands: Option<AppCommands>,
+    before_install_hook: Option<BeforeInstallHook>,
+) {
     let bounds = Bounds::centered(
         None,
         size(px(SETTINGS_DEFAULT_WIDTH), px(SETTINGS_DEFAULT_HEIGHT)),
@@ -396,8 +486,9 @@ pub fn open_settings_window_with_commands(cx: &mut App, commands: Option<AppComm
     if let Ok(handle) = cx.open_window(options, |window, cx| {
         cx.new(|cx| SettingsWindow::new(window, cx))
     }) {
-        if let Some(cmds) = commands {
-            let _ = handle.update(cx, |_view, _window, cx| {
+        let _ = handle.update(cx, |view, _window, cx| {
+            view.set_runtime_handles(commands.clone(), before_install_hook);
+            if let Some(cmds) = commands {
                 let task = cmds.snapshot();
                 cx.spawn(async move |this, cx| {
                     if let Ok(snap) = task.await {
@@ -408,8 +499,8 @@ pub fn open_settings_window_with_commands(cx: &mut App, commands: Option<AppComm
                     }
                 })
                 .detach();
-            });
-        }
+            }
+        });
     }
 }
 
@@ -434,6 +525,13 @@ pub fn open_lan_sync_window(cx: &mut App) {
 }
 
 pub fn open_update_dialog_window(cx: &mut App) {
+    open_update_dialog_window_with_hook(cx, None);
+}
+
+pub fn open_update_dialog_window_with_hook(
+    cx: &mut App,
+    before_install_hook: Option<BeforeInstallHook>,
+) {
     let bounds = Bounds::centered(None, size(px(520.), px(380.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -448,7 +546,7 @@ pub fn open_update_dialog_window(cx: &mut App) {
         is_resizable: false,
         ..Default::default()
     };
-    let _ = cx.open_window(options, |window, cx| {
-        cx.new(|cx| UpdateDialogWindow::new(window, cx))
+    let _ = cx.open_window(options, move |_window, cx| {
+        cx.new(|_cx| UpdateDialogWindow::new_with_hook(before_install_hook.clone()))
     });
 }

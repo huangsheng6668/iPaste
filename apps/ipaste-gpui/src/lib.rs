@@ -14,6 +14,7 @@ pub mod services;
 mod text_input;
 pub mod theme;
 pub mod updater;
+pub mod updater_runtime;
 pub mod viewer_state;
 pub mod views;
 pub mod windows;

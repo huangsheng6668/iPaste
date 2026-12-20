@@ -12,7 +12,7 @@
 |---|---|---|
 | **A** | 冻结的 v1.12.1（含动作功能） | `main` @ `4919dc5`，需固定 Windows x64 / macOS arm64 / macOS x86_64 发行包并记录 SHA-256（**PENDING**） |
 | **B** | 无动作 Tauri 过渡版 | `gpui-migration`（已完成 Task 1.1 动作退役，`b450ecc` / `2829f57`），隔离构建（**PENDING**） |
-| **C** | 原生 GPUI 版（v1.0.0） | `gpui-migration`：Windows x64 Release 候选包已编译并完成静态依赖/PE 审计（`target/release/ipaste-gpui.exe`，`10,012,672` bytes / 9.55 MiB，SHA-256 `c7bed255ff419981b2ae8f04c26bc9fd5d5b4aa98f9bcfc5252b7e0d2ca091e4`；隔离目录 `--seed-demo --bench-ready-exit` 首帧可交互事件实测 `clips_loaded: 8`、`elapsed_ms: 445.67`、退出码 `0`、零 stderr）；macOS x86_64/arm64 构建与三平台 E2E A/B/C 测量仍为 **PENDING** |
+| **C** | 原生 GPUI 版（v1.14.0） | `gpui-migration`：Windows x64 Release 生产包已编译并完成静态依赖审计（`target/release/ipaste-gpui.exe`，`16,672,256` bytes / 15.90 MiB，SHA-256 `e28cb3e3132823d2946ea58fe0a28a943a78fd9b8c9e95bb5ca51c6b07713d64`，内置 `windows_subsystem = "windows"`、原生剪贴板/托盘/热键/回贴与在线签名更新运行时；隔离目录 `--seed-demo --bench-ready-exit` 首帧可交互事件实测 `version: "1.14.0"`、`clips_loaded: 8`、`elapsed_ms: 446.53`、退出码 `0`）；macOS x86_64/arm64 构建由 GitHub Actions `v1.14.0` 发布矩阵产出，三平台 E2E A/B/C 测量仍为 **PENDING** |
 
 > 迁移报告必须分别给出 **A → B** 与 **B → C** 两组对比，避免把移除“动作”功能的开销降低算作渲染框架收益。
 

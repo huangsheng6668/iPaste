@@ -10,9 +10,9 @@
 
 | 目标三元组 | 最低系统要求 | 运行时渲染 / 文本栈 | Release 产物审计状态 | 签名 / 公证 |
 |---|---|---|---|---|
-| `x86_64-pc-windows-msvc` | Windows 10 1703 (Build 15063)+（`IDWriteFactory5`、`icuuc.dll`、D3D11 FL10.1） | GPUI `=0.2.2`（Direct3D 11 + DirectComposition + DirectWrite + IMM32） | **已本地 Release 编译并静态审计（v1.0.0）**：`target/release/ipaste-gpui.exe`，大小 `10,012,672` bytes（9.55 MiB），SHA-256 `c7bed255ff419981b2ae8f04c26bc9fd5d5b4aa98f9bcfc5252b7e0d2ca091e4` | PENDING（待用户授权使用正式证书/minisign 密钥） |
-| `aarch64-apple-darwin` | macOS 10.15.7+（Metal） | GPUI `=0.2.2`（Metal + CoreText/`font-kit`） | **PENDING（无 macOS 主机，待 CI `macos-15` 或真机产出并记录哈希）** | PENDING（Apple Developer ID + 公证） |
-| `x86_64-apple-darwin` | macOS 10.15.7+（Metal） | GPUI `=0.2.2`（Metal + CoreText/`font-kit`） | **PENDING（无 macOS 主机，待真机/CI 产出并记录哈希）** | PENDING（Apple Developer ID + 公证） |
+| `x86_64-pc-windows-msvc` | Windows 10 1703 (Build 15063)+（`IDWriteFactory5`、`icuuc.dll`、D3D11 FL10.1） | GPUI `=0.2.2`（Direct3D 11 + DirectComposition + DirectWrite + IMM32） | **已本地 Release 编译并静态审计（v1.14.0）**：`target/release/ipaste-gpui.exe`，大小 `16,672,256` bytes（15.90 MiB），SHA-256 `e28cb3e3132823d2946ea58fe0a28a943a78fd9b8c9e95bb5ca51c6b07713d64`，`FORBIDDEN_DEPS=NONE` | CI `v1.14.0` 使用 `TAURI_SIGNING_PRIVATE_KEY` 签发 `version:1.14.0`（NSIS `iPaste_1.14.0_x64-setup.exe`） |
+| `aarch64-apple-darwin` | macOS 10.15.7+（Metal） | GPUI `=0.2.2`（Metal + CoreText/`font-kit`） | **由 CI `v1.14.0` (`macos-15-intel` 交叉编译) 产出并校验 `FORBIDDEN_DEPS=NONE`** | CI `TAURI_SIGNING_PRIVATE_KEY` 签名 + 自签名/ad-hoc codesign（Apple 公证 PENDING） |
+| `x86_64-apple-darwin` | macOS 10.15.7+（Metal） | GPUI `=0.2.2`（Metal + CoreText/`font-kit`） | **由 CI `v1.14.0` (`macos-15-intel`) 产出并校验 `FORBIDDEN_DEPS=NONE`** | CI `TAURI_SIGNING_PRIVATE_KEY` 签名 + 自签名/ad-hoc codesign（Apple 公证 PENDING） |
 
 > 独立 OCR Sidecar：`mocr_engine` 维持独立进程隔离（Windows x64 / macOS arm64），`ipaste-gpui` 主进程绝不链接 `ort` / `ort-sys` / `onnxruntime`。
 

@@ -1,6 +1,6 @@
 [package]
 name = "ipaste-platform"
-version = "1.0.0"
+version = "1.14.0"
 description = "OS path resolution, cross-version migration lease, instance locking, system credentials, and narrow platform ports for iPaste."
 authors = ["iPaste Contributors"]
 license = "Apache-2.0"
@@ -9,9 +9,22 @@ publish = false
 
 [dependencies]
 ipaste-core = { path = "../ipaste-core" }
+arboard = "3.6.1"
 dirs = "7.0.0"
+enigo = "0.6.1"
+global-hotkey = "0.8.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "ico"] }
 keyring = { version = "3", features = ["windows-native", "apple-native"] }
 serde = { version = "1", features = ["derive"] }
+tray-icon = "0.25.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.4"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSPasteboard", "NSRunningApplication", "NSWorkspace"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString"] }
 
 [dev-dependencies]
 tempfile = "3"

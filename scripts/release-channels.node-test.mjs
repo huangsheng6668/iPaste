@@ -18,11 +18,19 @@ import {
   NATIVE_GPUI_PREVIEW_CHANNEL,
   buildChannelManifest,
   planR2Mirror,
+  readSignedTrustedFields,
   readTrackVersion,
   requiredFilesForChannel,
   resolveReleaseChannel,
   verifySignatureRecords,
 } from "./lib/release-channels.mjs";
+import {
+  buildTrustedComment,
+  decodeMinisignPrivateKey,
+  encodeTauriCompatibleSignature,
+  encodeTauriPrivateKey,
+  parseSignerCliArgs,
+} from "./sign-updater-artifact.mjs";
 
 function makeSig(trustedComment) {
   const body = [
@@ -214,12 +222,13 @@ test("signature verifier rejects missing version comment (Tauri CLI < 2.11.5) an
   assert.match(mismatch[0], /expected 1\.13\.0/);
 });
 
-test("dual-track bump-version aligns native 1.0.0 and legacy 1.12.1 independently and detects drift", async () => {
+test("workspace and dual-track bump-version align at 1.14.0 and detect drift", async () => {
   const aligned = await assertTrackVersionsAligned("all", ".");
-  assert.deepEqual(aligned, { legacy: "1.12.1", native: "1.0.0" });
-  assert.equal(await readTrackVersion(NATIVE_GPUI_CHANNEL, "."), "1.0.0");
-  assert.equal(await readTrackVersion(NATIVE_GPUI_PREVIEW_CHANNEL, "."), "1.0.0");
-  assert.equal(await readTrackVersion(LEGACY_TAURI_CHANNEL, "."), "1.12.1");
+  assert.deepEqual(aligned, { legacy: "1.14.0", native: "1.14.0" });
+  assert.equal(await assertWorkspaceVersionsAligned("."), "1.14.0");
+  assert.equal(await readTrackVersion(NATIVE_GPUI_CHANNEL, "."), "1.14.0");
+  assert.equal(await readTrackVersion(NATIVE_GPUI_PREVIEW_CHANNEL, "."), "1.14.0");
+  assert.equal(await readTrackVersion(LEGACY_TAURI_CHANNEL, "."), "1.14.0");
 
   const sandbox = await mkdtemp(path.join(tmpdir(), "ipaste-bump-test-"));
   try {
@@ -229,28 +238,28 @@ test("dual-track bump-version aligns native 1.0.0 and legacy 1.12.1 independentl
       await writeFile(dst, await readFile(rel));
     }
 
-    // 仅升级原生 GPUI 轨道，旧 Tauri 桥接轨保持 1.12.1 不变
-    await bumpTrackVersion("native", "1.0.1", sandbox);
+    // 仅升级原生 GPUI 轨道，legacy 轨道保持 1.14.0 不变
+    await bumpTrackVersion("native", "1.14.1", sandbox);
     assert.deepEqual(await assertTrackVersionsAligned("all", sandbox), {
-      legacy: "1.12.1",
-      native: "1.0.1",
+      legacy: "1.14.0",
+      native: "1.14.1",
     });
 
-    // 仅升级旧 Tauri 轨道，原生 GPUI 轨保持 1.0.1 不变
-    await bumpTrackVersion("legacy", "1.12.2", sandbox);
+    // 仅升级 legacy 轨道，原生 GPUI 轨保持 1.14.1 不变
+    await bumpTrackVersion("legacy", "1.14.2", sandbox);
     assert.deepEqual(await assertTrackVersionsAligned("all", sandbox), {
-      legacy: "1.12.2",
-      native: "1.0.1",
+      legacy: "1.14.2",
+      native: "1.14.1",
     });
 
-    // 兼容期结束后统一全工作区升版仍可用且幂等
-    await bumpWorkspaceVersion("1.13.0-preview.1", sandbox);
-    assert.equal(await assertWorkspaceVersionsAligned(sandbox), "1.13.0-preview.1");
-    await bumpWorkspaceVersion("1.13.0-preview.1", sandbox);
-    assert.equal(await assertWorkspaceVersionsAligned(sandbox), "1.13.0-preview.1");
+    // 统一全工作区升版仍可用且幂等
+    await bumpWorkspaceVersion("1.15.0-preview.1", sandbox);
+    assert.equal(await assertWorkspaceVersionsAligned(sandbox), "1.15.0-preview.1");
+    await bumpWorkspaceVersion("1.15.0-preview.1", sandbox);
+    assert.equal(await assertWorkspaceVersionsAligned(sandbox), "1.15.0-preview.1");
 
     const brokenPath = path.join(sandbox, bumpFiles.updaterCargoToml);
-    const broken = (await readFile(brokenPath, "utf8")).replace("1.13.0-preview.1", "0.0.1");
+    const broken = (await readFile(brokenPath, "utf8")).replace("1.15.0-preview.1", "0.0.1");
     await writeFile(brokenPath, broken);
     await assert.rejects(() => assertTrackVersionsAligned("native", sandbox), /Version mismatch/);
     await assert.rejects(() => assertWorkspaceVersionsAligned(sandbox), /Version mismatch/);
@@ -259,10 +268,10 @@ test("dual-track bump-version aligns native 1.0.0 and legacy 1.12.1 independentl
   }
 });
 
-test("native GPUI v1.0.0 release and preview manifests stay isolated from legacy latest.json", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "ipaste-native-1-0-0-"));
+test("native GPUI v1.14.0 release and preview manifests stay isolated from legacy latest.json", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ipaste-native-1-14-0-"));
   try {
-    const version = "1.0.0";
+    const version = "1.14.0";
     for (const [channel, r2Endpoint] of [
       [NATIVE_GPUI_PREVIEW_CHANNEL, "https://updates.example.invalid/native/preview/manifest.json"],
       [NATIVE_GPUI_CHANNEL, "https://updates.example.invalid/native/latest.json"],
@@ -291,7 +300,7 @@ test("native GPUI v1.0.0 release and preview manifests stay isolated from legacy
       const manifest = JSON.parse(
         await readFile(path.join(channelDir, channel.manifestFileName), "utf8"),
       );
-      assert.equal(manifest.version, "1.0.0");
+      assert.equal(manifest.version, "1.14.0");
       assert.equal(manifest.channel, channel.id);
 
       const dryRunOut = execFileSync(process.execPath, ["scripts/mirror-r2-release.mjs"], {
@@ -309,6 +318,102 @@ test("native GPUI v1.0.0 release and preview manifests stay isolated from legacy
       assert.equal(r2Plan.manifestKey, channel.manifestRelPath);
       assert.notEqual(r2Plan.manifestKey, LEGACY_TAURI_CHANNEL.manifestRelPath);
       assert.ok(r2Plan.uploads.every((u) => u.key.startsWith("native/")));
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("sign-updater-artifact helpers normalize base64 keys, wrap signatures, and pass verifier roundtrip", () => {
+  const rawKey = "untrusted comment: minisign encrypted secret key\nRWQTESTKEYPAYLOAD\n";
+  const b64Key = Buffer.from(rawKey, "utf8").toString("base64");
+  assert.equal(decodeMinisignPrivateKey(rawKey), rawKey);
+  assert.equal(decodeMinisignPrivateKey(b64Key), rawKey);
+  assert.equal(encodeTauriPrivateKey(rawKey), b64Key);
+  assert.equal(encodeTauriPrivateKey(b64Key), b64Key);
+  assert.throws(() => decodeMinisignPrivateKey(""), /empty/);
+  assert.throws(() => decodeMinisignPrivateKey("not-a-valid-key"), /neither raw minisign/);
+
+  const comment = buildTrustedComment({
+    timestamp: 1766188800,
+    fileName: "iPaste_1.14.0_x64-setup.exe",
+    version: "v1.14.0",
+    target: "x86_64-pc-windows-msvc",
+  });
+  assert.equal(
+    comment,
+    "timestamp:1766188800\tfile:iPaste_1.14.0_x64-setup.exe\tproduct:iPaste\ttarget:x86_64-pc-windows-msvc\tversion:1.14.0",
+  );
+
+  const rawSig = [
+    "untrusted comment: signature from minisign secret key",
+    "RWTESTSIG",
+    `trusted comment: ${comment}`,
+    "GLOBALTESTSIG",
+  ].join("\n");
+  const wrapped = encodeTauriCompatibleSignature(rawSig);
+  const fields = readSignedTrustedFields(wrapped);
+  assert.deepEqual(fields, {
+    version: "1.14.0",
+    target: "x86_64-pc-windows-msvc",
+    product: "iPaste",
+  });
+  assert.deepEqual(
+    verifySignatureRecords({
+      expectedVersion: "1.14.0",
+      records: [{ file: "a.sig", content: wrapped, expectedTarget: "x86_64-pc-windows-msvc" }],
+    }),
+    [],
+  );
+
+  assert.deepEqual(parseSignerCliArgs(["--engine", "tauri", "dist/a.exe", "v1.14.0", "x86_64-pc-windows-msvc"]), {
+    engine: "tauri",
+    artifactPath: "dist/a.exe",
+    version: "1.14.0",
+    target: "x86_64-pc-windows-msvc",
+  });
+  assert.throws(() => parseSignerCliArgs(["--engine=invalid", "a.exe", "1.14.0"]), /Unsupported signer engine/);
+});
+
+test("sign-updater-artifact CLI signs both unencrypted and password-protected keys non-interactively via tauri engine", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ipaste-cli-sign-test-"));
+  try {
+    const payload = path.join(dir, "iPaste_1.14.0_x64-setup.exe");
+    await writeFile(payload, Buffer.from("synthetic-installer-bytes"));
+
+    for (const { label, password } of [
+      { label: "unencrypted", password: "" },
+      { label: "encrypted", password: "test-pass-123" },
+    ]) {
+      const keyPath = path.join(dir, `${label}.key`);
+      const genArgs = ["node_modules/@tauri-apps/cli/tauri.js", "signer", "generate", "-w", keyPath, "--ci", "-f"];
+      if (password) {
+        genArgs.push("-p", password);
+      }
+      execFileSync(process.execPath, genArgs, { stdio: "ignore" });
+      const b64Key = (await readFile(keyPath, "utf8")).trim();
+
+      execFileSync(
+        process.execPath,
+        ["scripts/sign-updater-artifact.mjs", "--engine", "tauri", payload, "1.14.0", "x86_64-pc-windows-msvc"],
+        {
+          env: {
+            ...process.env,
+            TAURI_SIGNING_PRIVATE_KEY: b64Key,
+            TAURI_SIGNING_PRIVATE_KEY_PASSWORD: password,
+          },
+          stdio: "pipe",
+        },
+      );
+
+      execFileSync(process.execPath, ["scripts/verify-updater-signatures.mjs"], {
+        env: {
+          ...process.env,
+          EXPECTED_VERSION: "1.14.0",
+          TAURI_ARTIFACT_PATHS: JSON.stringify([`${payload}.sig`]),
+        },
+        stdio: "pipe",
+      });
     }
   } finally {
     await rm(dir, { recursive: true, force: true });

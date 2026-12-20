@@ -1,17 +1,19 @@
 //! GPUI 主面板窗口壳（默认 560×620，side 布局 720×620；严格消费 `MainPanelState` 与 `AppCommands`）。
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, Context, Entity, Focusable, IntoElement, KeyDownEvent, Render,
     Subscription, Window,
 };
+use ipaste_core::events::AppEvent;
 use ipaste_core::model::{CollectionKind, Language, PanelLayout, PasteRequest};
 
 use crate::app::{
     open_clip_viewer_window_for_item, open_lan_sync_window, open_settings_window_with_commands,
-    open_update_dialog_window,
+    open_update_dialog_window_with_hook,
 };
+use crate::events::EventBus;
 use crate::i18n::strings_for;
 use crate::keyboard::{command_for, KeyEvent, PanelCommand, PanelContext};
 use crate::main_panel_state::{
@@ -32,6 +34,7 @@ use crate::views::main_panel::inspector::{render_inspector, InspectorAction};
 use crate::views::main_panel::search_bar::{render_search_bar, SearchBarAction, SearchBarState};
 use crate::views::main_panel::toast::{render_error_banner, render_toast};
 use crate::views::main_panel::type_filter::{render_type_filter, TypeFilterCounts};
+use crate::windows::update_dialog::BeforeInstallHook;
 
 const HISTORY_PAGE_LIMIT: usize = 80;
 
@@ -48,6 +51,8 @@ pub struct MainPanelWindow {
     last_viewport_height_px: f32,
     next_aux_request_id: u64,
     commands: Option<AppCommands>,
+    is_production: bool,
+    before_install_hook: Option<BeforeInstallHook>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -58,6 +63,29 @@ impl MainPanelWindow {
 
     pub fn new_with_options(
         commands: Option<AppCommands>,
+        layout_override: Option<PanelLayout>,
+        bench_start: Option<Instant>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_runtime(
+            commands,
+            None,
+            false,
+            None,
+            layout_override,
+            bench_start,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_runtime(
+        commands: Option<AppCommands>,
+        events: Option<EventBus>,
+        is_production: bool,
+        before_install_hook: Option<BeforeInstallHook>,
         layout_override: Option<PanelLayout>,
         bench_start: Option<Instant>,
         window: &mut Window,
@@ -97,11 +125,51 @@ impl MainPanelWindow {
             last_viewport_height_px: 440.0,
             next_aux_request_id: 1,
             commands,
+            is_production,
+            before_install_hook,
             _subscriptions: vec![sub],
         };
 
         if panel.commands.is_some() {
             panel.load_initial_snapshot(window, cx);
+        }
+
+        if let Some(bus) = events {
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let drained = bus.drain();
+                if drained.is_empty() {
+                    continue;
+                }
+                let ok = this.update(cx, |panel, cx| {
+                    for ev in drained {
+                        match ev {
+                            AppEvent::ClipboardCaptured { clip, total_count }
+                                if panel.state.search_text.is_empty() =>
+                            {
+                                panel.dispatch(
+                                    PanelEvent::ClipCapturedAtTop { clip, total_count },
+                                    cx,
+                                );
+                            }
+                            AppEvent::SettingsUpdated { settings } => {
+                                panel.language = settings.language;
+                                if panel.layout_override.is_none() {
+                                    panel.layout = settings.panel_layout;
+                                }
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            })
+            .detach();
         }
 
         panel
@@ -286,7 +354,7 @@ impl MainPanelWindow {
             PanelEffect::HidePanel => {
                 window.remove_window();
             }
-            PanelEffect::ActivateItem { id, .. } | PanelEffect::CopyItem { id, .. } => {
+            PanelEffect::ActivateItem { id, .. } => {
                 let Some(cmds) = self.commands.clone() else {
                     return;
                 };
@@ -294,6 +362,12 @@ impl MainPanelWindow {
                     return;
                 };
                 let req_id = self.next_request_id();
+                if self.is_production {
+                    // 生产模式先关闭浮动面板交还键盘焦点，再由后台线程执行回写剪贴板与自动粘贴
+                    window.remove_window();
+                    std::mem::drop(cmds.apply_clip(req_id, req));
+                    return;
+                }
                 let task = cmds.apply_clip(req_id, req);
                 cx.spawn(async move |this, cx| {
                     let outcome = task.await;
@@ -305,6 +379,33 @@ impl MainPanelWindow {
                                 "已复制到剪贴板"
                             } else {
                                 "隔离 Preview 模式：已模拟操作（未触碰系统剪贴板）"
+                            };
+                            panel.dispatch(PanelEvent::ActionToast(msg.to_string()), cx);
+                        }
+                        Err(err) => {
+                            panel.dispatch(PanelEvent::ActionToast(err.to_string()), cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            PanelEffect::CopyItem { id, .. } => {
+                let Some(cmds) = self.commands.clone() else {
+                    return;
+                };
+                let Some(req) = self.build_paste_request(&id) else {
+                    return;
+                };
+                let task = cmds.copy_clip_only(req);
+                let is_prod = self.is_production;
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |panel, cx| match outcome {
+                        Ok(_) => {
+                            let msg = if is_prod {
+                                "已复制到剪贴板"
+                            } else {
+                                "隔离 Preview 模式：已模拟复制（未触碰系统剪贴板）"
                             };
                             panel.dispatch(PanelEvent::ActionToast(msg.to_string()), cx);
                         }
@@ -710,7 +811,10 @@ impl Render for MainPanelWindow {
                             open_lan_sync_window(cx);
                         }
                         SearchBarAction::OpenUpdates => {
-                            open_update_dialog_window(cx);
+                            open_update_dialog_window_with_hook(
+                                cx,
+                                panel.before_install_hook.clone(),
+                            );
                         }
                         SearchBarAction::OpenSettings => {
                             open_settings_window_with_commands(cx, panel.commands.clone());

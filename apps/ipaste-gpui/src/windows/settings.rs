@@ -3,7 +3,7 @@
 use gpui::{div, prelude::*, px, Context, FontWeight, IntoElement, MouseButton, Render, Window};
 use ipaste_core::model::{
     AppSettings, CloudOcrSettings, CloudSettings, Language, OcrEngine, OcrMode, PanelLayout,
-    PanelOpenBehavior,
+    PanelOpenBehavior, SettingsPatch,
 };
 use ipaste_core::util::{
     DEFAULT_APPEND_COPY_TIMEOUT_MINUTES, DEFAULT_OCR_SHORTCUT, DEFAULT_RETENTION_DAYS,
@@ -11,9 +11,10 @@ use ipaste_core::util::{
 };
 use ipaste_updater::service::UpdaterState;
 
-use crate::app::open_update_dialog_window;
+use crate::app::open_update_dialog_window_with_hook;
 use crate::assets::icon;
 use crate::i18n::strings_for;
+use crate::services::AppCommands;
 use crate::theme::{mono_font_family, ui_font_family, ThemeMode, CONTROL_RADIUS, SPINE_WIDTH};
 use crate::views::settings::about::render_about_section;
 use crate::views::settings::cloud_sync::render_cloud_sync_section;
@@ -22,6 +23,7 @@ use crate::views::settings::general::{render_general_section, GeneralAction};
 use crate::views::settings::ocr::render_ocr_section;
 use crate::views::settings::permissions::render_permissions_section;
 use crate::views::settings::shortcuts::render_shortcuts_section;
+use crate::windows::update_dialog::BeforeInstallHook;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
@@ -43,6 +45,8 @@ pub struct SettingsWindow {
     pub screen_recording_granted: bool,
     pub release_channel: String,
     pub updater_state: UpdaterState,
+    commands: Option<AppCommands>,
+    before_install_hook: Option<BeforeInstallHook>,
 }
 
 impl SettingsWindow {
@@ -53,9 +57,20 @@ impl SettingsWindow {
             theme_mode: ThemeMode::System,
             accessibility_granted: false,
             screen_recording_granted: false,
-            release_channel: "native-gpui".to_string(),
+            release_channel: "stable".to_string(),
             updater_state: UpdaterState::Idle,
+            commands: None,
+            before_install_hook: None,
         }
+    }
+
+    pub fn set_runtime_handles(
+        &mut self,
+        commands: Option<AppCommands>,
+        before_install_hook: Option<BeforeInstallHook>,
+    ) {
+        self.commands = commands;
+        self.before_install_hook = before_install_hook;
     }
 
     pub fn select_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
@@ -134,6 +149,7 @@ impl Render for SettingsWindow {
         ];
 
         let settings_entity = cx.entity().downgrade();
+        let update_hook = self.before_install_hook.clone();
         let content = match self.active_section {
             SettingsSection::General => render_general_section(
                 &self.settings,
@@ -142,12 +158,25 @@ impl Render for SettingsWindow {
                 theme,
                 move |action, _window, cx| {
                     let _ = settings_entity.update(cx, |win, cx| {
+                        let mut patch = SettingsPatch::default();
                         match action {
                             GeneralAction::SetThemeMode(mode) => win.theme_mode = mode,
-                            GeneralAction::SetLayout(layout) => win.settings.panel_layout = layout,
-                            GeneralAction::SetLanguage(lang) => win.settings.language = lang,
+                            GeneralAction::SetLayout(layout) => {
+                                win.settings.panel_layout = layout;
+                                patch.panel_layout = Some(layout);
+                            }
+                            GeneralAction::SetLanguage(lang) => {
+                                win.settings.language = lang;
+                                patch.language = Some(lang);
+                            }
                             GeneralAction::SetOpenBehavior(b) => {
-                                win.settings.panel_open_behavior = b
+                                win.settings.panel_open_behavior = b;
+                                patch.panel_open_behavior = Some(b);
+                            }
+                        }
+                        if patch != SettingsPatch::default() {
+                            if let Some(ref cmds) = win.commands {
+                                std::mem::drop(cmds.update_settings(patch));
                             }
                         }
                         cx.notify();
@@ -182,8 +211,8 @@ impl Render for SettingsWindow {
                 self.settings.language,
                 strings,
                 theme,
-                |_window, cx| {
-                    open_update_dialog_window(cx);
+                move |_window, cx| {
+                    open_update_dialog_window_with_hook(cx, update_hook.clone());
                 },
             )
             .into_any_element(),

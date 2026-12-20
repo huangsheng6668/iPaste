@@ -130,10 +130,42 @@ jobs:
           toolchain: 1.95.0
           targets: ${{ matrix.rustTarget }}
 
+      - name: Install LLVM (libclang for bindgen)
+        if: runner.os == 'Windows'
+        run: choco install llvm -y --no-progress
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
+
+      - name: Pre-seed ort coreml dist for macOS runners
+        if: runner.os == 'macOS' && matrix.rustTarget == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$HOME/Library/Caches/ort.pyke.io/dfbin/aarch64-apple-darwin/6934874e2e953576d9c1db47ff1af39c62c4f4220dbe6f988e131f72879674c7"
+          if [ -d "$dest" ]; then echo "ort coreml dist already seeded"; exit 0; fi
+          url="https://cdn.pyke.io/0/pyke:ort-rs/ms@1.28.0/aarch64-apple-darwin+coreml.tar.lzma2"
+          tmp="$(mktemp -d)"
+          curl --retry 5 --retry-delay 5 --retry-all-errors -fsSL "$url" -o "$tmp/pkg.tar.lzma"
+          echo "6934874e2e953576d9c1db47ff1af39c62c4f4220dbe6f988e131f72879674c7  $tmp/pkg.tar.lzma" | shasum -a 256 -c -
+          python3 - "$tmp/pkg.tar.lzma" "$tmp/pkg.tar" <<'PY'
+          import lzma, sys
+          filters = [{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 26}]
+          with open(sys.argv[1], "rb") as src, open(sys.argv[2], "wb") as dst:
+              dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=filters)
+              while chunk := src.read(1 << 20):
+                  dst.write(dec.decompress(chunk))
+          PY
+          mkdir -p "$dest"
+          tar -xf "$tmp/pkg.tar" -C "$dest"
+          if [ "$(ls -A "$dest" | wc -l)" -eq 1 ] && [ -d "$dest/$(ls -A "$dest")" ]; then
+            inner="$(ls -A "$dest")"
+            mv "$dest/$inner"/* "$dest/"
+            rmdir "$dest/$inner"
+          fi
+          ls -la "$dest"
 
       - name: Guard forbidden webview dependencies
         shell: bash
@@ -149,6 +181,8 @@ jobs:
 
       - name: Build native GPUI release binary
         shell: bash
+        env:
+          IPASTE_UPDATER_R2_ENDPOINT: ${{ secrets.IPASTE_NATIVE_UPDATER_R2_ENDPOINT }}
         run: |
           set -euo pipefail
           cargo build --locked --release --target "${{ matrix.rustTarget }}" -p ipaste-gpui
@@ -159,6 +193,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p dist
           for attempt in 1 2 3; do
             echo "::group::mocr_engine build attempt $attempt"
             if cargo build --locked --release --target "${{ matrix.rustTarget }}" -p ipaste --bin mocr_engine; then
@@ -239,12 +274,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           IPASTE_NATIVE_SIGNING_PRIVATE_KEY: ${{ secrets.IPASTE_NATIVE_SIGNING_PRIVATE_KEY }}
           IPASTE_NATIVE_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.IPASTE_NATIVE_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -z "${IPASTE_NATIVE_SIGNING_PRIVATE_KEY}" ]; then
-            echo "IPASTE_NATIVE_SIGNING_PRIVATE_KEY is required for non-dry-run native releases." >&2
-            exit 1
-          fi
           if ! command -v minisign >/dev/null 2>&1; then
             if [ "${{ runner.os }}" = "macOS" ]; then
               brew install minisign
@@ -257,14 +290,7 @@ jobs:
           version="${{ needs.resolve-meta.outputs.version }}"
           triple="${{ matrix.rustTarget }}"
           tag="${{ needs.resolve-meta.outputs.tag }}"
-          key_file="$(mktemp)"
-          trap 'rm -f "$key_file"' EXIT
-          printf '%s' "$IPASTE_NATIVE_SIGNING_PRIVATE_KEY" > "$key_file"
-          ts="$(date +%s)"
-          trusted_comment="timestamp:${ts}"$'\t'"product:iPaste"$'\t'"target:${triple}"$'\t'"version:${version}"
-          printf '%s\n' "${IPASTE_NATIVE_SIGNING_PRIVATE_KEY_PASSWORD}" | \
-            minisign -S -s "$key_file" -m "$asset_path" -x "$sig_path" \
-              -t "$trusted_comment"
+          node scripts/sign-updater-artifact.mjs --engine minisign "$asset_path" "$version" "$triple"
           RELEASE_CHANNEL="${{ needs.resolve-meta.outputs.channel }}" \
             EXPECTED_VERSION="${version}" \
             TAURI_ARTIFACT_PATHS="[\"${sig_path}\"]" \
