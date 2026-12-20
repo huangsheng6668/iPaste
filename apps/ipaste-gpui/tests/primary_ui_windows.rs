@@ -488,3 +488,91 @@ fn launch_options_parse_and_safe_data_dir_guard() {
     let temp_fixture = std::env::temp_dir().join("ipaste-gpui-safe-fixture");
     assert!(assert_safe_isolated_data_dir(&temp_fixture).is_ok());
 }
+
+#[gpui::test]
+fn redesigned_main_panel_renders_color_link_code_in_light_and_dark_themes(cx: &mut TestAppContext) {
+    use ipaste_gpui::theme::ThemeMode;
+
+    let (view, vcx) = cx.add_window_view(|window, cx| MainPanelWindow::new(None, window, cx));
+    let items = vec![
+        ClipItem {
+            id: "c-color".into(),
+            clip_type: "color".into(),
+            content_hash: "h-color".into(),
+            display_name: Some("Accent Teal".into()),
+            preview_text: "#0F766E".into(),
+            text: "#0F766E".into(),
+            source_app: None,
+            last_captured_at: "2026-12-20T00:00:00Z".into(),
+            favorite_count: 0,
+            is_pinned: true,
+        },
+        ClipItem {
+            id: "c-link".into(),
+            clip_type: "link".into(),
+            content_hash: "h-link".into(),
+            display_name: Some("Preview Endpoint".into()),
+            preview_text: "https://example.invalid/ipaste".into(),
+            text: "https://example.invalid/ipaste".into(),
+            source_app: None,
+            last_captured_at: "2026-12-20T00:00:00Z".into(),
+            favorite_count: 0,
+            is_pinned: false,
+        },
+        ClipItem {
+            id: "c-code".into(),
+            clip_type: "text".into(),
+            content_hash: "h-code".into(),
+            display_name: Some("Rust Snippet".into()),
+            preview_text: "fn main() { println!(\"ok\"); }".into(),
+            text: "fn main() {\n    println!(\"ok\");\n}".into(),
+            source_app: None,
+            last_captured_at: "2026-12-20T00:00:00Z".into(),
+            favorite_count: 0,
+            is_pinned: false,
+        },
+    ];
+
+    vcx.update(|_window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.dispatch(
+                PanelEvent::HistoryPageLoaded {
+                    request_id: 0,
+                    page: ClipPage {
+                        clips: items,
+                        has_more: false,
+                        total_count: 3,
+                        all_count: 3,
+                        text_count: 3,
+                        image_count: 0,
+                    },
+                    append: false,
+                },
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+
+    // 在浅色/深色主题间轮询选中色值、链接、代码三类条目，验证检查器与行渲染无 panic
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for id in ["c-color", "c-link", "c-code"] {
+            vcx.update(|_window, cx| {
+                view.update(cx, |panel, cx| {
+                    panel.theme_mode = mode;
+                    panel.dispatch(PanelEvent::SelectItem(id.into()), cx);
+                });
+            });
+            vcx.run_until_parked();
+        }
+    }
+    assert_eq!(
+        vcx.read(|app| view
+            .read(app)
+            .state
+            .selected_id
+            .as_deref()
+            .map(str::to_string)),
+        Some("c-code".to_string())
+    );
+}

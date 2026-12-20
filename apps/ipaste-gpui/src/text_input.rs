@@ -10,11 +10,13 @@ use std::ops::Range;
 use gpui::{
     actions, canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size, App, Bounds,
     Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, IntoElement, KeyBinding, LayoutId,
-    PaintQuad, Pixels, Point, Render, ShapedLine, SharedString, Style, Subscription, TextRun,
-    UTF16Selection, UnderlineStyle, Window,
+    EventEmitter, FocusHandle, Focusable, FontWeight, GlobalElementId, IntoElement, KeyBinding,
+    LayoutId, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString, Style, Subscription,
+    TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::theme::ThemeTokens;
 
 actions!(spike_input, [Backspace, Escape]);
 
@@ -63,6 +65,8 @@ pub struct TextInputWindow {
     last_bounds: Option<Bounds<Pixels>>,
     is_active: bool,
     close_window_on_escape: bool,
+    embedded: bool,
+    theme: ThemeTokens,
     _activation_subscription: Subscription,
 }
 
@@ -92,6 +96,8 @@ impl TextInputWindow {
             last_bounds: None,
             is_active,
             close_window_on_escape: true,
+            embedded: false,
+            theme: ThemeTokens::light(),
             _activation_subscription: activation_subscription,
         }
     }
@@ -99,6 +105,21 @@ impl TextInputWindow {
     /// 配置非组合态下按 Escape 是否直接关闭宿主窗口（主面板内应设为 `false` 并监听 `EscapePressed`）。
     pub fn set_close_window_on_escape(&mut self, enabled: bool) {
         self.close_window_on_escape = enabled;
+    }
+
+    /// 启用嵌入式无边框外观（融入外层 Hairline 搜索胶囊，自适应明暗主题）。
+    pub fn set_embedded(&mut self, embedded: bool) {
+        self.embedded = embedded;
+    }
+
+    /// 同步当前明暗主题令牌（在宿主渲染前同步，仅主题明暗变化时刷新）。
+    pub fn sync_theme(&mut self, theme: ThemeTokens) {
+        self.theme = theme;
+    }
+
+    /// 更新搜索框占位提示文案。
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>) {
+        self.placeholder = placeholder.into();
     }
 
     /// 是否存在非空文本选区（用于放行搜索框内 `Ctrl/Cmd+C`）。
@@ -219,6 +240,22 @@ impl Focusable for TextInputWindow {
 impl Render for TextInputWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        if self.embedded {
+            return div()
+                .w_full()
+                .key_context("SpikeTextInput")
+                .track_focus(&self.focus_handle)
+                .cursor(CursorStyle::IBeam)
+                .on_action(cx.listener(Self::on_backspace))
+                .on_action(cx.listener(Self::on_escape))
+                .text_size(px(13.5))
+                .line_height(px(20.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(self.theme.text_1)
+                .child(SpikeTextElement { input: entity })
+                .child(canvas(|_b, _w, _c| (), |_b, _s, _w, _c| ()));
+        }
+
         div()
             .w_full()
             .key_context("SpikeTextInput")
@@ -453,9 +490,27 @@ impl Element for SpikeTextElement {
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
+        let theme = input.theme;
+        let embedded = input.embedded;
+
+        let placeholder_color = if embedded {
+            theme.text_3.into()
+        } else {
+            rgb(0x94a3b8).into()
+        };
+        let accent_color = if embedded {
+            theme.accent
+        } else {
+            rgb(0x0f766e)
+        };
+        let selection_color = if embedded {
+            theme.accent_soft_2
+        } else {
+            rgba(0x0f766e33)
+        };
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), rgb(0x94a3b8).into())
+            (input.placeholder.clone(), placeholder_color)
         } else {
             (content.clone(), style.color)
         };
@@ -479,7 +534,7 @@ impl Element for SpikeTextElement {
                     TextRun {
                         len: marked.end.saturating_sub(marked.start),
                         underline: Some(UnderlineStyle {
-                            color: Some(rgb(0x0f766e).into()),
+                            color: Some(accent_color.into()),
                             thickness: px(1.5),
                             wavy: false,
                         }),
@@ -516,10 +571,13 @@ impl Element for SpikeTextElement {
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
-                        size(px(2.), bounds.bottom() - bounds.top()),
+                        point(bounds.left() + cursor_pos, bounds.top() + px(1.)),
+                        size(
+                            px(1.5),
+                            (bounds.bottom() - bounds.top() - px(2.)).max(px(10.)),
+                        ),
                     ),
-                    rgb(0x0f766e),
+                    accent_color,
                 )),
             )
         } else {
@@ -535,7 +593,7 @@ impl Element for SpikeTextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x0f766e33),
+                    selection_color,
                 )),
                 None,
             )

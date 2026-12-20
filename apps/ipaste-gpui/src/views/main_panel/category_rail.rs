@@ -1,15 +1,20 @@
-//! 分类标签轨（历史 1 号位 + 可见分类连续编号，无已移除的“动作”页签）。
+//! 分类标签轨（Hairline Ledger 圆胶囊导航：历史页签 + 彩色圆点分类，无冗余下划线）。
 
-use gpui::{div, prelude::*, px, App, IntoElement, MouseButton, Window};
+use gpui::{
+    div, prelude::*, px, transparent_black, App, FontWeight, IntoElement, MouseButton, Rgba, Window,
+};
 use ipaste_core::model::Category;
 
+use crate::assets::icon;
+use crate::format::{format_count_badge, rgba_from_hex};
 use crate::i18n::PrimaryUiStrings;
 use crate::main_panel_state::PanelCollection;
-use crate::theme::{ThemeTokens, SPINE_WIDTH};
+use crate::theme::{mono_font_family, ThemeTokens};
 
 pub fn render_category_rail(
     categories: &[Category],
     active: &PanelCollection,
+    history_count: usize,
     strings: PrimaryUiStrings,
     theme: ThemeTokens,
     on_select_tab: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
@@ -20,16 +25,14 @@ pub fn render_category_rail(
     div()
         .w_full()
         .px(px(12.))
-        .py(px(6.))
-        .border_b_1()
-        .border_color(theme.border_hairline)
-        .bg(theme.surface)
+        .pb(px(8.))
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(5.))
         .overflow_hidden()
-        .child(tab_pill(
-            strings.tab_history.to_string(),
+        .child(history_pill(
+            strings.tab_history,
+            history_count,
             history_active,
             theme,
             move |window, cx| on_history(0, window, cx),
@@ -38,38 +41,134 @@ pub fn render_category_rail(
             let is_active = matches!(active, PanelCollection::Category { id } if id == &cat.id);
             let on_tab = on_select_tab.clone();
             let tab_index = idx + 1;
-            tab_pill(cat.name.clone(), is_active, theme, move |window, cx| {
-                on_tab(tab_index, window, cx);
-            })
+            let dot_color = rgba_from_hex(&cat.color).unwrap_or(theme.accent);
+            category_pill(
+                cat.name.clone(),
+                dot_color,
+                is_active,
+                theme,
+                move |window, cx| {
+                    on_tab(tab_index, window, cx);
+                },
+            )
         }))
 }
 
-fn tab_pill(
-    label: String,
+fn history_pill(
+    label: &'static str,
+    count: usize,
     active: bool,
     theme: ThemeTokens,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .px(px(8.))
-        .py(px(3.))
-        .rounded(px(6.))
+    let fg = if active {
+        theme.accent_strong
+    } else {
+        theme.text_2
+    };
+    let mut el = div()
+        .h(px(26.))
+        .px(px(9.))
+        .rounded_full()
         .cursor_pointer()
-        .border_b(px(if active { SPINE_WIDTH } else { 0.0 }))
-        .border_color(theme.accent)
-        .bg(if active {
-            theme.accent_soft
-        } else {
-            theme.surface_inset
-        })
+        .border_1()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .flex_shrink_0()
         .text_size(px(12.))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(fg);
+
+    if active {
+        el = el.bg(theme.accent_soft).border_color(theme.border_accent);
+    } else {
+        el = el
+            .border_color(transparent_black())
+            .hover(|s| s.bg(theme.surface_hover).text_color(theme.text_1));
+    }
+
+    el.on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+        cx.stop_propagation();
+        on_click(window, cx);
+    })
+    .child(icon("clock", 12.0, fg))
+    .child(label)
+    .when(count > 0, |pill| {
+        pill.child(
+            div()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded_full()
+                .bg(if active {
+                    theme.surface
+                } else {
+                    theme.surface_inset
+                })
+                .font_family(mono_font_family())
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if active {
+                    theme.accent_strong
+                } else {
+                    theme.text_3
+                })
+                .child(format_count_badge(count)),
+        )
+    })
+}
+
+fn category_pill(
+    label: String,
+    dot_color: Rgba,
+    active: bool,
+    theme: ThemeTokens,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let mut el = div()
+        .h(px(26.))
+        .px(px(9.))
+        .rounded_full()
+        .cursor_pointer()
+        .border_1()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .flex_shrink_0()
+        .text_size(px(12.))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
         .text_color(if active {
             theme.accent_strong
         } else {
             theme.text_2
-        })
-        .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
-            on_click(window, cx);
-        })
-        .child(label)
+        });
+
+    if active {
+        el = el.bg(theme.accent_soft).border_color(theme.border_accent);
+    } else {
+        el = el
+            .border_color(transparent_black())
+            .hover(|s| s.bg(theme.surface_hover).text_color(theme.text_1));
+    }
+
+    el.on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+        cx.stop_propagation();
+        on_click(window, cx);
+    })
+    .child(
+        div()
+            .size(px(7.))
+            .rounded_full()
+            .bg(dot_color)
+            .flex_shrink_0(),
+    )
+    .child(div().max_w(px(110.)).truncate().child(label))
 }

@@ -20,17 +20,18 @@ use crate::main_panel_state::{
 use crate::services::AppCommands;
 use crate::text_input::{TextInputEvent, TextInputWindow};
 use crate::theme::{
-    ThemeMode, ThemeTokens, PANEL_DEFAULT_HEIGHT, PANEL_DEFAULT_WIDTH, PANEL_SIDE_WIDTH, ROW_HEIGHT,
+    ui_font_family, ThemeMode, ThemeTokens, PANEL_DEFAULT_HEIGHT, PANEL_DEFAULT_WIDTH,
+    PANEL_SIDE_WIDTH, ROW_HEIGHT,
 };
 use crate::viewer_state::ViewerHandoff;
-use crate::views::main_panel::action_bar::{render_action_bar, ActionBarButton};
+use crate::views::main_panel::action_bar::render_action_bar;
 use crate::views::main_panel::category_rail::render_category_rail;
-use crate::views::main_panel::clip_list::{render_clip_list, ClipListViewport};
+use crate::views::main_panel::clip_list::{render_clip_list, ClipListAction, ClipListViewport};
 use crate::views::main_panel::clip_row::ClipRowModel;
-use crate::views::main_panel::inspector::render_inspector;
-use crate::views::main_panel::search_bar::render_search_bar;
+use crate::views::main_panel::inspector::{render_inspector, InspectorAction};
+use crate::views::main_panel::search_bar::{render_search_bar, SearchBarAction, SearchBarState};
 use crate::views::main_panel::toast::{render_error_banner, render_toast};
-use crate::views::main_panel::type_filter::render_type_filter;
+use crate::views::main_panel::type_filter::{render_type_filter, TypeFilterCounts};
 
 const HISTORY_PAGE_LIMIT: usize = 80;
 
@@ -65,6 +66,8 @@ impl MainPanelWindow {
         let search_input = cx.new(|cx| {
             let mut input = TextInputWindow::new(window, cx);
             input.set_close_window_on_escape(false);
+            input.set_embedded(true);
+            input.set_placeholder(strings_for(Language::ZhCn).search_placeholder);
             input
         });
 
@@ -406,6 +409,38 @@ impl MainPanelWindow {
         cx.notify();
     }
 
+    fn toggle_theme(&mut self, system_is_dark: bool, cx: &mut Context<Self>) {
+        let currently_dark = self.theme_mode.resolve(system_is_dark).is_dark;
+        self.theme_mode = if currently_dark {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        cx.notify();
+    }
+
+    fn scroll_list_by(&mut self, delta_rows: isize, total_rows: usize, cx: &mut Context<Self>) {
+        if total_rows == 0 {
+            return;
+        }
+        let visible_rows = ((self.last_viewport_height_px / ROW_HEIGHT).floor() as usize).max(1);
+        let max_anchor = total_rows.saturating_sub(visible_rows);
+        let next = if delta_rows < 0 {
+            self.state
+                .scroll_anchor
+                .saturating_sub(delta_rows.unsigned_abs())
+        } else {
+            self.state
+                .scroll_anchor
+                .saturating_add(delta_rows as usize)
+                .min(max_anchor)
+        };
+        if next != self.state.scroll_anchor {
+            self.state.scroll_anchor = next;
+            cx.notify();
+        }
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let (is_search_target, has_search_selection, is_composing) = {
             let input = self.search_input.read(cx);
@@ -492,6 +527,7 @@ impl MainPanelWindow {
                                 .clone()
                                 .unwrap_or_else(|| item.preview_text.clone()),
                             subtitle: item.preview_text.clone(),
+                            full_text: item.text.clone(),
                             timestamp: item.updated_at.clone(),
                             is_pinned: item.is_pinned,
                         })
@@ -509,6 +545,7 @@ impl MainPanelWindow {
                                 .clone()
                                 .unwrap_or_else(|| clip.preview_text.clone()),
                             subtitle: clip.preview_text.clone(),
+                            full_text: clip.text.clone(),
                             timestamp: clip.last_captured_at.clone(),
                             is_pinned: clip.is_pinned,
                         })
@@ -527,6 +564,7 @@ impl MainPanelWindow {
                         .clone()
                         .unwrap_or_else(|| item.preview_text.clone()),
                     subtitle: item.preview_text.clone(),
+                    full_text: item.text.clone(),
                     timestamp: item.updated_at.clone(),
                     is_pinned: item.is_pinned,
                 })
@@ -543,7 +581,21 @@ impl Render for MainPanelWindow {
         );
         let theme: ThemeTokens = self.theme_mode.resolve(system_dark);
         let strings = strings_for(self.language);
+        let zh = matches!(self.language, Language::System | Language::ZhCn);
+
+        // 同步嵌入式搜索框的主题令牌与占位符，不触发冗余重绘循环
+        self.search_input.update(cx, |input, _cx| {
+            input.sync_theme(theme);
+            input.set_placeholder(strings.search_placeholder);
+        });
+        let search_focused = self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+
         let rows = self.current_rows();
+        let total_rows = rows.len();
         let selected_row = self
             .state
             .selected_id
@@ -551,52 +603,125 @@ impl Render for MainPanelWindow {
             .and_then(|id| rows.iter().find(|r| r.id == id))
             .cloned();
 
-        let viewport_h = f32::from(window.bounds().size.height).max(200.0) - 160.0;
+        let win_bounds = window.bounds().size;
+        let win_w = f32::from(win_bounds.width);
+        let viewport_h = f32::from(win_bounds.height).max(200.0) - 160.0;
         self.last_viewport_height_px = viewport_h;
 
+        let panel_entity_search = cx.entity().downgrade();
         let panel_entity_row = cx.entity().downgrade();
+        let panel_entity_tab = cx.entity().downgrade();
+        let panel_entity_filter = cx.entity().downgrade();
+        let panel_entity_inspector = cx.entity().downgrade();
+
         let (list_el, rendered_count) = render_clip_list(
             &rows,
             self.state.selected_id.as_deref(),
             ClipListViewport {
                 scroll_anchor: self.state.scroll_anchor,
                 height_px: viewport_h,
+                has_search: !self.state.search_text.is_empty(),
+                zh,
             },
-            !self.state.search_text.is_empty(),
             strings,
             theme,
-            move |id, window, cx| {
-                let _ = panel_entity_row.update(cx, |panel, cx| {
-                    panel.dispatch_and_run(PanelEvent::SelectItem(id), window, cx);
+            move |action, window, cx| {
+                let _ = panel_entity_row.update(cx, |panel, cx| match action {
+                    ClipListAction::Select(id) => {
+                        panel.dispatch_and_run(PanelEvent::SelectItem(id), window, cx);
+                    }
+                    ClipListAction::Activate(id) => {
+                        panel.dispatch_and_run(PanelEvent::SelectItem(id), window, cx);
+                        panel.dispatch_and_run(
+                            PanelEvent::Command(PanelCommand::Activate),
+                            window,
+                            cx,
+                        );
+                    }
+                    ClipListAction::ScrollRows(delta) => {
+                        panel.scroll_list_by(delta, total_rows, cx);
+                    }
                 });
             },
         );
         self.last_rendered_row_count = rendered_count;
 
-        let panel_entity_tab = cx.entity().downgrade();
-        let panel_entity_filter = cx.entity().downgrade();
-        let panel_entity_bar = cx.entity().downgrade();
+        let show_inspector = win_w >= 480.0;
+        let inspector_width = if self.layout == PanelLayout::Side || win_w >= 660.0 {
+            304.0
+        } else {
+            244.0
+        };
 
-        let show_inspector = self.layout == PanelLayout::Side;
-
-        div()
-            .size_full()
-            .bg(theme.bg_app)
+        let top_section = div()
+            .w_full()
+            .bg(theme.surface)
+            .border_b_1()
+            .border_color(theme.border_hairline)
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .on_key_down(cx.listener(Self::on_key_down))
             .child(render_search_bar(
-                self.search_input.clone(),
-                self.state.is_append_copy_enabled,
-                self.state.is_listening,
-                self.state.loading,
-                strings,
+                SearchBarState {
+                    input: self.search_input.clone(),
+                    has_query: !self.state.search_text.is_empty(),
+                    is_focused: search_focused,
+                    is_append_copy: self.state.is_append_copy_enabled,
+                    is_listening: self.state.is_listening,
+                    loading: self.state.loading,
+                    layout: self.layout,
+                    zh,
+                },
                 theme,
+                move |action, window, cx| {
+                    let _ = panel_entity_search.update(cx, |panel, cx| match action {
+                        SearchBarAction::ClearSearch => {
+                            panel.search_input.update(cx, |input, cx| {
+                                input.set_text("", cx);
+                            });
+                            panel.dispatch_and_run(
+                                PanelEvent::SearchTextChanged(String::new()),
+                                window,
+                                cx,
+                            );
+                        }
+                        SearchBarAction::ToggleAppendCopy => {
+                            panel.state.is_append_copy_enabled =
+                                !panel.state.is_append_copy_enabled;
+                            let msg = if panel.state.is_append_copy_enabled {
+                                if zh {
+                                    "已开启追加复制模式"
+                                } else {
+                                    "Append Copy enabled"
+                                }
+                            } else if zh {
+                                "已关闭追加复制模式"
+                            } else {
+                                "Append Copy disabled"
+                            };
+                            panel.dispatch(PanelEvent::ActionToast(msg.to_string()), cx);
+                        }
+                        SearchBarAction::ToggleTheme => {
+                            panel.toggle_theme(system_dark, cx);
+                        }
+                        SearchBarAction::ToggleLayout => {
+                            panel.toggle_layout(cx);
+                        }
+                        SearchBarAction::OpenLanSync => {
+                            open_lan_sync_window(cx);
+                        }
+                        SearchBarAction::OpenUpdates => {
+                            open_update_dialog_window(cx);
+                        }
+                        SearchBarAction::OpenSettings => {
+                            open_settings_window_with_commands(cx, panel.commands.clone());
+                        }
+                    });
+                },
             ))
             .child(render_category_rail(
                 &self.state.categories,
                 &self.state.collection,
+                self.state.page.all_count,
                 strings,
                 theme,
                 move |index, window, cx| {
@@ -614,9 +739,11 @@ impl Render for MainPanelWindow {
                 |el| {
                     el.child(render_type_filter(
                         self.state.type_filter,
-                        self.state.page.all_count,
-                        self.state.page.text_count,
-                        self.state.page.image_count,
+                        TypeFilterCounts {
+                            all: self.state.page.all_count,
+                            text: self.state.page.text_count,
+                            image: self.state.page.image_count,
+                        },
                         strings,
                         theme,
                         move |filter, window, cx| {
@@ -630,7 +757,17 @@ impl Render for MainPanelWindow {
                         },
                     ))
                 },
-            )
+            );
+
+        div()
+            .size_full()
+            .font_family(ui_font_family())
+            .bg(theme.bg_app)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(top_section)
             .child(render_error_banner(self.state.error.as_deref(), theme))
             .child(
                 div()
@@ -642,23 +779,41 @@ impl Render for MainPanelWindow {
                     .overflow_hidden()
                     .child(list_el)
                     .when(show_inspector, |el| {
-                        el.child(render_inspector(selected_row.as_ref(), theme))
+                        el.child(render_inspector(
+                            selected_row.as_ref(),
+                            inspector_width,
+                            zh,
+                            theme,
+                            move |action, window, cx| {
+                                let _ =
+                                    panel_entity_inspector.update(cx, |panel, cx| match action {
+                                        InspectorAction::Copy => {
+                                            panel.dispatch_and_run(
+                                                PanelEvent::Command(PanelCommand::Copy),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        InspectorAction::OpenViewer => {
+                                            panel.dispatch_and_run(
+                                                PanelEvent::Command(PanelCommand::OpenViewer),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        InspectorAction::Paste => {
+                                            panel.dispatch_and_run(
+                                                PanelEvent::Command(PanelCommand::Activate),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                            },
+                        ))
                     }),
             )
             .child(render_toast(self.state.toast.as_deref(), theme))
-            .child(render_action_bar(
-                strings,
-                theme,
-                move |btn, _window, cx| {
-                    let _ = panel_entity_bar.update(cx, |panel, cx| match btn {
-                        ActionBarButton::ToggleLayout => panel.toggle_layout(cx),
-                        ActionBarButton::OpenLanSync => open_lan_sync_window(cx),
-                        ActionBarButton::OpenUpdates => open_update_dialog_window(cx),
-                        ActionBarButton::OpenSettings => {
-                            open_settings_window_with_commands(cx, panel.commands.clone());
-                        }
-                    });
-                },
-            ))
+            .child(render_action_bar(strings, zh, theme))
     }
 }

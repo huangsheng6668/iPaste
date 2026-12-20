@@ -1,17 +1,18 @@
 //! GPUI 内容查看器窗口壳（840×620，按 ID 加载正文/图片，不通过 URL/存储传全文）。
 
-use gpui::{div, prelude::*, px, Context, IntoElement, Render, Window};
+use gpui::{div, prelude::*, px, Context, FontWeight, IntoElement, MouseButton, Render, Window};
 use ipaste_core::model::Language;
 
+use crate::assets::icon;
 use crate::i18n::strings_for;
 use crate::ocr_state::{reduce_ocr_ui, OcrUiEffect, OcrUiEvent, OcrUiState};
-use crate::theme::ThemeMode;
+use crate::theme::{ui_font_family, ThemeMode, CONTROL_RADIUS};
 use crate::viewer_state::{reduce_viewer, ViewerEffect, ViewerEvent, ViewerState};
 use crate::views::main_panel::toast::render_error_banner;
 use crate::views::viewer::image_stage::render_image_stage;
 use crate::views::viewer::ocr_slot::render_ocr_slot;
 use crate::views::viewer::text_editor::render_text_editor;
-use crate::views::viewer::toolbar::render_viewer_toolbar;
+use crate::views::viewer::toolbar::{render_viewer_toolbar, ViewerToolbarAction};
 
 pub struct ClipViewerWindow {
     pub state: ViewerState,
@@ -44,7 +45,7 @@ impl ClipViewerWindow {
 }
 
 impl Render for ClipViewerWindow {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let system_dark = matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
@@ -58,26 +59,114 @@ impl Render for ClipViewerWindow {
             .as_ref()
             .is_some_and(|i| i.clip_type == "image");
 
+        let viewer_entity = cx.entity().downgrade();
+
         div()
             .size_full()
+            .font_family(ui_font_family())
             .bg(theme.bg_app)
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(render_viewer_toolbar(&self.state, strings, theme))
+            .child(render_viewer_toolbar(
+                &self.state,
+                self.language,
+                strings,
+                theme,
+                move |action, window, cx| {
+                    let _ = viewer_entity.update(cx, |view, cx| match action {
+                        ViewerToolbarAction::Copy => {
+                            cx.notify();
+                        }
+                        ViewerToolbarAction::Save => {
+                            view.dispatch(ViewerEvent::SaveRequested, cx);
+                        }
+                        ViewerToolbarAction::Close => {
+                            let effects = view.dispatch(ViewerEvent::RequestClose, cx);
+                            if effects.contains(&ViewerEffect::CloseWindow) {
+                                window.remove_window();
+                            }
+                        }
+                    });
+                },
+            ))
             .child(render_error_banner(self.state.error.as_deref(), theme))
             .when(self.state.close_confirm_open, |el| {
                 el.child(
                     div()
                         .w_full()
-                        .px(px(12.))
-                        .py(px(8.))
+                        .px(px(14.))
+                        .py(px(9.))
                         .bg(theme.danger_bg)
                         .border_b_1()
-                        .border_color(theme.danger)
-                        .text_size(px(12.))
-                        .text_color(theme.danger)
-                        .child(strings.viewer_unsaved_prompt),
+                        .border_color(theme.danger_border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(icon("alert-circle", 14.0, theme.danger))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.danger)
+                                        .child(strings.viewer_unsaved_prompt),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .px(px(9.))
+                                        .py(px(3.))
+                                        .rounded(px(CONTROL_RADIUS))
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .border_color(theme.border_hairline)
+                                        .bg(theme.surface)
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_1)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, _window, cx| {
+                                                this.dispatch(ViewerEvent::CancelClosePrompt, cx);
+                                            }),
+                                        )
+                                        .child(strings.viewer_cancel),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(9.))
+                                        .py(px(3.))
+                                        .rounded(px(CONTROL_RADIUS))
+                                        .cursor_pointer()
+                                        .bg(theme.danger)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.on_danger)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _ev, window, cx| {
+                                                let effects = this.dispatch(
+                                                    ViewerEvent::ConfirmDiscardAndClose,
+                                                    cx,
+                                                );
+                                                if effects.contains(&ViewerEffect::CloseWindow) {
+                                                    window.remove_window();
+                                                }
+                                            }),
+                                        )
+                                        .child(strings.viewer_discard),
+                                ),
+                        ),
                 )
             })
             .child(if is_image {

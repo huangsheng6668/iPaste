@@ -1,27 +1,17 @@
-//! 主面板底部键盘提示栏（36px 定高，无已移除的 `Ctrl+K → Actions` 提示）。
+//! 主面板底部键盘提示栏（36px 定高 Hairline Ledger 物理微键帽，无冗余文本按钮）。
 
-use gpui::{div, prelude::*, px, App, IntoElement, MouseButton, Window};
+use gpui::{div, prelude::*, px, FontWeight, IntoElement};
 
+use crate::format::primary_mod_label;
 use crate::i18n::PrimaryUiStrings;
-use crate::theme::ThemeTokens;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActionBarButton {
-    ToggleLayout,
-    OpenLanSync,
-    OpenUpdates,
-    OpenSettings,
-}
+use crate::theme::{mono_font_family, ThemeTokens};
 
 pub fn render_action_bar(
     strings: PrimaryUiStrings,
+    zh: bool,
     theme: ThemeTokens,
-    on_button: impl Fn(ActionBarButton, &mut Window, &mut App) + Clone + 'static,
 ) -> impl IntoElement {
-    let on_layout = on_button.clone();
-    let on_sync = on_button.clone();
-    let on_updates = on_button.clone();
-    let on_settings = on_button;
+    let copy_key = format!("{}+C", primary_mod_label());
 
     div()
         .w_full()
@@ -33,82 +23,82 @@ pub fn render_action_bar(
         .flex()
         .items_center()
         .justify_between()
-        .text_size(px(11.))
-        .text_color(theme.text_2)
+        .gap(px(8.))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(12.))
                 .child(hint_item("↵", strings.hint_paste, true, theme))
+                .child(hint_item(&copy_key, strings.hint_copy, false, theme))
                 .child(hint_item("Space", strings.hint_preview, false, theme))
-                .child(hint_item("C", strings.hint_copy, false, theme))
                 .child(hint_item("Del", strings.hint_delete, false, theme)),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .child(util_button("Layout", theme, move |w, cx| {
-                    on_layout(ActionBarButton::ToggleLayout, w, cx);
-                }))
-                .child(util_button("Sync", theme, move |w, cx| {
-                    on_sync(ActionBarButton::OpenLanSync, w, cx);
-                }))
-                .child(util_button("Update", theme, move |w, cx| {
-                    on_updates(ActionBarButton::OpenUpdates, w, cx);
-                }))
-                .child(util_button("Settings", theme, move |w, cx| {
-                    on_settings(ActionBarButton::OpenSettings, w, cx);
-                })),
+                .gap(px(10.))
+                .flex_shrink_0()
+                .child(hint_item(
+                    "Tab",
+                    if zh { "切换" } else { "Switch" },
+                    false,
+                    theme,
+                ))
+                .child(hint_item(
+                    "Esc",
+                    if zh { "关闭" } else { "Close" },
+                    false,
+                    theme,
+                )),
         )
 }
 
-fn util_button(
-    label: &'static str,
-    theme: ThemeTokens,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .px(px(6.))
-        .py(px(2.))
-        .rounded(px(4.))
-        .cursor_pointer()
-        .bg(theme.surface_inset)
-        .text_color(theme.text_2)
-        .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
-            on_click(window, cx);
-        })
-        .child(label)
-}
-
-fn hint_item(
-    key: &'static str,
-    label: &'static str,
-    primary: bool,
-    theme: ThemeTokens,
-) -> impl IntoElement {
+fn hint_item(key: &str, label: &str, primary: bool, theme: ThemeTokens) -> impl IntoElement {
     div()
         .flex()
         .items_center()
-        .gap(px(4.))
+        .gap(px(5.))
+        .flex_shrink_0()
         .child(
             div()
+                .h(px(18.))
                 .px(px(5.))
-                .py(px(1.))
-                .rounded(px(3.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(if primary {
+                    theme.border_accent
+                } else {
+                    theme.border_hairline
+                })
                 .bg(if primary {
                     theme.accent_soft
                 } else {
                     theme.surface_inset
                 })
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(mono_font_family())
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(if primary {
                     theme.accent_strong
                 } else {
                     theme.text_2
                 })
-                .child(key),
+                .child(key.to_string()),
         )
-        .child(label)
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(if primary { theme.text_1 } else { theme.text_3 })
+                .font_weight(if primary {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .child(label.to_string()),
+        )
 }

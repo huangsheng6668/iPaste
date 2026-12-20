@@ -8,6 +8,7 @@ use ipaste_gpui::app::{
     open_main_panel_window_with_options, open_settings_window_with_commands,
     open_update_dialog_window, start_preview_context, InitialWindow, LaunchOptions,
 };
+use ipaste_gpui::assets::IpasteAssets;
 use ipaste_gpui::bind_keys;
 
 fn main() {
@@ -37,41 +38,43 @@ fn main() {
         }
     }
 
-    Application::new().run(move |cx: &mut App| {
-        bind_keys(cx);
-        let shutdown_ctx = std::rc::Rc::new(app_ctx);
-        let on_close_ctx = std::rc::Rc::clone(&shutdown_ctx);
-        let on_quit_ctx = std::rc::Rc::clone(&shutdown_ctx);
-        cx.on_window_closed(move |cx| {
-            if cx.windows().is_empty() {
-                on_close_ctx.shutdown();
-                cx.quit();
-            }
-        })
-        .detach();
-        cx.on_app_quit(move |_cx| {
-            let ctx = std::rc::Rc::clone(&on_quit_ctx);
-            async move {
-                ctx.shutdown();
-            }
-        })
-        .detach();
+    Application::new()
+        .with_assets(IpasteAssets)
+        .run(move |cx: &mut App| {
+            bind_keys(cx);
+            let shutdown_ctx = std::rc::Rc::new(app_ctx);
+            let on_close_ctx = std::rc::Rc::clone(&shutdown_ctx);
+            let on_quit_ctx = std::rc::Rc::clone(&shutdown_ctx);
+            cx.on_window_closed(move |cx| {
+                if cx.windows().is_empty() {
+                    on_close_ctx.shutdown();
+                    cx.quit();
+                }
+            })
+            .detach();
+            cx.on_app_quit(move |_cx| {
+                let ctx = std::rc::Rc::clone(&on_quit_ctx);
+                async move {
+                    ctx.shutdown();
+                }
+            })
+            .detach();
 
-        let bench_start = opts.bench_ready_exit.then_some(start_instant);
-        match opts.initial_window {
-            InitialWindow::Main => open_main_panel_window_with_options(
-                cx,
-                Some(commands),
-                opts.popup,
-                opts.frameless,
-                opts.layout_override,
-                bench_start,
-            ),
-            InitialWindow::Settings => open_settings_window_with_commands(cx, Some(commands)),
-            InitialWindow::Viewer => open_clip_viewer_window_for_item(cx, Some(commands), None),
-            InitialWindow::LanSync => open_lan_sync_window(cx),
-            InitialWindow::Update => open_update_dialog_window(cx),
-        }
-        cx.activate(true);
-    });
+            let bench_start = opts.bench_ready_exit.then_some(start_instant);
+            match opts.initial_window {
+                InitialWindow::Main => open_main_panel_window_with_options(
+                    cx,
+                    Some(commands),
+                    opts.popup,
+                    opts.frameless,
+                    opts.layout_override,
+                    bench_start,
+                ),
+                InitialWindow::Settings => open_settings_window_with_commands(cx, Some(commands)),
+                InitialWindow::Viewer => open_clip_viewer_window_for_item(cx, Some(commands), None),
+                InitialWindow::LanSync => open_lan_sync_window(cx),
+                InitialWindow::Update => open_update_dialog_window(cx),
+            }
+            cx.activate(true);
+        });
 }

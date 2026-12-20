@@ -1,8 +1,10 @@
 //! iPaste 原生 GPUI 桌面入口（Foundation 引导层 + Primary UI 状态/视图/窗口）。
 
 pub mod app;
+pub mod assets;
 pub mod bootstrap;
 pub mod events;
+pub mod format;
 pub mod i18n;
 pub mod keyboard;
 pub mod main_panel_state;

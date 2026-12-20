@@ -5,7 +5,7 @@ use ipaste_core::model::AutoSyncMode;
 use ipaste_sync::lan::discovery::NearbyPeerSnapshot;
 use ipaste_sync::lan::service::{LanDeviceView, PendingApproval};
 
-use crate::theme::ThemeMode;
+use crate::theme::{ui_font_family, ThemeMode};
 use crate::views::lan_sync::approval_dialog::render_approval_dialog;
 use crate::views::lan_sync::devices::render_paired_devices;
 use crate::views::lan_sync::nearby::render_nearby_peers;
@@ -93,11 +93,12 @@ impl Render for LanSyncWindow {
 
         div()
             .size_full()
+            .font_family(ui_font_family())
             .bg(theme.bg_app)
-            .p(px(12.))
+            .p(px(16.))
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(12.))
             .child(render_approval_dialog(&self.pending_approvals, theme))
             .child(render_pairing_card(
                 self.running,
