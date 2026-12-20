@@ -12,7 +12,7 @@
 |---|---|---|
 | **A** | 冻结的 v1.12.1（含动作功能） | `main` @ `4919dc5`，需固定 Windows x64 / macOS arm64 / macOS x86_64 发行包并记录 SHA-256（**PENDING**） |
 | **B** | 无动作 Tauri 过渡版 | `gpui-migration`（已完成 Task 1.1 动作退役，`b450ecc` / `2829f57`），隔离构建（**PENDING**） |
-| **C** | 原生 GPUI 版 | 尚未进入 Task 1.2 / Phase 2 构建（**NOT BUILT**） |
+| **C** | 原生 GPUI 版 | `gpui-migration`：Windows x64 Release 候选包已编译并完成静态依赖/PE 审计（`target/release/ipaste-gpui.exe`，`8,307,712` bytes，SHA-256 `723f7aaff050f687c193c22631a9cb1adf516bcbe5d89ac6ce635ae5c8ad75ab`）；macOS x86_64/arm64 构建与三平台 E2E A/B/C 测量仍为 **PENDING** |
 
 > 迁移报告必须分别给出 **A → B** 与 **B → C** 两组对比，避免把移除“动作”功能的开销降低算作渲染框架收益。
 

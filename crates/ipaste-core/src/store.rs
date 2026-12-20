@@ -151,6 +151,24 @@ impl Store {
             )));
         }
 
+        // 若既有数据库文件非空，启动前先校验 16 字节 SQLite 魔数头，损坏时 fail closed 保留现场
+        if let Ok(meta) = fs::metadata(&paths.db_path) {
+            if meta.len() > 0 {
+                use std::io::Read as _;
+                let mut header = [0u8; 16];
+                let mut f = fs::File::open(&paths.db_path)
+                    .map_err(|e| AppError::store(format!("读取数据库文件头失败：{e}")))?;
+                let n = f
+                    .read(&mut header)
+                    .map_err(|e| AppError::store(format!("读取数据库文件头失败：{e}")))?;
+                if n < 16 || &header != b"SQLite format 3\0" {
+                    return Err(AppError::store(
+                        "数据库文件头已损坏（非有效 SQLite 文件），已阻止打开并保留现场",
+                    ));
+                }
+            }
+        }
+
         let anchor = open_wal_connection(&paths.db_path)?;
         let store = Self {
             paths,

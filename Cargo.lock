@@ -4496,6 +4496,7 @@ dependencies = [
  "ipaste-platform",
  "ipaste-sync",
  "ipaste-updater",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "unicode-segmentation",
