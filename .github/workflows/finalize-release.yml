@@ -7,9 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag（例如 iPaste-v1.11.2）"
+        description: "Release tag（例如 iPaste-v1.11.2 或 iPaste-gpui-v1.0.0）"
         required: true
         type: string
+      channel:
+        description: "发布通道（默认 legacy-tauri 兼容旧流程）"
+        required: false
+        type: choice
+        default: legacy-tauri
+        options:
+          - legacy-tauri
+          - native-gpui-preview
+          - native-gpui
 
 jobs:
   finalize:
@@ -26,9 +35,10 @@ jobs:
         with:
           node-version: 22
 
-      - name: Rebuild latest.json and republish
+      - name: Rebuild channel manifest and republish
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_CHANNEL: ${{ inputs.channel || 'legacy-tauri' }}
         run: node scripts/finalize-release.mjs

@@ -10,7 +10,7 @@
 
 | 目标三元组 | 最低系统要求 | 运行时渲染 / 文本栈 | Release 产物审计状态 | 签名 / 公证 |
 |---|---|---|---|---|
-| `x86_64-pc-windows-msvc` | Windows 10 1703 (Build 15063)+（`IDWriteFactory5`、`icuuc.dll`、D3D11 FL10.1） | GPUI `=0.2.2`（Direct3D 11 + DirectComposition + DirectWrite + IMM32） | **已本地 Release 编译并静态审计**：`target/release/ipaste-gpui.exe`，大小 `8,307,712` bytes（7.92 MiB），SHA-256 `723f7aaff050f687c193c22631a9cb1adf516bcbe5d89ac6ce635ae5c8ad75ab` | PENDING（待用户授权使用正式证书/minisign 密钥） |
+| `x86_64-pc-windows-msvc` | Windows 10 1703 (Build 15063)+（`IDWriteFactory5`、`icuuc.dll`、D3D11 FL10.1） | GPUI `=0.2.2`（Direct3D 11 + DirectComposition + DirectWrite + IMM32） | **已本地 Release 编译并静态审计（v1.0.0）**：`target/release/ipaste-gpui.exe`，大小 `9,046,528` bytes（8.63 MiB），SHA-256 `10bee0d3e9b7300a6917d166039853df594b06e1b94b60fb78e378dc83fd0973` | PENDING（待用户授权使用正式证书/minisign 密钥） |
 | `aarch64-apple-darwin` | macOS 10.15.7+（Metal） | GPUI `=0.2.2`（Metal + CoreText/`font-kit`） | **PENDING（无 macOS 主机，待 CI `macos-15` 或真机产出并记录哈希）** | PENDING（Apple Developer ID + 公证） |
 | `x86_64-apple-darwin` | macOS 10.15.7+（Metal） | GPUI `=0.2.2`（Metal + CoreText/`font-kit`） | **PENDING（无 macOS 主机，待真机/CI 产出并记录哈希）** | PENDING（Apple Developer ID + 公证） |
 
