@@ -1,6 +1,6 @@
 [package]
 name = "ipaste-core"
-version = "1.14.0"
+version = "1.14.1"
 description = "UI- and OS-independent core domain, credentials contract, and SQLite Store for iPaste."
 authors = ["iPaste Contributors"]
 license = "Apache-2.0"

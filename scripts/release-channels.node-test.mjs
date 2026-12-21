@@ -269,10 +269,10 @@ test("workspace and dual-track bump-version align at current workspace version a
   }
 });
 
-test("native GPUI v1.14.0 release and preview manifests stay isolated from legacy latest.json", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "ipaste-native-1-14-0-"));
+test("native GPUI release and preview manifests stay isolated from legacy latest.json", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ipaste-native-release-"));
   try {
-    const version = "1.14.0";
+    const version = await readTrackVersion(NATIVE_GPUI_CHANNEL, ".");
     for (const [channel, r2Endpoint] of [
       [NATIVE_GPUI_PREVIEW_CHANNEL, "https://updates.example.invalid/native/preview/manifest.json"],
       [NATIVE_GPUI_CHANNEL, "https://updates.example.invalid/native/latest.json"],
@@ -301,7 +301,7 @@ test("native GPUI v1.14.0 release and preview manifests stay isolated from legac
       const manifest = JSON.parse(
         await readFile(path.join(channelDir, channel.manifestFileName), "utf8"),
       );
-      assert.equal(manifest.version, "1.14.0");
+      assert.equal(manifest.version, version);
       assert.equal(manifest.channel, channel.id);
 
       const dryRunOut = execFileSync(process.execPath, ["scripts/mirror-r2-release.mjs"], {

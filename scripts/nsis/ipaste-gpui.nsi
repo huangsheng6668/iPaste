@@ -10,7 +10,7 @@ RequestExecutionLevel user
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-  !define VERSION "1.14.0"
+  !define VERSION "1.14.1"
 !endif
 !ifndef GPUI_EXE
   !define GPUI_EXE "target\x86_64-pc-windows-msvc\release\ipaste-gpui.exe"

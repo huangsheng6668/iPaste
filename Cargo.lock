@@ -4429,7 +4429,7 @@ dependencies = [
 
 [[package]]
 name = "ipaste"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -4471,7 +4471,7 @@ dependencies = [
 
 [[package]]
 name = "ipaste-core"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4488,7 +4488,7 @@ dependencies = [
 
 [[package]]
 name = "ipaste-gpui"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "flate2",
  "gpui",
@@ -4508,7 +4508,7 @@ dependencies = [
 
 [[package]]
 name = "ipaste-ocr"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "base64 0.22.1",
  "image 0.25.10",
@@ -4523,7 +4523,7 @@ dependencies = [
 
 [[package]]
 name = "ipaste-platform"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "arboard",
  "dirs 7.0.0",
@@ -4543,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "ipaste-sync"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "chrono",
  "ipaste-core",
@@ -4557,7 +4557,7 @@ dependencies = [
 
 [[package]]
 name = "ipaste-updater"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
