@@ -20,18 +20,20 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::credentials::{CredentialSlot, CredentialStore, LEGACY_OPENAI_OCR_PROFILE_ID};
 use crate::error::AppError;
 use crate::model::{
-    AppSettings, AutoSyncMode, CapturedClipboardItem, Category, CategoryHitGroup, CategoryItem,
-    ClipItem, ClipPage, CloudOcrPromptMessage, CloudOcrSettings, CloudSettings, CollectionKind,
-    CoreSnapshot, Language, OcrEngine, OcrMode, OpenaiOcrProfile, PairedDevice, PanelLayout,
-    PanelOpenBehavior, SearchResult, SettingsPatch,
+    default_openai_ocr_prompts, AppSettings, AutoSyncMode, CapturedClipboardItem, Category,
+    CategoryHitGroup, CategoryItem, ClipItem, ClipPage, CloudOcrPromptMessage, CloudOcrSettings,
+    CloudSettings, CollectionKind, CoreSnapshot, Language, OcrEngine, OcrMode, OpenaiOcrProfile,
+    PairedDevice, PanelLayout, PanelOpenBehavior, SearchResult, SettingsPatch,
 };
 use crate::util::{
     clean_append_copy_timeout_minutes, clean_category_name, clean_clip_type_filter,
     clean_display_name, clean_language, clean_ocr_engine, clean_ocr_language_preference,
-    clean_ocr_mode, clean_panel_layout, clean_panel_open_behavior, clean_retention_days,
-    clean_shortcut_portable, clean_theme_preference, hash_text, is_local_noauth_endpoint, new_id,
-    now, preview, safe_filename, CLIP_PAGE_SIZE, DEFAULT_APPEND_COPY_TIMEOUT_MINUTES,
-    DEFAULT_OCR_SHORTCUT, DEFAULT_RETENTION_DAYS, DEFAULT_SHORTCUT, MASKED_SECRET_SENTINEL,
+    clean_ocr_mode, clean_openai_base_url, clean_openai_model, clean_panel_layout,
+    clean_panel_open_behavior, clean_retention_days, clean_shortcut_portable,
+    clean_theme_preference, hash_text, is_local_noauth_endpoint, new_id, now, preview,
+    resolve_secret_input, safe_filename, ResolvedSecret, CLIP_PAGE_SIZE,
+    DEFAULT_APPEND_COPY_TIMEOUT_MINUTES, DEFAULT_OCR_SHORTCUT, DEFAULT_RETENTION_DAYS,
+    DEFAULT_SHORTCUT, MASKED_SECRET_SENTINEL,
 };
 
 /// 显式数据库与图片目录路径（由 `ipaste-platform` 解析后传入，core 不猜路径）。
@@ -490,7 +492,8 @@ impl Store {
         }
 
         let active_id = self
-            .setting_value_with_conn(conn, "openai_ocr_active_profile_id")?
+            .setting_value_with_conn(conn, "openai_ocr_active_profile")?
+            .or(self.setting_value_with_conn(conn, "openai_ocr_active_profile_id")?)
             .filter(|id| profiles.iter().any(|p| p.id == *id))
             .or_else(|| profiles.first().map(|p| p.id.clone()))
             .unwrap_or_default();
@@ -506,10 +509,12 @@ impl Store {
         });
 
         let custom_prompts: Vec<CloudOcrPromptMessage> = self
-            .setting_value_with_conn(conn, "cloud_ocr_custom_prompts")?
+            .setting_value_with_conn(conn, "openai_ocr_prompts")?
+            .or(self.setting_value_with_conn(conn, "cloud_ocr_custom_prompts")?)
             .as_deref()
-            .and_then(|raw| serde_json::from_str(raw).ok())
-            .unwrap_or_default();
+            .and_then(|raw| serde_json::from_str::<Vec<CloudOcrPromptMessage>>(raw).ok())
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(default_openai_ocr_prompts);
 
         Ok(CloudOcrSettings {
             openai_base_url,
@@ -578,6 +583,245 @@ impl Store {
         let cleaned = clean_shortcut_portable(shortcut).map_err(AppError::invalid_input)?;
         let conn = self.connect()?;
         self.upsert_setting_with_conn(&conn, "ocr_shortcut", &cleaned)?;
+        self.settings_masked_with_conn(&conn)
+    }
+
+    pub fn update_ocr_language_preference(&self, raw_lang: &str) -> Result<String, AppError> {
+        let cleaned = clean_ocr_language_preference(raw_lang).map_err(AppError::invalid_input)?;
+        let conn = self.connect()?;
+        self.upsert_setting_with_conn(&conn, "ocr_language_preference", &cleaned)?;
+        Ok(cleaned)
+    }
+
+    fn write_openai_ocr_profiles_with_conn(
+        &self,
+        conn: &Connection,
+        profiles: &[OpenaiOcrProfile],
+        active_profile_id: &str,
+    ) -> Result<(), AppError> {
+        let mut stored = profiles.to_vec();
+        for profile in &mut stored {
+            profile.api_key.clear();
+        }
+        let profiles_json = serde_json::to_string(&stored)
+            .map_err(|e| AppError::store(format!("序列化 OCR 端点失败：{e}")))?;
+        let active = profiles.iter().find(|p| p.id == active_profile_id);
+        for (key, value) in [
+            ("openai_ocr_profiles", profiles_json),
+            ("openai_ocr_active_profile", active_profile_id.to_string()),
+            (
+                "openai_ocr_active_profile_id",
+                active_profile_id.to_string(),
+            ),
+            (
+                "openai_ocr_base_url",
+                active.map(|p| p.base_url.clone()).unwrap_or_default(),
+            ),
+            (
+                "openai_ocr_model",
+                active.map(|p| p.model.clone()).unwrap_or_default(),
+            ),
+            ("openai_api_key", String::new()),
+        ] {
+            self.upsert_setting_with_conn(conn, key, &value)?;
+        }
+        Ok(())
+    }
+
+    fn save_openai_ocr_prompts_with_conn(
+        &self,
+        conn: &Connection,
+        prompts: Option<Vec<CloudOcrPromptMessage>>,
+    ) -> Result<(), AppError> {
+        let Some(list) = prompts else {
+            return Ok(());
+        };
+        let filtered: Vec<CloudOcrPromptMessage> = list
+            .into_iter()
+            .filter_map(|m| {
+                let content = m.content.trim().to_string();
+                if content.is_empty() {
+                    return None;
+                }
+                let role = if m.role.trim().eq_ignore_ascii_case("system") {
+                    "system".to_string()
+                } else {
+                    "user".to_string()
+                };
+                Some(CloudOcrPromptMessage { role, content })
+            })
+            .collect();
+        let effective = if filtered.is_empty() {
+            default_openai_ocr_prompts()
+        } else {
+            filtered
+        };
+        let prompts_json = serde_json::to_string(&effective)
+            .map_err(|e| AppError::store(format!("序列化 OCR Prompt 失败：{e}")))?;
+        self.upsert_setting_with_conn(conn, "openai_ocr_prompts", &prompts_json)?;
+        self.upsert_setting_with_conn(conn, "cloud_ocr_custom_prompts", &prompts_json)?;
+        Ok(())
+    }
+
+    /// 单独保存所有 OpenAI 兼容 OCR 端点共用的 Prompt 消息列表，返回脱敏设置。
+    pub fn save_openai_ocr_prompts(
+        &self,
+        prompts: Vec<CloudOcrPromptMessage>,
+    ) -> Result<AppSettings, AppError> {
+        let conn = self.connect()?;
+        self.save_openai_ocr_prompts_with_conn(&conn, Some(prompts))?;
+        self.settings_masked_with_conn(&conn)
+    }
+
+    /// 新增或更新一个 OpenAI 兼容 OCR 接口（明文 API Key 仅写入系统凭据库，返回脱敏设置）。
+    pub fn save_openai_ocr_profile(
+        &self,
+        profile: OpenaiOcrProfile,
+        prompts: Option<Vec<CloudOcrPromptMessage>>,
+    ) -> Result<AppSettings, AppError> {
+        let base_url = clean_openai_base_url(profile.base_url).map_err(AppError::invalid_input)?;
+        let model = clean_openai_model(profile.model).map_err(AppError::invalid_input)?;
+        let raw_api_key = profile.api_key.trim().to_string();
+        let requested_id = profile.id.trim().to_string();
+
+        let conn = self.connect()?;
+        let mut current = self.cloud_ocr_settings_unmasked_private(&conn)?;
+        let mut profiles = current.openai_profiles;
+        let mut active_id = current.active_openai_profile_id;
+
+        let profile_id = if requested_id.is_empty() {
+            new_id()
+        } else {
+            if !profiles.iter().any(|p| p.id == requested_id) {
+                return Err(AppError::not_found("接口配置不存在，请刷新后重试"));
+            }
+            requested_id.clone()
+        };
+
+        let slot = CredentialSlot::OpenAiOcrProfileKey {
+            profile_id: profile_id.clone(),
+        };
+        let resolved_key = match resolve_secret_input(&raw_api_key) {
+            ResolvedSecret::KeepExisting => {
+                if requested_id.is_empty() {
+                    String::new()
+                } else {
+                    self.credentials
+                        .read_api_key(&slot)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                }
+            }
+            ResolvedSecret::Clear => String::new(),
+            ResolvedSecret::Replace(val) => val.to_string(),
+        };
+
+        let name_trimmed = profile.name.trim();
+        let cleaned = OpenaiOcrProfile {
+            id: profile_id.clone(),
+            name: if name_trimmed.is_empty() {
+                model.clone()
+            } else {
+                name_trimmed.to_string()
+            },
+            base_url,
+            model,
+            has_api_key: !resolved_key.is_empty(),
+            api_key: String::new(),
+        };
+
+        if let Some(existing) = profiles.iter_mut().find(|p| p.id == profile_id) {
+            *existing = cleaned;
+        } else {
+            profiles.push(cleaned);
+        }
+        if active_id.is_empty() {
+            active_id = profile_id.clone();
+        }
+
+        if resolved_key.is_empty() {
+            self.credentials.delete_credential(&slot)?;
+        } else {
+            self.credentials.write_api_key(&slot, &resolved_key)?;
+        }
+
+        self.save_openai_ocr_prompts_with_conn(&conn, prompts)?;
+        self.write_openai_ocr_profiles_with_conn(&conn, &profiles, &active_id)?;
+        current.openai_profiles = profiles;
+        let _ = current;
+        self.settings_masked_with_conn(&conn)
+    }
+
+    pub fn set_openai_ocr_active_profile(
+        &self,
+        profile_id: String,
+    ) -> Result<AppSettings, AppError> {
+        let conn = self.connect()?;
+        let current = self.cloud_ocr_settings_unmasked_private(&conn)?;
+        if !current.openai_profiles.iter().any(|p| p.id == profile_id) {
+            return Err(AppError::not_found("接口配置不存在，请刷新后重试"));
+        }
+        self.write_openai_ocr_profiles_with_conn(&conn, &current.openai_profiles, &profile_id)?;
+        self.settings_masked_with_conn(&conn)
+    }
+
+    pub fn delete_openai_ocr_profile(&self, profile_id: String) -> Result<AppSettings, AppError> {
+        let conn = self.connect()?;
+        let mut profiles = self
+            .cloud_ocr_settings_unmasked_private(&conn)?
+            .openai_profiles;
+        let Some(idx) = profiles.iter().position(|p| p.id == profile_id) else {
+            return self.settings_masked_with_conn(&conn);
+        };
+        profiles.remove(idx);
+        let stored_active = self
+            .setting_value_with_conn(&conn, "openai_ocr_active_profile")?
+            .or(self.setting_value_with_conn(&conn, "openai_ocr_active_profile_id")?)
+            .unwrap_or_default();
+        let active_id = if profiles.iter().any(|p| p.id == stored_active) {
+            stored_active
+        } else {
+            profiles.first().map(|p| p.id.clone()).unwrap_or_default()
+        };
+
+        self.credentials
+            .delete_credential(&CredentialSlot::OpenAiOcrProfileKey { profile_id })?;
+        self.write_openai_ocr_profiles_with_conn(&conn, &profiles, &active_id)?;
+        self.settings_masked_with_conn(&conn)
+    }
+
+    pub fn clear_openai_ocr_config(&self) -> Result<AppSettings, AppError> {
+        let conn = self.connect()?;
+        let profiles = self
+            .cloud_ocr_settings_unmasked_private(&conn)?
+            .openai_profiles;
+        for profile in profiles {
+            let _ = self
+                .credentials
+                .delete_credential(&CredentialSlot::OpenAiOcrProfileKey {
+                    profile_id: profile.id,
+                });
+        }
+        let _ = self
+            .credentials
+            .delete_credential(&CredentialSlot::OpenAiOcrProfileKey {
+                profile_id: LEGACY_OPENAI_OCR_PROFILE_ID.to_string(),
+            });
+        conn.execute(
+            "DELETE FROM settings WHERE key IN (
+                'openai_ocr_profiles',
+                'openai_ocr_active_profile',
+                'openai_ocr_active_profile_id',
+                'openai_ocr_base_url',
+                'openai_ocr_model',
+                'openai_api_key',
+                'openai_ocr_prompts',
+                'cloud_ocr_custom_prompts'
+            )",
+            [],
+        )
+        .map_err(|e| AppError::store(e.to_string()))?;
         self.settings_masked_with_conn(&conn)
     }
 
@@ -847,6 +1091,40 @@ impl Store {
         conn.execute("DELETE FROM clips WHERE id = ?1", params![id])
             .map_err(|e| AppError::store(e.to_string()))?;
         // 仅当分类快照也无引用时才清理图片文件，确保删除历史不令分类快照失效。
+        if clip_type == "image" && !image_hash_referenced(&conn, &hash)? {
+            let file = self
+                .paths
+                .image_dir
+                .join(format!("{}.png", safe_filename(&hash)));
+            let _ = fs::remove_file(file);
+        }
+        Ok(true)
+    }
+
+    /// 删除指定分类中的已保存快照（并记录同步墓碑，仅当历史与其他分类均无引用时清理图片）。
+    pub fn delete_category_item(&self, id: &str) -> Result<bool, AppError> {
+        let conn = self.connect()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT clip_type, content_hash FROM category_items WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| AppError::store(e.to_string()))?;
+        let Some((clip_type, hash)) = row else {
+            return Ok(false);
+        };
+        conn.execute("DELETE FROM category_items WHERE id = ?1", params![id])
+            .map_err(|e| AppError::store(e.to_string()))?;
+        let ts = now();
+        conn.execute(
+            "INSERT INTO sync_tombstones (entity, entity_id, created_at)
+             VALUES ('category_item', ?1, ?2)
+             ON CONFLICT(entity, entity_id) DO UPDATE SET created_at = excluded.created_at",
+            params![id, ts],
+        )
+        .map_err(|e| AppError::store(e.to_string()))?;
         if clip_type == "image" && !image_hash_referenced(&conn, &hash)? {
             let file = self
                 .paths
@@ -1184,7 +1462,7 @@ impl Store {
                        AND (?3 = 'all'
                         OR (?3 = 'image' AND clip_type = 'image')
                         OR (?3 = 'text' AND clip_type != 'image'))
-                     ORDER BY last_captured_at DESC LIMIT ?4 OFFSET ?5",
+                     ORDER BY last_captured_at DESC, id DESC LIMIT ?4 OFFSET ?5",
                 )
                 .map_err(|e| AppError::store(e.to_string()))?;
             if let Ok(rows) = stmt.query_map(
@@ -1220,7 +1498,7 @@ impl Store {
                    AND (?5 = 'all'
                     OR (?5 = 'image' AND clip_type = 'image')
                     OR (?5 = 'text' AND clip_type != 'image'))
-                 ORDER BY last_captured_at DESC LIMIT ?1 OFFSET ?2",
+                 ORDER BY last_captured_at DESC, id DESC LIMIT ?1 OFFSET ?2",
             )
             .map_err(|e| AppError::store(e.to_string()))?;
 
@@ -1572,5 +1850,347 @@ mod authorizer_tests {
             "Store::open 不得向 automations/automation_runs 发出任何 SQL：{:?}",
             *touched.lock().unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod settings_and_category_tests {
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::credentials::InMemoryCredentialStore;
+    use crate::util::hash_text;
+
+    fn open_temp_store() -> (TempDir, Store, Arc<InMemoryCredentialStore>) {
+        let dir = TempDir::new().unwrap();
+        let creds = Arc::new(InMemoryCredentialStore::new());
+        let paths = StorePaths::new(
+            dir.path().join("ipaste.sqlite3"),
+            dir.path().join("clip-images"),
+        );
+        let creds_dyn: Arc<dyn CredentialStore> = Arc::clone(&creds) as Arc<dyn CredentialStore>;
+        let store = Store::open(paths, creds_dyn).unwrap();
+        (dir, store, creds)
+    }
+
+    #[test]
+    fn delete_category_item_removes_row_and_writes_tombstone() {
+        let (_dir, store, _creds) = open_temp_store();
+        let body = "saved snippet body";
+        let (clip, _, _) = store
+            .insert_captured_item(CapturedClipboardItem {
+                clip_type: "text".into(),
+                content_hash: hash_text(body),
+                preview_text: body.into(),
+                text: body.into(),
+                image_bytes: None,
+                display_name: None,
+            })
+            .unwrap();
+        let cat = store
+            .create_category("常用".into(), "#0F766E".into())
+            .unwrap();
+        let saved = store.save_clip_to_category(&clip.id, &cat.id).unwrap();
+
+        assert!(store.delete_category_item(&saved.id).unwrap());
+        assert!(!store.delete_category_item(&saved.id).unwrap());
+        assert!(store.list_category_items(&cat.id).unwrap().is_empty());
+
+        let conn = store.connect().unwrap();
+        let tombstone_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_tombstones WHERE entity = 'category_item' AND entity_id = ?1",
+                params![saved.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tombstone_count, 1);
+    }
+
+    #[test]
+    fn custom_retention_days_and_append_copy_timeout_persist() {
+        let (_dir, store, _creds) = open_temp_store();
+        let updated = store
+            .apply_settings_patch(SettingsPatch {
+                retention_days: Some(14),
+                append_copy_timeout_minutes: Some(45),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated.retention_days, 14);
+        assert_eq!(updated.append_copy_timeout_minutes, 45);
+
+        let reloaded = store.settings().unwrap();
+        assert_eq!(reloaded.retention_days, 14);
+        assert_eq!(reloaded.append_copy_timeout_minutes, 45);
+
+        assert!(store
+            .apply_settings_patch(SettingsPatch {
+                retention_days: Some(0),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(store
+            .apply_settings_patch(SettingsPatch {
+                retention_days: Some(3651),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(store
+            .apply_settings_patch(SettingsPatch {
+                append_copy_timeout_minutes: Some(1441),
+                ..Default::default()
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn legacy_openai_ocr_profiles_and_crud_preserve_masking() {
+        let (_dir, store, creds) = open_temp_store();
+        let conn = store.connect().unwrap();
+        let legacy_profiles = serde_json::json!([
+            {
+                "id": "legacy-p1",
+                "name": "Legacy Endpoint",
+                "baseUrl": "https://legacy.example.invalid/v1",
+                "model": "gpt-4o-mini"
+            }
+        ])
+        .to_string();
+        let legacy_prompts = serde_json::json!([
+            { "role": "system", "content": "sys" },
+            { "role": "user", "content": "Extract {recognition_language}" }
+        ])
+        .to_string();
+        store
+            .upsert_setting_with_conn(&conn, "openai_ocr_profiles", &legacy_profiles)
+            .unwrap();
+        store
+            .upsert_setting_with_conn(&conn, "openai_ocr_active_profile", "legacy-p1")
+            .unwrap();
+        store
+            .upsert_setting_with_conn(&conn, "openai_ocr_prompts", &legacy_prompts)
+            .unwrap();
+        creds
+            .write_api_key(
+                &CredentialSlot::OpenAiOcrProfileKey {
+                    profile_id: "legacy-p1".into(),
+                },
+                "sk-legacy-secret",
+            )
+            .unwrap();
+
+        let loaded = store.settings().unwrap();
+        assert_eq!(loaded.cloud_ocr.openai_profiles.len(), 1);
+        assert_eq!(loaded.cloud_ocr.active_openai_profile_id, "legacy-p1");
+        assert_eq!(
+            loaded.cloud_ocr.openai_profiles[0].api_key,
+            MASKED_SECRET_SENTINEL
+        );
+        assert!(loaded.cloud_ocr.openai_profiles[0].has_api_key);
+        assert_eq!(loaded.cloud_ocr.custom_prompts.len(), 2);
+
+        // 新增含密钥配置：返回设置绝不泄露明文密钥
+        let added = store
+            .save_openai_ocr_profile(
+                OpenaiOcrProfile {
+                    id: String::new(),
+                    name: "New Profile".into(),
+                    base_url: "https://new.example.invalid/v1/".into(),
+                    model: "vision-model".into(),
+                    api_key: "sk-new-plain-123".into(),
+                    has_api_key: false,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(added.cloud_ocr.openai_profiles.len(), 2);
+        let new_id = added.cloud_ocr.openai_profiles[1].id.clone();
+        assert_eq!(
+            added.cloud_ocr.openai_profiles[1].base_url,
+            "https://new.example.invalid/v1"
+        );
+        assert_eq!(
+            added.cloud_ocr.openai_profiles[1].api_key,
+            MASKED_SECRET_SENTINEL
+        );
+        assert!(added.cloud_ocr.openai_profiles[1].has_api_key);
+        assert_eq!(
+            creds
+                .read_api_key(&CredentialSlot::OpenAiOcrProfileKey {
+                    profile_id: new_id.clone()
+                })
+                .unwrap()
+                .as_deref(),
+            Some("sk-new-plain-123")
+        );
+
+        // 编辑时传脱敏哨兵应保留原密钥
+        let kept = store
+            .save_openai_ocr_profile(
+                OpenaiOcrProfile {
+                    id: new_id.clone(),
+                    name: "New Profile Renamed".into(),
+                    base_url: "https://new.example.invalid/v1".into(),
+                    model: "vision-model".into(),
+                    api_key: MASKED_SECRET_SENTINEL.into(),
+                    has_api_key: true,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            kept.cloud_ocr.openai_profiles[1].name,
+            "New Profile Renamed"
+        );
+        assert_eq!(
+            creds
+                .read_api_key(&CredentialSlot::OpenAiOcrProfileKey {
+                    profile_id: new_id.clone()
+                })
+                .unwrap()
+                .as_deref(),
+            Some("sk-new-plain-123")
+        );
+
+        // 编辑时替换新密钥
+        let replaced = store
+            .save_openai_ocr_profile(
+                OpenaiOcrProfile {
+                    id: new_id.clone(),
+                    name: "New Profile Renamed".into(),
+                    base_url: "https://new.example.invalid/v1".into(),
+                    model: "vision-model".into(),
+                    api_key: "sk-replaced-456".into(),
+                    has_api_key: true,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            replaced.cloud_ocr.openai_profiles[1].api_key,
+            MASKED_SECRET_SENTINEL
+        );
+        assert_eq!(
+            creds
+                .read_api_key(&CredentialSlot::OpenAiOcrProfileKey {
+                    profile_id: new_id.clone()
+                })
+                .unwrap()
+                .as_deref(),
+            Some("sk-replaced-456")
+        );
+
+        // 切换主接口与删除配置
+        let activated = store.set_openai_ocr_active_profile(new_id.clone()).unwrap();
+        assert_eq!(activated.cloud_ocr.active_openai_profile_id, new_id);
+
+        let after_del = store.delete_openai_ocr_profile(new_id.clone()).unwrap();
+        assert_eq!(after_del.cloud_ocr.openai_profiles.len(), 1);
+        assert_eq!(after_del.cloud_ocr.active_openai_profile_id, "legacy-p1");
+        assert!(creds
+            .read_api_key(&CredentialSlot::OpenAiOcrProfileKey { profile_id: new_id })
+            .unwrap()
+            .is_none());
+
+        // 清空全部配置与密钥槽位
+        let cleared = store.clear_openai_ocr_config().unwrap();
+        assert!(cleared.cloud_ocr.openai_profiles.is_empty());
+        assert!(!cleared.cloud_ocr.configured);
+        assert!(creds
+            .read_api_key(&CredentialSlot::OpenAiOcrProfileKey {
+                profile_id: "legacy-p1".into()
+            })
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn save_openai_ocr_prompts_persists_multiline_and_normalizes_role() {
+        let (_dir, store, _creds) = open_temp_store();
+
+        let saved = store
+            .save_openai_ocr_prompts(vec![
+                CloudOcrPromptMessage {
+                    role: " SYSTEM ".into(),
+                    content: "Line 1: Extract strictly.\nLine 2: Keep line breaks.".into(),
+                },
+                CloudOcrPromptMessage {
+                    role: "assistant".into(),
+                    content: "  Language: {recognition_language}\nOutput plain text.  ".into(),
+                },
+                CloudOcrPromptMessage {
+                    role: "user".into(),
+                    content: "   \n  ".into(),
+                },
+            ])
+            .unwrap();
+
+        assert_eq!(saved.cloud_ocr.custom_prompts.len(), 2);
+        assert_eq!(saved.cloud_ocr.custom_prompts[0].role, "system");
+        assert_eq!(
+            saved.cloud_ocr.custom_prompts[0].content,
+            "Line 1: Extract strictly.\nLine 2: Keep line breaks."
+        );
+        assert_eq!(saved.cloud_ocr.custom_prompts[1].role, "user");
+        assert_eq!(
+            saved.cloud_ocr.custom_prompts[1].content,
+            "Language: {recognition_language}\nOutput plain text."
+        );
+
+        let reloaded = store.settings().unwrap();
+        assert_eq!(
+            reloaded.cloud_ocr.custom_prompts,
+            saved.cloud_ocr.custom_prompts
+        );
+    }
+
+    #[test]
+    fn list_clips_page_same_second_timestamps_is_deterministic_without_duplicates() {
+        let (_dir, store, _creds) = open_temp_store();
+        for i in 0..50 {
+            let text = format!("same-second-clip-{i:02}");
+            store
+                .insert_captured_item(CapturedClipboardItem {
+                    clip_type: "text".into(),
+                    content_hash: hash_text(&text),
+                    preview_text: text.clone(),
+                    text,
+                    image_bytes: None,
+                    display_name: None,
+                })
+                .unwrap();
+        }
+        // 强制全部 50 条处于同一秒，验证 id DESC 决胜键下跨页无重复与漏项
+        store
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE clips SET last_captured_at = '2026-12-20T00:00:00Z'",
+                [],
+            )
+            .unwrap();
+
+        let p1 = store.list_clips_page(0, 20, "", "all").unwrap();
+        let p2 = store.list_clips_page(20, 20, "", "all").unwrap();
+        let p3 = store.list_clips_page(40, 20, "", "all").unwrap();
+
+        assert_eq!(p1.clips.len(), 20);
+        assert!(p1.has_more);
+        assert_eq!(p2.clips.len(), 20);
+        assert!(p2.has_more);
+        assert_eq!(p3.clips.len(), 10);
+        assert!(!p3.has_more);
+
+        let ids: std::collections::HashSet<String> = p1
+            .clips
+            .into_iter()
+            .chain(p2.clips)
+            .chain(p3.clips)
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids.len(), 50);
     }
 }

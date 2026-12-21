@@ -576,3 +576,950 @@ fn redesigned_main_panel_renders_color_link_code_in_light_and_dark_themes(cx: &m
         Some("c-code".to_string())
     );
 }
+
+fn wait_for_condition(
+    vcx: &mut gpui::VisualTestContext,
+    mut pred: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        vcx.run_until_parked();
+        if pred(vcx) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for background worker to deliver GPUI state update"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[gpui::test]
+fn backspace_on_empty_search_and_category_item_deletes_selected_clip(cx: &mut TestAppContext) {
+    cx.update(ipaste_gpui::bind_keys);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_ctx =
+        ipaste_gpui::app::start_preview_context(dir.path().to_path_buf()).expect("preview ctx");
+    let commands = app_ctx.commands();
+    assert_eq!(commands.seed_demo_if_empty().recv().expect("seed demo"), 8);
+
+    let (view, vcx) =
+        cx.add_window_view(|window, cx| MainPanelWindow::new(Some(commands.clone()), window, cx));
+    wait_for_condition(vcx, |vcx| {
+        vcx.read(|app| view.read(app).state.page.clips.len() == 8)
+    });
+
+    let first_id = vcx
+        .read(|app| view.read(app).state.selected_id.clone())
+        .expect("initial selection");
+    // 在空搜索框聚焦时发送真实 Backspace 按键，验证 BackspaceOnEmpty → 删除历史记录整条链路
+    vcx.simulate_keystrokes("backspace");
+    wait_for_condition(vcx, |vcx| {
+        vcx.read(|app| view.read(app).state.visible_ids())
+            .iter()
+            .all(|id| id != &first_id)
+    });
+    assert_eq!(
+        commands
+            .snapshot()
+            .recv()
+            .expect("snapshot")
+            .page
+            .total_count,
+        7
+    );
+
+    // 切换到第 1 个分类并删除当前选中快照
+    let first_cat_id = vcx.read(|app| view.read(app).state.categories[0].id.clone());
+    vcx.update(|window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.dispatch_and_run(
+                PanelEvent::Command(ipaste_gpui::keyboard::PanelCommand::SelectCategoryIndex {
+                    index: 1,
+                }),
+                window,
+                cx,
+            );
+        });
+    });
+    wait_for_condition(vcx, |vcx| {
+        vcx.read(|app| {
+            !view.read(app).state.loading && !view.read(app).state.category_items.is_empty()
+        })
+    });
+    let cat_item_id = vcx
+        .read(|app| view.read(app).state.selected_id.clone())
+        .expect("category item selection");
+    vcx.update(|window, cx| {
+        view.update(cx, |panel, cx| {
+            panel.dispatch_and_run(
+                PanelEvent::Command(ipaste_gpui::keyboard::PanelCommand::Delete),
+                window,
+                cx,
+            );
+        });
+    });
+    wait_for_condition(vcx, |vcx| {
+        vcx.read(|app| view.read(app).state.visible_ids())
+            .iter()
+            .all(|id| id != &cat_item_id)
+    });
+    assert!(commands
+        .list_category_items(first_cat_id)
+        .recv()
+        .expect("list category items")
+        .is_empty());
+
+    app_ctx.shutdown();
+}
+
+#[gpui::test]
+fn settings_window_persists_data_ocr_shortcuts_and_refreshes_permissions(cx: &mut TestAppContext) {
+    use gpui::{KeyDownEvent, Keystroke, Modifiers};
+    use ipaste_core::model::{OcrEngine, OcrMode};
+    use ipaste_core::util::MASKED_SECRET_SENTINEL;
+    use ipaste_gpui::views::settings::data::DataAction;
+    use ipaste_gpui::views::settings::ocr::OcrAction;
+    use ipaste_gpui::views::settings::permissions::PermissionsAction;
+    use ipaste_gpui::views::settings::shortcuts::{ShortcutTarget, ShortcutsAction};
+    use ipaste_platform::permissions::PermissionKind;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_ctx =
+        ipaste_gpui::app::start_preview_context(dir.path().to_path_buf()).expect("preview ctx");
+    let commands = app_ctx.commands();
+
+    let (settings, scx) = cx.add_window_view(SettingsWindow::new);
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.set_runtime_handles(Some(commands.clone()), None);
+            win.start_runtime_bootstrap(window, cx);
+        });
+    });
+    wait_for_condition(scx, |scx| {
+        scx.read(|app| settings.read(app).bootstrap_loaded)
+    });
+
+    // 数据与保留：自定义天数与追加复制超时持久化，非法值被拒绝
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.retention_input
+                .update(cx, |inp, cx| inp.set_text("14", cx));
+            win.handle_data_action(DataAction::ApplyCustomRetention, window, cx);
+            win.timeout_input
+                .update(cx, |inp, cx| inp.set_text("45", cx));
+            win.handle_data_action(DataAction::ApplyCustomTimeout, window, cx);
+        });
+    });
+    wait_for_condition(scx, |scx| {
+        let ui_ready = scx.read(|app| {
+            let win = settings.read(app);
+            win.settings.retention_days == 14
+                && win.settings.append_copy_timeout_minutes == 45
+                && matches!(win.data_feedback, Some((true, _)))
+        });
+        let db = commands.snapshot().recv().expect("snap").settings;
+        ui_ready && db.retention_days == 14 && db.append_copy_timeout_minutes == 45
+    });
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.data_feedback = None;
+            win.retention_input
+                .update(cx, |inp, cx| inp.set_text("0", cx));
+            win.handle_data_action(DataAction::ApplyCustomRetention, window, cx);
+        });
+    });
+    scx.run_until_parked();
+    assert!(matches!(
+        scx.read(|app| settings.read(app).data_feedback.clone()),
+        Some((false, _))
+    ));
+    assert_eq!(
+        commands
+            .snapshot()
+            .recv()
+            .expect("snap")
+            .settings
+            .retention_days,
+        14
+    );
+
+    // OCR 识别：引擎/精度/语言与 OpenAI 端点保存，返回值和输入框保持脱敏
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.handle_ocr_action(OcrAction::SetEngine(OcrEngine::Openai), window, cx);
+            win.handle_ocr_action(OcrAction::SetMode(OcrMode::Best), window, cx);
+            win.handle_ocr_action(OcrAction::SetLanguage("ja".into()), window, cx);
+            win.ocr_name_input
+                .update(cx, |inp, cx| inp.set_text("Lab", cx));
+            win.ocr_base_url_input.update(cx, |inp, cx| {
+                inp.set_text("https://api.example.invalid/v1", cx)
+            });
+            win.ocr_model_input
+                .update(cx, |inp, cx| inp.set_text("gpt-4o-mini", cx));
+            win.ocr_api_key_input
+                .update(cx, |inp, cx| inp.set_text("sk-test-secret-999", cx));
+            win.handle_ocr_action(OcrAction::SaveProfile, window, cx);
+        });
+    });
+    wait_for_condition(scx, |scx| {
+        let ui_ready = scx.read(|app| {
+            let win = settings.read(app);
+            win.settings.ocr_engine == OcrEngine::Openai
+                && win.settings.ocr_mode == OcrMode::Best
+                && win.ocr_language == "ja"
+                && win.settings.cloud_ocr.openai_profiles.len() == 1
+                && matches!(win.ocr_feedback, Some((true, _)))
+        });
+        let snap = commands.snapshot().recv().expect("snap");
+        ui_ready
+            && snap.settings.cloud_ocr.openai_profiles.len() == 1
+            && snap.ocr_language_preference.as_deref() == Some("ja")
+    });
+    let snap = commands.snapshot().recv().expect("snap");
+    assert_eq!(snap.settings.ocr_engine, OcrEngine::Openai);
+    assert_eq!(snap.settings.ocr_mode, OcrMode::Best);
+    assert_eq!(snap.ocr_language_preference.as_deref(), Some("ja"));
+    assert_eq!(
+        snap.settings.cloud_ocr.openai_profiles[0].api_key,
+        MASKED_SECRET_SENTINEL
+    );
+    assert!(snap.settings.cloud_ocr.openai_profiles[0].has_api_key);
+    assert_eq!(
+        scx.read(|app| {
+            settings
+                .read(app)
+                .ocr_api_key_input
+                .read(app)
+                .text()
+                .to_string()
+        }),
+        MASKED_SECRET_SENTINEL
+    );
+
+    // 模拟单击 API Key 输入框后直接保存：仅全选哨兵不清空，原密钥必须保留
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.ocr_feedback = None;
+            win.ocr_api_key_input
+                .update(cx, |inp, cx| inp.focus_from_container(window, cx));
+            win.handle_ocr_action(OcrAction::SaveProfile, window, cx);
+        });
+    });
+    wait_for_condition(scx, |scx| {
+        scx.read(|app| matches!(settings.read(app).ocr_feedback, Some((true, _))))
+    });
+    let snap_after = commands.snapshot().recv().expect("snap after refocus save");
+    assert!(snap_after.settings.cloud_ocr.openai_profiles[0].has_api_key);
+
+    // 快捷键：录制并保存成功，且拒绝与另一快捷键冲突
+    let record_ev = KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: Modifiers {
+                control: !cfg!(target_os = "macos"),
+                platform: cfg!(target_os = "macos"),
+                alt: true,
+                ..Default::default()
+            },
+            key: "k".into(),
+            key_char: None,
+        },
+        is_held: false,
+    };
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.handle_shortcuts_action(
+                ShortcutsAction::StartRecording(ShortcutTarget::Panel),
+                window,
+                cx,
+            );
+            win.handle_key_down(&record_ev, window, cx);
+        });
+    });
+    assert_eq!(scx.read(|app| settings.read(app).recording_target), None);
+    assert_eq!(
+        scx.read(|app| settings.read(app).panel_shortcut_draft.clone()),
+        "CommandOrControl+Alt+K"
+    );
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.handle_shortcuts_action(ShortcutsAction::Save(ShortcutTarget::Panel), window, cx);
+        });
+    });
+    wait_for_condition(scx, |scx| {
+        let ui_ready = scx.read(|app| {
+            let win = settings.read(app);
+            win.settings.shortcut == "CommandOrControl+Alt+K"
+                && matches!(win.shortcuts_feedback, Some((true, _)))
+        });
+        ui_ready
+            && commands.snapshot().recv().expect("snap").settings.shortcut
+                == "CommandOrControl+Alt+K"
+    });
+    let orig_ocr_shortcut = commands
+        .snapshot()
+        .recv()
+        .expect("snap")
+        .settings
+        .ocr_shortcut;
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.shortcuts_feedback = None;
+            win.ocr_shortcut_draft = "CommandOrControl+Alt+K".into();
+            win.handle_shortcuts_action(ShortcutsAction::Save(ShortcutTarget::Ocr), window, cx);
+        });
+    });
+    scx.run_until_parked();
+    assert!(matches!(
+        scx.read(|app| settings.read(app).shortcuts_feedback.clone()),
+        Some((false, _))
+    ));
+    assert_eq!(
+        commands
+            .snapshot()
+            .recv()
+            .expect("snap")
+            .settings
+            .ocr_shortcut,
+        orig_ocr_shortcut
+    );
+
+    // 系统权限：刷新与请求授权正常返回且不报错
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.handle_permissions_action(PermissionsAction::Refresh, window, cx);
+        });
+    });
+    wait_for_condition(scx, |scx| {
+        scx.read(|app| matches!(settings.read(app).permissions_feedback, Some((true, _))))
+    });
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.permissions_feedback = None;
+            win.handle_permissions_action(
+                PermissionsAction::Request(PermissionKind::Accessibility),
+                window,
+                cx,
+            );
+        });
+    });
+    wait_for_condition(scx, |scx| {
+        scx.read(|app| matches!(settings.read(app).permissions_feedback, Some((true, _))))
+    });
+    assert!(scx.read(|app| {
+        let s = settings.read(app);
+        s.accessibility_granted && s.screen_recording_granted
+    }));
+
+    app_ctx.shutdown();
+}
+
+#[gpui::test]
+fn settings_ocr_multiline_prompts_round_trip(cx: &mut TestAppContext) {
+    use ipaste_core::model::default_openai_ocr_prompts;
+    use ipaste_gpui::views::settings::ocr::OcrAction;
+    use ipaste_gpui::windows::settings::SettingsSection;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_ctx =
+        ipaste_gpui::app::start_preview_context(dir.path().to_path_buf()).expect("preview ctx");
+    let commands = app_ctx.commands();
+    let (settings, scx) = cx.add_window_view(SettingsWindow::new);
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.set_runtime_handles(Some(commands.clone()), None);
+            win.select_section(SettingsSection::Ocr, cx);
+            win.start_runtime_bootstrap(window, cx);
+        });
+    });
+    wait_for_condition(scx, |scx| {
+        scx.read(|app| settings.read(app).bootstrap_loaded)
+    });
+
+    // 默认应加载 system + user 两条多行提示词
+    scx.read(|app| {
+        let win = settings.read(app);
+        assert_eq!(win.ocr_prompt_rows.len(), 2);
+        assert_eq!(win.ocr_prompt_rows[0].role, "system");
+        assert_eq!(win.ocr_prompt_rows[1].role, "user");
+        assert!(win.ocr_prompt_rows[0].input.read(app).is_multiline());
+        assert!(win.ocr_prompt_rows[1].input.read(app).is_multiline());
+    });
+
+    // 修改 system 多行内容、user 内容，新增第 3 条并切换角色后单独保存
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.ocr_prompt_rows[0].input.update(cx, |inp, cx| {
+                inp.set_text("System line 1\nSystem line 2", cx);
+            });
+            win.ocr_prompt_rows[1].input.update(cx, |inp, cx| {
+                inp.set_text("Read text in {recognition_language}\nKeep tables.", cx);
+            });
+            win.handle_ocr_action(OcrAction::AddPrompt, window, cx);
+            win.ocr_prompt_rows[2].input.update(cx, |inp, cx| {
+                inp.set_text("Extra rule: no markdown fence.", cx);
+            });
+            win.handle_ocr_action(
+                OcrAction::SetPromptRole {
+                    index: 2,
+                    role: "system".into(),
+                },
+                window,
+                cx,
+            );
+            win.handle_ocr_action(OcrAction::SavePrompts, window, cx);
+        });
+    });
+    wait_for_condition(scx, |scx| {
+        scx.read(|app| matches!(settings.read(app).ocr_feedback, Some((true, _))))
+            && commands
+                .snapshot()
+                .recv()
+                .expect("snap")
+                .settings
+                .cloud_ocr
+                .custom_prompts
+                .len()
+                == 3
+    });
+    let snap3 = commands.snapshot().recv().expect("snap3");
+    assert_eq!(snap3.settings.cloud_ocr.custom_prompts[0].role, "system");
+    assert_eq!(
+        snap3.settings.cloud_ocr.custom_prompts[0].content,
+        "System line 1\nSystem line 2"
+    );
+    assert_eq!(snap3.settings.cloud_ocr.custom_prompts[1].role, "user");
+    assert_eq!(
+        snap3.settings.cloud_ocr.custom_prompts[1].content,
+        "Read text in {recognition_language}\nKeep tables."
+    );
+    assert_eq!(snap3.settings.cloud_ocr.custom_prompts[2].role, "system");
+    assert_eq!(
+        snap3.settings.cloud_ocr.custom_prompts[2].content,
+        "Extra rule: no markdown fence."
+    );
+
+    // 删除第 3 条并再次保存
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.ocr_feedback = None;
+            win.handle_ocr_action(OcrAction::RemovePrompt(2), window, cx);
+            win.handle_ocr_action(OcrAction::SavePrompts, window, cx);
+        });
+    });
+    wait_for_condition(scx, |scx| {
+        scx.read(|app| matches!(settings.read(app).ocr_feedback, Some((true, _))))
+            && commands
+                .snapshot()
+                .recv()
+                .expect("snap")
+                .settings
+                .cloud_ocr
+                .custom_prompts
+                .len()
+                == 2
+    });
+
+    // 恢复默认提示词
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.handle_ocr_action(OcrAction::ResetPrompts, window, cx);
+        });
+    });
+    let defaults = default_openai_ocr_prompts();
+    scx.read(|app| {
+        let win = settings.read(app);
+        assert_eq!(win.ocr_prompt_rows.len(), defaults.len());
+        for (row, expected) in win.ocr_prompt_rows.iter().zip(defaults.iter()) {
+            assert_eq!(row.role, expected.role);
+            assert_eq!(row.input.read(app).text(), expected.content);
+        }
+    });
+
+    app_ctx.shutdown();
+}
+
+#[gpui::test]
+fn main_panel_paginates_across_multiple_pages_via_scroll_and_page_down(cx: &mut TestAppContext) {
+    use gpui::{
+        point, px, size, AppContext, Bounds, VisualTestContext, WindowBounds, WindowOptions,
+    };
+    use ipaste_core::credentials::InMemoryCredentialStore;
+    use ipaste_core::model::CapturedClipboardItem;
+    use ipaste_core::store::Store;
+    use ipaste_core::util::hash_text;
+    use ipaste_gpui::keyboard::PanelCommand;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_ctx =
+        ipaste_gpui::app::start_preview_context(dir.path().to_path_buf()).expect("preview ctx");
+
+    // 向隔离 SQLite 库写入 130 条记录，覆盖首屏 20 条、分页 20 -> 100 -> 130 与搜索分页 80 -> 130
+    {
+        let seed_store = Store::open(
+            app_ctx.paths().store_paths(),
+            Arc::new(InMemoryCredentialStore::new()),
+        )
+        .expect("open seed store");
+        for i in 0..130 {
+            let text = format!("paginate-clip-{i:03}");
+            seed_store
+                .insert_captured_item(CapturedClipboardItem {
+                    clip_type: "text".into(),
+                    content_hash: hash_text(&text),
+                    display_name: None,
+                    preview_text: text.clone(),
+                    text,
+                    image_bytes: None,
+                })
+                .expect("insert clip");
+        }
+    }
+
+    let commands = app_ctx.commands();
+    let win = cx
+        .update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(560.), px(620.)),
+                    ))),
+                    ..Default::default()
+                },
+                |window, cx| cx.new(|cx| MainPanelWindow::new(Some(commands.clone()), window, cx)),
+            )
+        })
+        .expect("open 560x620 main panel");
+    let panel = win.root(cx).expect("root main panel");
+    let mut pcx = VisualTestContext::from_window(win.into(), cx);
+    let pcx = &mut pcx;
+    wait_for_condition(pcx, |pcx| {
+        pcx.read(|app| {
+            let p = panel.read(app);
+            p.state.page.clips.len() == 20
+                && p.state.page.has_more
+                && p.state.page.total_count == 130
+        })
+    });
+
+    // 通过 page_list_by 翻页：scroll_anchor 应前进且在加载下一页后不复位为 0
+    pcx.update(|window, cx| {
+        panel.update(cx, |p, cx| {
+            p.page_list_by(1, window, cx);
+        });
+    });
+    pcx.run_until_parked();
+    let anchor_after_page = pcx.read(|app| panel.read(app).state.scroll_anchor);
+    assert!(
+        anchor_after_page > 0,
+        "向下翻页后 scroll_anchor 应大于 0，实际 {anchor_after_page}"
+    );
+    pcx.update(|_window, cx| {
+        panel.update(cx, |p, cx| {
+            p.dispatch(PanelEvent::ActionToast("noop".into()), cx);
+        });
+    });
+    assert_eq!(
+        pcx.read(|app| panel.read(app).state.scroll_anchor),
+        anchor_after_page,
+        "非导航事件不应将已滚动的视口拉回选中项"
+    );
+
+    // 继续翻页/滚动触发加载更多直到全部 130 条加载完毕
+    for _ in 0..25 {
+        let done = pcx.read(|app| {
+            let p = panel.read(app);
+            p.state.page.clips.len() >= 130 && !p.state.page.has_more
+        });
+        if done {
+            break;
+        }
+        pcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.page_list_by(1, window, cx);
+            });
+        });
+        wait_for_condition(pcx, |pcx| {
+            pcx.read(|app| !panel.read(app).state.loading_more)
+        });
+    }
+    pcx.read(|app| {
+        let p = panel.read(app);
+        assert_eq!(p.state.page.clips.len(), 130);
+        assert!(!p.state.page.has_more);
+        assert!(
+            p.state.scroll_anchor > 0,
+            "加载更多后 scroll_anchor 不得被重置为 0"
+        );
+        assert!(
+            p.last_rendered_row_count > 0 && p.last_rendered_row_count < 40,
+            "分页加载后仍应保持虚拟列表有界渲染，实际 {}",
+            p.last_rendered_row_count
+        );
+    });
+
+    // 键盘 PageMove 向下应到达最后一条而不回绕到索引 0
+    for _ in 0..30 {
+        pcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.dispatch_and_run(
+                    PanelEvent::Command(PanelCommand::PageMove { delta: 1 }),
+                    window,
+                    cx,
+                );
+            });
+        });
+    }
+    pcx.run_until_parked();
+    assert_eq!(
+        pcx.read(|app| panel.read(app).state.selected_index()),
+        Some(129)
+    );
+
+    // 搜索结果同样支持追加分页（80 -> 130）而不丢失第一页
+    pcx.update(|window, cx| {
+        panel.update(cx, |p, cx| {
+            p.dispatch_and_run(
+                PanelEvent::SearchTextChanged("paginate-clip-".into()),
+                window,
+                cx,
+            );
+        });
+    });
+    wait_for_condition(pcx, |pcx| {
+        pcx.read(|app| {
+            let p = panel.read(app);
+            !p.state.loading && p.state.page.clips.len() == 80 && p.state.page.has_more
+        })
+    });
+    pcx.update(|window, cx| {
+        panel.update(cx, |p, cx| {
+            p.dispatch_and_run(PanelEvent::LoadMoreHistory, window, cx);
+        });
+    });
+    wait_for_condition(pcx, |pcx| {
+        pcx.read(|app| {
+            let p = panel.read(app);
+            !p.state.loading_more && p.state.page.clips.len() == 130 && !p.state.page.has_more
+        })
+    });
+    assert_eq!(pcx.read(|app| panel.read(app).state.page.clips.len()), 130);
+
+    app_ctx.shutdown();
+}
+
+#[gpui::test]
+fn reopened_main_panel_paginates_to_bottom_without_stale_request_id_freeze(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{
+        point, px, size, AppContext, Bounds, VisualTestContext, WindowBounds, WindowOptions,
+    };
+    use ipaste_core::credentials::InMemoryCredentialStore;
+    use ipaste_core::model::CapturedClipboardItem;
+    use ipaste_core::store::Store;
+    use ipaste_core::util::hash_text;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_ctx =
+        ipaste_gpui::app::start_preview_context(dir.path().to_path_buf()).expect("preview ctx");
+
+    {
+        let seed_store = Store::open(
+            app_ctx.paths().store_paths(),
+            Arc::new(InMemoryCredentialStore::new()),
+        )
+        .expect("open seed store");
+        for i in 0..130 {
+            let text = format!("reopen-clip-{i:03}");
+            seed_store
+                .insert_captured_item(CapturedClipboardItem {
+                    clip_type: "text".into(),
+                    content_hash: hash_text(&text),
+                    display_name: None,
+                    preview_text: text.clone(),
+                    text,
+                    image_bytes: None,
+                })
+                .expect("insert clip");
+        }
+    }
+
+    let commands = app_ctx.commands();
+    let panel1_opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(560.), px(620.)),
+        ))),
+        ..Default::default()
+    };
+    let win1 = cx
+        .update(|cx| {
+            cx.open_window(panel1_opts, |window, cx| {
+                cx.new(|cx| MainPanelWindow::new(Some(commands.clone()), window, cx))
+            })
+        })
+        .expect("open panel 1");
+    let panel1 = win1.root(cx).expect("root panel 1");
+    let mut pcx1 = VisualTestContext::from_window(win1.into(), cx);
+    wait_for_condition(&mut pcx1, |pcx| {
+        pcx.read(|app| {
+            let p = panel1.read(app);
+            p.state.page.clips.len() == 20 && p.state.page.has_more
+        })
+    });
+
+    // 在首个面板实例中翻页直到全部 130 条加载完，推进 AppCommands 全局最新请求 ID
+    for _ in 0..25 {
+        let done = pcx1.read(|app| {
+            let p = panel1.read(app);
+            p.state.page.clips.len() == 130 && !p.state.page.has_more
+        });
+        if done {
+            break;
+        }
+        pcx1.update(|window, cx| {
+            panel1.update(cx, |p, cx| {
+                p.page_list_by(1, window, cx);
+            });
+        });
+        wait_for_condition(&mut pcx1, |pcx| {
+            pcx.read(|app| !panel1.read(app).state.loading_more)
+        });
+    }
+    assert!(commands.current_query_request_id() >= 2);
+    pcx1.update(|window, _cx| {
+        window.remove_window();
+    });
+    pcx1.run_until_parked();
+    drop(pcx1);
+
+    // 复用同一 AppCommands 重新打开第二个主面板（模拟关闭后 Ctrl+Shift+V 重开）
+    let panel2_opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(560.), px(620.)),
+        ))),
+        ..Default::default()
+    };
+    let win2 = cx
+        .update(|cx| {
+            cx.open_window(panel2_opts, |window, cx| {
+                cx.new(|cx| MainPanelWindow::new(Some(commands.clone()), window, cx))
+            })
+        })
+        .expect("open panel 2");
+    let panel2 = win2.root(cx).expect("root panel 2");
+    let mut pcx2 = VisualTestContext::from_window(win2.into(), cx);
+    wait_for_condition(&mut pcx2, |pcx| {
+        pcx.read(|app| {
+            let p = panel2.read(app);
+            p.state.page.clips.len() == 20
+                && p.state.page.has_more
+                && p.state.page.total_count == 130
+                && !p.state.loading_more
+        })
+    });
+
+    // 模拟 Windows 鼠标滚轮每格 3 行持续下滑，必须能加载完 130 条并滚动到真实底部
+    for _ in 0..60 {
+        pcx2.update(|window, cx| {
+            panel2.update(cx, |p, cx| {
+                p.scroll_list_by(3, window, cx);
+            });
+        });
+        wait_for_condition(&mut pcx2, |pcx| {
+            pcx.read(|app| !panel2.read(app).state.loading_more)
+        });
+    }
+    pcx2.read(|app| {
+        let p = panel2.read(app);
+        assert_eq!(p.state.page.clips.len(), 130);
+        assert!(!p.state.page.has_more);
+        assert!(!p.state.loading_more);
+        assert!(
+            p.state.scroll_anchor >= 120,
+            "重开面板持续滚轮下滑应抵达真实底部，实际 anchor={}",
+            p.state.scroll_anchor
+        );
+    });
+
+    app_ctx.shutdown();
+}
+
+#[gpui::test]
+fn clipboard_image_renders_in_inspector_and_viewer_supports_zoom_rotate_copy(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{
+        point, px, size, AppContext, Bounds, VisualTestContext, WindowBounds, WindowOptions,
+    };
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+    use ipaste_core::credentials::InMemoryCredentialStore;
+    use ipaste_core::model::CapturedClipboardItem;
+    use ipaste_core::store::Store;
+    use ipaste_core::util::hash_bytes;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_ctx =
+        ipaste_gpui::app::start_preview_context(dir.path().to_path_buf()).expect("preview ctx");
+
+    // 合成 64x32 PNG 写入隔离库
+    let rgba = vec![40u8; 64 * 32 * 4];
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&rgba, 64, 32, ExtendedColorType::Rgba8)
+        .expect("encode png");
+
+    let (inserted, _, _) = {
+        let seed_store = Store::open(
+            app_ctx.paths().store_paths(),
+            Arc::new(InMemoryCredentialStore::new()),
+        )
+        .expect("open seed store");
+        seed_store
+            .insert_captured_item(CapturedClipboardItem {
+                clip_type: "image".into(),
+                content_hash: hash_bytes(&png),
+                display_name: None,
+                preview_text: "64 x 32".into(),
+                text: String::new(),
+                image_bytes: Some(png),
+            })
+            .expect("insert image clip")
+    };
+    assert_eq!(inserted.clip_type, "image");
+    assert!(std::path::Path::new(&inserted.text).is_file());
+
+    let commands = app_ctx.commands();
+    let panel_opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(560.), px(620.)),
+        ))),
+        ..Default::default()
+    };
+    let panel_win = cx
+        .update(|cx| {
+            cx.open_window(panel_opts, |window, cx| {
+                cx.new(|cx| MainPanelWindow::new(Some(commands.clone()), window, cx))
+            })
+        })
+        .expect("open main panel");
+    let panel = panel_win.root(cx).expect("root panel");
+    let mut pcx = VisualTestContext::from_window(panel_win.into(), cx);
+    wait_for_condition(&mut pcx, |pcx| {
+        pcx.read(|app| panel.read(app).state.page.clips.len() == 1)
+    });
+    pcx.run_until_parked();
+
+    // 打开查看器并加载图片，验证解码、缩放、旋转、重置与复制链路
+    let (viewer, vcx) = cx.add_window_view(|window, cx| {
+        ClipViewerWindow::new_with_commands(Some(commands.clone()), window, cx)
+    });
+    let item_clone = inserted.clone();
+    vcx.update(|_window, cx| {
+        viewer.update(cx, |v, cx| {
+            v.dispatch(
+                ViewerEvent::Open(ViewerHandoff {
+                    item_id: item_clone.id.clone(),
+                    collection: CollectionKind::History,
+                    original_history_id: Some(item_clone.id.clone()),
+                    request_id: 1,
+                }),
+                cx,
+            );
+            v.dispatch(
+                ViewerEvent::ItemLoaded {
+                    request_id: 1,
+                    result: Ok(Some(item_clone)),
+                },
+                cx,
+            );
+        });
+    });
+    wait_for_condition(vcx, |vcx| {
+        vcx.read(|app| {
+            let v = viewer.read(app);
+            !v.image_loading && v.render_image.is_some()
+        })
+    });
+    vcx.read(|app| {
+        let v = viewer.read(app);
+        assert_eq!(v.rendered_size, Some((64, 32)));
+        assert_eq!(v.state.zoom_percent, 100);
+        assert_eq!(v.state.rotation_degrees, 0);
+        assert!(v.image_error.is_none());
+    });
+
+    // 放大并顺时针旋转 90°，验证旋转后宽高互换为 32x64
+    vcx.update(|_window, cx| {
+        viewer.update(cx, |v, cx| {
+            v.dispatch(ViewerEvent::ZoomIn, cx);
+            v.dispatch(ViewerEvent::RotateClockwise, cx);
+        });
+    });
+    wait_for_condition(vcx, |vcx| {
+        vcx.read(|app| viewer.read(app).rendered_size == Some((32, 64)))
+    });
+    assert_eq!(vcx.read(|app| viewer.read(app).state.zoom_percent), 125);
+    assert_eq!(vcx.read(|app| viewer.read(app).state.rotation_degrees), 90);
+
+    // 复位缩放并执行复制（隔离 Preview NoopClipboardPort，不碰系统剪贴板）
+    vcx.update(|_window, cx| {
+        viewer.update(cx, |v, cx| {
+            v.dispatch(ViewerEvent::ResetZoom, cx);
+            v.copy_current_item(cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.read(|app| {
+        let v = viewer.read(app);
+        assert_eq!(v.state.zoom_percent, 100);
+        assert_eq!(v.pan_offset, (0.0, 0.0));
+        assert!(v.state.error.is_none());
+    });
+
+    // 不存在的图片路径必须优雅降级为错误态，不 panic
+    let mut missing_item = inserted;
+    missing_item.id = "missing-img".into();
+    missing_item.text = dir
+        .path()
+        .join("does-not-exist.png")
+        .to_string_lossy()
+        .to_string();
+    vcx.update(|_window, cx| {
+        viewer.update(cx, |v, cx| {
+            v.dispatch(
+                ViewerEvent::Open(ViewerHandoff {
+                    item_id: missing_item.id.clone(),
+                    collection: CollectionKind::History,
+                    original_history_id: Some(missing_item.id.clone()),
+                    request_id: 2,
+                }),
+                cx,
+            );
+            v.dispatch(
+                ViewerEvent::ItemLoaded {
+                    request_id: 2,
+                    result: Ok(Some(missing_item)),
+                },
+                cx,
+            );
+        });
+    });
+    wait_for_condition(vcx, |vcx| {
+        vcx.read(|app| {
+            let v = viewer.read(app);
+            !v.image_loading && v.image_error.is_some()
+        })
+    });
+    assert!(vcx.read(|app| viewer.read(app).render_image.is_none()));
+
+    app_ctx.shutdown();
+}

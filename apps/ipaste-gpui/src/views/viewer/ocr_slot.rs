@@ -12,6 +12,7 @@ use crate::views::ocr::token_layer::render_token_layer;
 pub fn render_ocr_slot(state: &OcrUiState, theme: ThemeTokens) -> impl IntoElement {
     div()
         .w_full()
+        .flex_shrink_0()
         .px(px(12.))
         .py(px(8.))
         .border_t_1()

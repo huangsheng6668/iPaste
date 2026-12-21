@@ -93,19 +93,51 @@ pub fn clean_display_name(name: Option<String>) -> Result<Option<String>, String
     }
 }
 
+pub const RETENTION_MIN_DAYS: i64 = 1;
+pub const RETENTION_MAX_DAYS: i64 = 3650;
+pub const APPEND_COPY_TIMEOUT_MIN_MINUTES: i64 = 1;
+pub const APPEND_COPY_TIMEOUT_MAX_MINUTES: i64 = 1440;
+
 pub fn clean_retention_days(days: i64) -> Result<i64, String> {
-    if RETENTION_OPTIONS.contains(&days) {
+    if (RETENTION_MIN_DAYS..=RETENTION_MAX_DAYS).contains(&days) {
         Ok(days)
     } else {
-        Err("请选择有效的数据保留时长".to_string())
+        Err(format!(
+            "数据保留时长需在 {RETENTION_MIN_DAYS} 至 {RETENTION_MAX_DAYS} 天之间"
+        ))
     }
 }
 
 pub fn clean_append_copy_timeout_minutes(minutes: i64) -> Result<i64, String> {
-    if APPEND_COPY_TIMEOUT_OPTIONS.contains(&minutes) {
+    if (APPEND_COPY_TIMEOUT_MIN_MINUTES..=APPEND_COPY_TIMEOUT_MAX_MINUTES).contains(&minutes) {
         Ok(minutes)
     } else {
-        Err("请选择有效的追加复制自动关闭时间".to_string())
+        Err(format!(
+            "追加复制自动关闭时间需在 {APPEND_COPY_TIMEOUT_MIN_MINUTES} 至 {APPEND_COPY_TIMEOUT_MAX_MINUTES} 分钟之间"
+        ))
+    }
+}
+
+/// OpenAI 兼容接口基地址：去空白与结尾斜杠；允许本地 http（Ollama/vLLM）或远程 https。
+pub fn clean_openai_base_url(url: String) -> Result<String, String> {
+    let url = url.trim().trim_end_matches('/').to_string();
+    if url.is_empty() {
+        Err("请输入 OpenAI 兼容接口地址".to_string())
+    } else if !(url.starts_with("http://") || url.starts_with("https://")) {
+        Err("接口地址需要以 http:// 或 https:// 开头".to_string())
+    } else {
+        Ok(url)
+    }
+}
+
+pub fn clean_openai_model(model: String) -> Result<String, String> {
+    let model = model.trim();
+    if model.is_empty() {
+        Err("请输入视觉模型名称".to_string())
+    } else if model.chars().count() > 100 {
+        Err("模型名称不能超过 100 个字符".to_string())
+    } else {
+        Ok(model.to_string())
     }
 }
 

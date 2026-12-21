@@ -228,10 +228,12 @@ fn run_production(opts: LaunchOptions) {
                             HotkeyCommand::UpdateOcr(spec) => {
                                 let _ = hk.register_ocr(&spec);
                             }
-                            HotkeyCommand::SetEnabled(false) | HotkeyCommand::UnregisterAll => {
+                            HotkeyCommand::SetEnabled(enabled) => {
+                                hk.set_enabled(enabled);
+                            }
+                            HotkeyCommand::UnregisterAll => {
                                 hk.unregister_all();
                             }
-                            HotkeyCommand::SetEnabled(true) => {}
                         }
                     }
                     for action in hk.poll_actions() {

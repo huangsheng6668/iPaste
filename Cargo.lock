@@ -4492,6 +4492,7 @@ version = "1.14.0"
 dependencies = [
  "flate2",
  "gpui",
+ "image 0.25.10",
  "ipaste-core",
  "ipaste-ocr",
  "ipaste-platform",
@@ -4499,6 +4500,7 @@ dependencies = [
  "ipaste-updater",
  "rusqlite",
  "serde_json",
+ "smallvec",
  "tar",
  "tempfile",
  "unicode-segmentation",

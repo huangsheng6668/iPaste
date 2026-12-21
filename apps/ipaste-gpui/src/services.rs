@@ -16,13 +16,15 @@ use std::thread::{self, JoinHandle};
 use ipaste_core::error::AppError;
 use ipaste_core::events::AppEvent;
 use ipaste_core::model::{
-    AppSettings, CapturedClipboardItem, Category, CategoryItem, ClipItem, ClipPage, CollectionKind,
-    CoreSnapshot, PasteRequest, PasteResult, SearchResult, SettingsPatch,
+    AppSettings, CapturedClipboardItem, Category, CategoryItem, ClipItem, ClipPage,
+    CloudOcrPromptMessage, CollectionKind, CoreSnapshot, OpenaiOcrProfile, PasteRequest,
+    PasteResult, SearchResult, SettingsPatch,
 };
 use ipaste_core::store::Store;
-use ipaste_core::util::hash_text;
+use ipaste_core::util::{clean_shortcut_portable, hash_text, shortcuts_conflict};
 use ipaste_platform::instance::SingleInstanceLock;
 use ipaste_platform::paths::{AppPaths, DataProfile};
+use ipaste_platform::permissions::{PermissionKind, PermissionSnapshot};
 use ipaste_platform::ports::PlatformPorts;
 
 use crate::events::EventBus;
@@ -274,6 +276,12 @@ impl AppCommands {
         res_rx
     }
 
+    pub fn current_query_request_id(&self) -> u64 {
+        self.latest_history_request_id
+            .load(Ordering::SeqCst)
+            .max(self.latest_search_request_id.load(Ordering::SeqCst))
+    }
+
     pub fn snapshot(&self) -> UiTask<CoreSnapshot> {
         self.dispatch(|store, _, _| store.snapshot())
     }
@@ -361,6 +369,10 @@ impl AppCommands {
         self.dispatch(move |store, _, _| store.delete_clip(&id))
     }
 
+    pub fn delete_category_item(&self, id: String) -> UiTask<bool> {
+        self.dispatch(move |store, _, _| store.delete_category_item(&id))
+    }
+
     pub fn update_settings(&self, patch: SettingsPatch) -> UiTask<AppSettings> {
         self.dispatch(move |store, _, events| {
             let settings = store.apply_settings_patch(patch)?;
@@ -371,11 +383,18 @@ impl AppCommands {
         })
     }
 
-    /// 独立快捷键更新命令：先让平台注册新快捷键，冲突时直接失败回滚，不写入 Store。
+    /// 独立快捷键更新命令：先校验格式与互斥，再让平台注册新快捷键，失败回滚且不写入 Store。
     pub fn update_main_shortcut(&self, shortcut: String) -> UiTask<AppSettings> {
         self.dispatch(move |store, ports, events| {
-            ports.hotkeys.update_main_shortcut(&shortcut)?;
-            let settings = store.update_shortcut(shortcut)?;
+            let cleaned = clean_shortcut_portable(shortcut).map_err(AppError::invalid_input)?;
+            let current = store.settings()?;
+            if shortcuts_conflict(&cleaned, &current.ocr_shortcut) {
+                return Err(AppError::invalid_input(
+                    "主面板快捷键与截图 OCR 快捷键不能相同",
+                ));
+            }
+            ports.hotkeys.update_main_shortcut(&cleaned)?;
+            let settings = store.update_shortcut(cleaned)?;
             events.publish(AppEvent::SettingsUpdated {
                 settings: settings.clone(),
             });
@@ -385,8 +404,102 @@ impl AppCommands {
 
     pub fn update_ocr_shortcut(&self, shortcut: String) -> UiTask<AppSettings> {
         self.dispatch(move |store, ports, events| {
-            ports.hotkeys.update_ocr_shortcut(&shortcut)?;
-            let settings = store.update_ocr_shortcut(shortcut)?;
+            let cleaned = clean_shortcut_portable(shortcut).map_err(AppError::invalid_input)?;
+            let current = store.settings()?;
+            if shortcuts_conflict(&cleaned, &current.shortcut) {
+                return Err(AppError::invalid_input(
+                    "截图 OCR 快捷键与主面板快捷键不能相同",
+                ));
+            }
+            ports.hotkeys.update_ocr_shortcut(&cleaned)?;
+            let settings = store.update_ocr_shortcut(cleaned)?;
+            events.publish(AppEvent::SettingsUpdated {
+                settings: settings.clone(),
+            });
+            Ok(settings)
+        })
+    }
+
+    /// 录制快捷键期间临时暂停/恢复全局热键监听，避免按下旧组合键误唤起主面板。
+    pub fn set_hotkeys_enabled(&self, enabled: bool) -> UiTask<()> {
+        self.dispatch(move |_store, ports, _| ports.hotkeys.set_enabled(enabled))
+    }
+
+    /// 查询系统辅助功能与屏幕录制权限实时状态。
+    pub fn permission_snapshot(&self) -> UiTask<PermissionSnapshot> {
+        self.dispatch(move |_store, ports, _| Ok(ports.permissions.snapshot()))
+    }
+
+    /// 向操作系统发起指定权限授权请求并返回最新权限快照。
+    pub fn request_permission(&self, kind: PermissionKind) -> UiTask<PermissionSnapshot> {
+        self.dispatch(move |_store, ports, _| {
+            let _ = ports.permissions.request(kind)?;
+            Ok(ports.permissions.snapshot())
+        })
+    }
+
+    /// 打开系统对应权限设置页。
+    pub fn open_permission_settings(&self, kind: PermissionKind) -> UiTask<()> {
+        self.dispatch(move |_store, ports, _| ports.permissions.open_system_settings(kind))
+    }
+
+    /// 更新 OCR 识别语言偏好（如 `auto` / `zh-CN` / `en` / `ja` / `ko`）。
+    pub fn update_ocr_language_preference(&self, lang: String) -> UiTask<String> {
+        self.dispatch(move |store, _, _| store.update_ocr_language_preference(&lang))
+    }
+
+    /// 新增或更新一个 OpenAI 兼容 OCR 接口（明文密钥仅写入凭据库，返回脱敏设置）。
+    pub fn save_openai_ocr_profile(
+        &self,
+        profile: OpenaiOcrProfile,
+        prompts: Option<Vec<CloudOcrPromptMessage>>,
+    ) -> UiTask<AppSettings> {
+        self.dispatch(move |store, _, events| {
+            let settings = store.save_openai_ocr_profile(profile, prompts)?;
+            events.publish(AppEvent::SettingsUpdated {
+                settings: settings.clone(),
+            });
+            Ok(settings)
+        })
+    }
+
+    /// 单独保存 OpenAI 兼容 OCR 共用识别提示词消息列表，返回脱敏设置。
+    pub fn save_openai_ocr_prompts(
+        &self,
+        prompts: Vec<CloudOcrPromptMessage>,
+    ) -> UiTask<AppSettings> {
+        self.dispatch(move |store, _, events| {
+            let settings = store.save_openai_ocr_prompts(prompts)?;
+            events.publish(AppEvent::SettingsUpdated {
+                settings: settings.clone(),
+            });
+            Ok(settings)
+        })
+    }
+
+    pub fn set_openai_ocr_active_profile(&self, profile_id: String) -> UiTask<AppSettings> {
+        self.dispatch(move |store, _, events| {
+            let settings = store.set_openai_ocr_active_profile(profile_id)?;
+            events.publish(AppEvent::SettingsUpdated {
+                settings: settings.clone(),
+            });
+            Ok(settings)
+        })
+    }
+
+    pub fn delete_openai_ocr_profile(&self, profile_id: String) -> UiTask<AppSettings> {
+        self.dispatch(move |store, _, events| {
+            let settings = store.delete_openai_ocr_profile(profile_id)?;
+            events.publish(AppEvent::SettingsUpdated {
+                settings: settings.clone(),
+            });
+            Ok(settings)
+        })
+    }
+
+    pub fn clear_openai_ocr_config(&self) -> UiTask<AppSettings> {
+        self.dispatch(move |store, _, events| {
+            let settings = store.clear_openai_ocr_config()?;
             events.publish(AppEvent::SettingsUpdated {
                 settings: settings.clone(),
             });

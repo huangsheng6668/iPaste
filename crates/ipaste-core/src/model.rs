@@ -289,6 +289,19 @@ pub struct CloudOcrPromptMessage {
     pub content: String,
 }
 
+pub fn default_openai_ocr_prompts() -> Vec<CloudOcrPromptMessage> {
+    vec![
+        CloudOcrPromptMessage {
+            role: "system".to_string(),
+            content: "You are an OCR engine.\nRecognition language: {recognition_language}\nExtract all readable visible text from the user's image. Return the recognized text only. Preserve line breaks and reading order. If no text is present, return an empty response. Do not describe the image or add explanations.".to_string(),
+        },
+        CloudOcrPromptMessage {
+            role: "user".to_string(),
+            content: "Recognize all text in this image. Recognition language: {recognition_language}.".to_string(),
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
@@ -299,7 +312,9 @@ pub struct OpenaiOcrProfile {
     pub base_url: String,
     pub model: String,
     /// 面向 UI 始终为脱敏掩码或空串。
+    #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
     pub has_api_key: bool,
 }
 

@@ -6,7 +6,13 @@
 //! `marked_text_range` / `text_for_range` / `selected_text_range` / `unmark_text`，
 //! 复现 Windows `WM_IME_COMPOSITION` 与 macOS `NSTextInputClient` 传入的 UTF-16 区间。
 
-use gpui::{Entity, EntityInputHandler, TestAppContext, VisualTestContext};
+use gpui::{
+    div, prelude::*, px, ClipboardItem, Context, Entity, EntityInputHandler, Focusable,
+    IntoElement, Render, TestAppContext, VisualTestContext, Window,
+};
+use ipaste_gpui::text_input::{
+    bind_keys, Enter, MoveDown, MoveEnd, MoveHome, MoveUp, PasteText, SelectLeft, SelectRight,
+};
 use ipaste_gpui::TextInputWindow;
 
 #[gpui::test]
@@ -184,6 +190,163 @@ fn window_activation_and_should_close_callbacks_work_cleanly(cx: &mut TestAppCon
     cx.update(|window, _cx| window.remove_window());
     cx.run_until_parked();
     assert!(cx.windows().is_empty(), "窗口关闭后仍留在应用的窗口列表里");
+}
+
+#[gpui::test]
+fn multiline_input_wraps_long_prompt_and_supports_enter_and_vertical_navigation(
+    cx: &mut TestAppContext,
+) {
+    struct NarrowMultilineHost {
+        input: Entity<TextInputWindow>,
+    }
+
+    impl Render for NarrowMultilineHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(240.)).p(px(8.)).child(self.input.clone())
+        }
+    }
+
+    cx.update(bind_keys);
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        let input = cx.new(|cx| {
+            let mut inp = TextInputWindow::new_embedded(window, cx);
+            inp.set_multiline(true);
+            inp.set_min_lines(2);
+            inp.set_text(
+                "Recognize all text in this image. Recognition language: {recognition_language}. Preserve original layout and line breaks strictly.",
+                cx,
+            );
+            inp
+        });
+        let fh = input.read(cx).focus_handle(cx);
+        window.focus(&fh);
+        NarrowMultilineHost { input }
+    });
+    let input = cx.read(|app| host.read(app).input.clone());
+    cx.run_until_parked();
+
+    let wrapped_bounds = cx
+        .read(|app| input.read(app).last_bounds())
+        .expect("多行输入在绘制后应记录布局边界");
+    assert!(
+        f32::from(wrapped_bounds.size.height) > 44.0,
+        "长提示词在 240px 容器内应自动换行增高（> 44px），实际 {:?}",
+        wrapped_bounds.size
+    );
+
+    // 按 Enter 应插入 `\n`，而非仅发出 Submitted
+    cx.dispatch_action(Enter);
+    cx.run_until_parked();
+    assert!(current_text(&input, cx).ends_with('\n'));
+
+    // 粘贴含 CRLF 的文本应规范化并保留 `\n`
+    cx.update(|_window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("lineA\r\nlineB".into()));
+    });
+    cx.dispatch_action(PasteText);
+    cx.run_until_parked();
+    assert!(current_text(&input, cx).ends_with("lineA\nlineB"));
+
+    // Home / End 停留在当前逻辑行，Up / Down 跨行移动，Shift+方向键形成非空选区
+    cx.dispatch_action(MoveHome);
+    cx.run_until_parked();
+    let sel_home = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.selected_text_range(false, window, cx).unwrap()
+        })
+    });
+    assert_eq!(sel_home.range.start, sel_home.range.end);
+    let after_home_text = cx.update(|window, cx| {
+        let mut actual = None;
+        input.update(cx, |inp, cx| {
+            inp.text_for_range(
+                sel_home.range.start..sel_home.range.start + 5,
+                &mut actual,
+                window,
+                cx,
+            )
+        })
+    });
+    assert_eq!(after_home_text.as_deref(), Some("lineB"));
+
+    cx.dispatch_action(MoveUp);
+    cx.run_until_parked();
+    let sel_up = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.selected_text_range(false, window, cx).unwrap()
+        })
+    });
+    assert!(
+        sel_up.range.start < sel_home.range.start,
+        "Up 应将光标移至上一行"
+    );
+
+    cx.dispatch_action(MoveDown);
+    cx.dispatch_action(MoveEnd);
+    cx.run_until_parked();
+    let sel_end = cx.update(|window, cx| {
+        input.update(cx, |inp, cx| {
+            inp.selected_text_range(false, window, cx).unwrap()
+        })
+    });
+    assert_eq!(
+        sel_end.range.end,
+        cx.read(|app| input.read(app).utf16_len()),
+        "Down + End 应回到最后一行行尾"
+    );
+
+    cx.dispatch_action(SelectLeft);
+    cx.run_until_parked();
+    assert!(cx.read(|app| input.read(app).has_selection()));
+    cx.dispatch_action(SelectRight);
+    cx.run_until_parked();
+    assert!(!cx.read(|app| input.read(app).has_selection()));
+}
+
+#[gpui::test]
+fn single_line_input_scrolls_horizontally_to_keep_caret_visible(cx: &mut TestAppContext) {
+    struct NarrowSingleLineHost {
+        input: Entity<TextInputWindow>,
+    }
+
+    impl Render for NarrowSingleLineHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(180.))
+                .overflow_hidden()
+                .child(self.input.clone())
+        }
+    }
+
+    cx.update(bind_keys);
+    let (host, cx) = cx.add_window_view(|window, cx| {
+        let input = cx.new(|cx| {
+            let mut inp = TextInputWindow::new_embedded(window, cx);
+            inp.set_text(
+                "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions/very-long-endpoint-path",
+                cx,
+            );
+            inp
+        });
+        let fh = input.read(cx).focus_handle(cx);
+        window.focus(&fh);
+        NarrowSingleLineHost { input }
+    });
+    let input = cx.read(|app| host.read(app).input.clone());
+    cx.run_until_parked();
+
+    assert!(
+        f32::from(cx.read(|app| input.read(app).horizontal_scroll_offset())) > 0.0,
+        "长单行 URL 光标位于末尾时应自动向右水平滚动"
+    );
+
+    cx.dispatch_action(MoveHome);
+    cx.run_until_parked();
+    assert_eq!(
+        f32::from(cx.read(|app| input.read(app).horizontal_scroll_offset())),
+        0.0,
+        "回到行首后水平滚动偏移应复位为 0"
+    );
 }
 
 fn current_text(view: &Entity<TextInputWindow>, cx: &mut VisualTestContext) -> String {

@@ -1,11 +1,14 @@
 //! 设置：通用分组（Hairline Ledger 分组项 + 可交互分段控件：主题 / 布局 / 语言 / 默认行为）。
 
 use gpui::{
-    div, prelude::*, px, transparent_black, App, FontWeight, IntoElement, MouseButton, Window,
+    div, prelude::*, px, transparent_black, App, Entity, FontWeight, IntoElement, MouseButton,
+    Window,
 };
 use ipaste_core::model::{AppSettings, Language, PanelLayout, PanelOpenBehavior};
 
+use crate::assets::icon;
 use crate::i18n::PrimaryUiStrings;
+use crate::text_input::TextInputWindow;
 use crate::theme::{mono_font_family, ThemeMode, ThemeTokens, CARD_RADIUS, CONTROL_RADIUS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,11 +193,7 @@ pub fn render_general_section(
         )
 }
 
-pub(super) fn section_header(
-    title: &'static str,
-    subtitle: &'static str,
-    theme: ThemeTokens,
-) -> impl IntoElement {
+pub(super) fn section_header(title: &str, subtitle: &str, theme: ThemeTokens) -> impl IntoElement {
     div()
         .pb(px(10.))
         .border_b_1()
@@ -207,13 +206,13 @@ pub(super) fn section_header(
                 .text_size(px(15.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.text_1)
-                .child(title),
+                .child(title.to_string()),
         )
         .child(
             div()
                 .text_size(px(12.))
                 .text_color(theme.text_3)
-                .child(subtitle),
+                .child(subtitle.to_string()),
         )
 }
 
@@ -323,7 +322,213 @@ pub(super) fn status_pill(label: &str, positive: bool, theme: ThemeTokens) -> im
         )
 }
 
-fn segmented_track(theme: ThemeTokens) -> gpui::Div {
+pub(super) fn stacked_setting_row(
+    label: &str,
+    description: &str,
+    control: impl IntoElement,
+    with_border: bool,
+    theme: ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .px(px(14.))
+        .py(px(11.))
+        .when(with_border, |el| {
+            el.border_b_1().border_color(theme.border_hairline)
+        })
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_1)
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme.text_3)
+                        .child(description.to_string()),
+                ),
+        )
+        .child(control)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BtnStyle {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+pub(super) fn action_btn(
+    label: impl Into<String>,
+    icon_name: Option<&'static str>,
+    style: BtnStyle,
+    theme: ThemeTokens,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let text = label.into();
+    let (bg, border, fg, hover_bg) = match style {
+        BtnStyle::Primary => (
+            theme.accent_fill,
+            theme.accent_fill,
+            theme.on_accent_fill,
+            theme.accent_strong,
+        ),
+        BtnStyle::Secondary => (
+            theme.surface_inset,
+            theme.border_hairline,
+            theme.text_1,
+            theme.surface_hover,
+        ),
+        BtnStyle::Danger => (
+            theme.danger_bg,
+            theme.danger_border,
+            theme.danger,
+            theme.danger_bg,
+        ),
+    };
+
+    div()
+        .h(px(26.))
+        .px(px(10.))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .hover(move |s| s.bg(hover_bg))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .flex_shrink_0()
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+        .when_some(icon_name, |el, name| el.child(icon(name, 12.0, fg)))
+        .child(text)
+}
+
+pub(super) fn input_box(
+    input: Entity<TextInputWindow>,
+    focused: bool,
+    width: Option<f32>,
+    theme: ThemeTokens,
+) -> impl IntoElement {
+    let click_input = input.clone();
+    let mut box_el = div()
+        .h(px(30.))
+        .px(px(9.))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(if focused {
+            theme.border_accent
+        } else {
+            theme.border_hairline
+        })
+        .bg(theme.surface_inset)
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+            click_input.update(cx, |inp, cx| inp.focus_from_container(window, cx));
+            cx.stop_propagation();
+        })
+        .child(input);
+
+    if let Some(w) = width {
+        box_el = box_el.w(px(w)).flex_shrink_0();
+    } else {
+        box_el = box_el.w_full().min_w_0();
+    }
+    box_el
+}
+
+pub(super) fn multiline_input_box(
+    input: Entity<TextInputWindow>,
+    focused: bool,
+    theme: ThemeTokens,
+) -> impl IntoElement {
+    let click_input = input.clone();
+    div()
+        .w_full()
+        .min_w_0()
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(if focused {
+            theme.border_accent
+        } else {
+            theme.border_hairline
+        })
+        .bg(theme.surface_inset)
+        .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+            click_input.update(cx, |inp, cx| inp.focus_from_container(window, cx));
+            cx.stop_propagation();
+        })
+        .child(input)
+}
+
+pub(super) fn feedback_banner(
+    feedback: Option<&(bool, String)>,
+    theme: ThemeTokens,
+) -> impl IntoElement {
+    let Some((ok, message)) = feedback else {
+        return div();
+    };
+    let (bg, border, fg, icon_name) = if *ok {
+        (
+            theme.success_soft,
+            theme.success_border,
+            theme.success,
+            "check",
+        )
+    } else {
+        (
+            theme.danger_bg,
+            theme.danger_border,
+            theme.danger,
+            "alert-circle",
+        )
+    };
+    div()
+        .w_full()
+        .px(px(11.))
+        .py(px(8.))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .child(icon(icon_name, 13.0, fg))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(message.clone()),
+        )
+}
+
+pub(super) fn segmented_track(theme: ThemeTokens) -> gpui::Div {
     div()
         .p(px(2.))
         .rounded(px(CONTROL_RADIUS))
@@ -335,12 +540,13 @@ fn segmented_track(theme: ThemeTokens) -> gpui::Div {
         .gap(px(2.))
 }
 
-fn segmented_btn(
-    label: &'static str,
+pub(super) fn segmented_btn(
+    label: impl Into<String>,
     active: bool,
     theme: ThemeTokens,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let text = label.into();
     let mut el = div()
         .h(px(24.))
         .px(px(9.))
@@ -373,5 +579,5 @@ fn segmented_btn(
         cx.stop_propagation();
         on_click(window, cx);
     })
-    .child(label)
+    .child(text)
 }

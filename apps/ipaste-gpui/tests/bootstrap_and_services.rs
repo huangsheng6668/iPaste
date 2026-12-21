@@ -14,6 +14,7 @@ use ipaste_platform::instance::{LegacyProcessProbe, SingleInstanceLock};
 use ipaste_platform::paths::{
     AppPaths, DataProfile, PREVIEW_BUNDLE_ID, PREVIEW_CREDENTIAL_SERVICE, PRODUCTION_BUNDLE_ID,
 };
+use ipaste_platform::permissions::StaticPermissionPort;
 use ipaste_platform::ports::{
     NoopClipboardPort, NoopHotkeyPort, NoopPastePort, NoopScreenCapturePort, PlatformPorts,
 };
@@ -39,6 +40,7 @@ fn make_ports(legacy_running: bool) -> PlatformPorts {
         paste: Arc::new(NoopPastePort),
         hotkeys: Arc::new(NoopHotkeyPort),
         screen_capture: Arc::new(NoopScreenCapturePort),
+        permissions: Arc::new(StaticPermissionPort::default()),
     }
 }
 

@@ -102,6 +102,7 @@ pub fn render_clip_row(
         .relative()
         .w_full()
         .h(px(ROW_HEIGHT))
+        .flex_shrink_0()
         .cursor_pointer()
         .border_b_1()
         .border_color(theme.border_hairline)

@@ -222,13 +222,14 @@ test("signature verifier rejects missing version comment (Tauri CLI < 2.11.5) an
   assert.match(mismatch[0], /expected 1\.13\.0/);
 });
 
-test("workspace and dual-track bump-version align at 1.14.0 and detect drift", async () => {
+test("workspace and dual-track bump-version align at current workspace version and detect drift", async () => {
+  const expectedVersion = JSON.parse(await readFile("package.json", "utf8")).version;
   const aligned = await assertTrackVersionsAligned("all", ".");
-  assert.deepEqual(aligned, { legacy: "1.14.0", native: "1.14.0" });
-  assert.equal(await assertWorkspaceVersionsAligned("."), "1.14.0");
-  assert.equal(await readTrackVersion(NATIVE_GPUI_CHANNEL, "."), "1.14.0");
-  assert.equal(await readTrackVersion(NATIVE_GPUI_PREVIEW_CHANNEL, "."), "1.14.0");
-  assert.equal(await readTrackVersion(LEGACY_TAURI_CHANNEL, "."), "1.14.0");
+  assert.deepEqual(aligned, { legacy: expectedVersion, native: expectedVersion });
+  assert.equal(await assertWorkspaceVersionsAligned("."), expectedVersion);
+  assert.equal(await readTrackVersion(NATIVE_GPUI_CHANNEL, "."), expectedVersion);
+  assert.equal(await readTrackVersion(NATIVE_GPUI_PREVIEW_CHANNEL, "."), expectedVersion);
+  assert.equal(await readTrackVersion(LEGACY_TAURI_CHANNEL, "."), expectedVersion);
 
   const sandbox = await mkdtemp(path.join(tmpdir(), "ipaste-bump-test-"));
   try {
@@ -238,28 +239,28 @@ test("workspace and dual-track bump-version align at 1.14.0 and detect drift", a
       await writeFile(dst, await readFile(rel));
     }
 
-    // 仅升级原生 GPUI 轨道，legacy 轨道保持 1.14.0 不变
-    await bumpTrackVersion("native", "1.14.1", sandbox);
+    // 仅升级原生 GPUI 轨道，legacy 轨道保持当前版本不变
+    await bumpTrackVersion("native", "9.9.1", sandbox);
     assert.deepEqual(await assertTrackVersionsAligned("all", sandbox), {
-      legacy: "1.14.0",
-      native: "1.14.1",
+      legacy: expectedVersion,
+      native: "9.9.1",
     });
 
-    // 仅升级 legacy 轨道，原生 GPUI 轨保持 1.14.1 不变
-    await bumpTrackVersion("legacy", "1.14.2", sandbox);
+    // 仅升级 legacy 轨道，原生 GPUI 轨保持 9.9.1 不变
+    await bumpTrackVersion("legacy", "9.9.2", sandbox);
     assert.deepEqual(await assertTrackVersionsAligned("all", sandbox), {
-      legacy: "1.14.2",
-      native: "1.14.1",
+      legacy: "9.9.2",
+      native: "9.9.1",
     });
 
     // 统一全工作区升版仍可用且幂等
-    await bumpWorkspaceVersion("1.15.0-preview.1", sandbox);
-    assert.equal(await assertWorkspaceVersionsAligned(sandbox), "1.15.0-preview.1");
-    await bumpWorkspaceVersion("1.15.0-preview.1", sandbox);
-    assert.equal(await assertWorkspaceVersionsAligned(sandbox), "1.15.0-preview.1");
+    await bumpWorkspaceVersion("9.10.0-preview.1", sandbox);
+    assert.equal(await assertWorkspaceVersionsAligned(sandbox), "9.10.0-preview.1");
+    await bumpWorkspaceVersion("9.10.0-preview.1", sandbox);
+    assert.equal(await assertWorkspaceVersionsAligned(sandbox), "9.10.0-preview.1");
 
     const brokenPath = path.join(sandbox, bumpFiles.updaterCargoToml);
-    const broken = (await readFile(brokenPath, "utf8")).replace("1.15.0-preview.1", "0.0.1");
+    const broken = (await readFile(brokenPath, "utf8")).replace("9.10.0-preview.1", "0.0.1");
     await writeFile(brokenPath, broken);
     await assert.rejects(() => assertTrackVersionsAligned("native", sandbox), /Version mismatch/);
     await assert.rejects(() => assertWorkspaceVersionsAligned(sandbox), /Version mismatch/);

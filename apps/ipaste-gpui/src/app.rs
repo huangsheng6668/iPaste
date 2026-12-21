@@ -16,6 +16,7 @@ use ipaste_platform::native_clipboard::NativeClipboardPort;
 use ipaste_platform::native_hotkey::QueuedHotkeyPort;
 use ipaste_platform::native_paste::NativePastePort;
 use ipaste_platform::paths::{AppPaths, DataProfile, PRODUCTION_BUNDLE_ID};
+use ipaste_platform::permissions::{NativePermissionPort, StaticPermissionPort};
 use ipaste_platform::ports::{
     NoopClipboardPort, NoopHotkeyPort, NoopPastePort, NoopScreenCapturePort, PlatformPorts,
 };
@@ -261,6 +262,7 @@ pub fn preview_safe_ports() -> PlatformPorts {
         paste: Arc::new(NoopPastePort),
         hotkeys: Arc::new(NoopHotkeyPort),
         screen_capture: Arc::new(NoopScreenCapturePort),
+        permissions: Arc::new(StaticPermissionPort::default()),
     }
 }
 
@@ -285,6 +287,7 @@ pub fn production_ports() -> (PlatformPorts, Arc<QueuedHotkeyPort>) {
         paste,
         hotkeys: Arc::clone(&hotkeys) as Arc<dyn ipaste_platform::ports::HotkeyPort>,
         screen_capture: Arc::new(NoopScreenCapturePort),
+        permissions: Arc::new(NativePermissionPort),
     };
     (ports, hotkeys)
 }
@@ -422,8 +425,9 @@ pub fn open_clip_viewer_window_for_item(
         is_resizable: true,
         ..Default::default()
     };
-    if let Ok(handle) = cx.open_window(options, |window, cx| {
-        cx.new(|cx| ClipViewerWindow::new(window, cx))
+    let viewer_cmds = commands.clone();
+    if let Ok(handle) = cx.open_window(options, move |window, cx| {
+        cx.new(|cx| ClipViewerWindow::new_with_commands(viewer_cmds, window, cx))
     }) {
         if let Some(handoff) = handoff {
             let req_id = handoff.request_id;
@@ -486,20 +490,9 @@ pub fn open_settings_window_with_runtime(
     if let Ok(handle) = cx.open_window(options, |window, cx| {
         cx.new(|cx| SettingsWindow::new(window, cx))
     }) {
-        let _ = handle.update(cx, |view, _window, cx| {
-            view.set_runtime_handles(commands.clone(), before_install_hook);
-            if let Some(cmds) = commands {
-                let task = cmds.snapshot();
-                cx.spawn(async move |this, cx| {
-                    if let Ok(snap) = task.await {
-                        let _ = this.update(cx, |view, cx| {
-                            view.settings = snap.settings;
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
-            }
+        let _ = handle.update(cx, |view, window, cx| {
+            view.set_runtime_handles(commands, before_install_hook);
+            view.start_runtime_bootstrap(window, cx);
         });
     }
 }

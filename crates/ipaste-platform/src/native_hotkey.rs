@@ -41,6 +41,31 @@ pub fn normalize_platform_shortcut(spec: &str) -> String {
             "ctrl" | "control" => "Control".to_string(),
             "option" | "alt" => "Alt".to_string(),
             "shift" => "Shift".to_string(),
+            "space" | "spacebar" | " " => "Space".to_string(),
+            "enter" | "return" => "Enter".to_string(),
+            "tab" => "Tab".to_string(),
+            "backspace" => "Backspace".to_string(),
+            "delete" => "Delete".to_string(),
+            "home" => "Home".to_string(),
+            "end" => "End".to_string(),
+            "pageup" => "PageUp".to_string(),
+            "pagedown" => "PageDown".to_string(),
+            "insert" => "Insert".to_string(),
+            "up" | "arrowup" => "ArrowUp".to_string(),
+            "down" | "arrowdown" => "ArrowDown".to_string(),
+            "left" | "arrowleft" => "ArrowLeft".to_string(),
+            "right" | "arrowright" => "ArrowRight".to_string(),
+            "," | "comma" => "Comma".to_string(),
+            "." | "period" => "Period".to_string(),
+            "/" | "slash" => "Slash".to_string(),
+            ";" | "semicolon" => "Semicolon".to_string(),
+            "'" | "quote" => "Quote".to_string(),
+            "[" | "bracketleft" => "BracketLeft".to_string(),
+            "]" | "bracketright" => "BracketRight".to_string(),
+            "\\" | "backslash" => "Backslash".to_string(),
+            "-" | "minus" => "Minus".to_string(),
+            "=" | "equal" => "Equal".to_string(),
+            "`" | "backquote" => "Backquote".to_string(),
             other => other.to_ascii_uppercase(),
         })
         .collect::<Vec<_>>()
@@ -53,6 +78,8 @@ struct HotkeyIds {
     ocr_id: Option<u32>,
     main_hotkey: Option<HotKey>,
     ocr_hotkey: Option<HotKey>,
+    main_spec: Option<String>,
+    ocr_spec: Option<String>,
     enabled: bool,
 }
 
@@ -83,16 +110,27 @@ impl NativeHotkeyHost {
             .ids
             .lock()
             .map_err(|_| AppError::internal("热键状态锁中毒"))?;
-        if let Some(prev) = guard.main_hotkey.take() {
-            let _ = self.manager.unregister(prev);
+        let prev = guard.main_hotkey.take();
+        if let Some(prev_hk) = prev {
+            let _ = self.manager.unregister(prev_hk);
         }
         if guard.enabled {
-            self.manager
-                .register(parsed)
-                .map_err(|e| AppError::invalid_input(format!("注册快捷键 `{spec}` 失败：{e}")))?;
+            if let Err(err) = self.manager.register(parsed) {
+                // 注册新热键失败时恢复旧热键，避免用户原有快捷键失效
+                if let Some(prev_hk) = prev {
+                    let _ = self.manager.register(prev_hk);
+                    guard.main_hotkey = Some(prev_hk);
+                }
+                return Err(AppError::invalid_input(format!(
+                    "注册快捷键 `{spec}` 失败：{err}"
+                )));
+            }
+            guard.main_hotkey = Some(parsed);
+            guard.main_id = Some(parsed.id());
+        } else {
+            guard.main_id = None;
         }
-        guard.main_id = Some(parsed.id());
-        guard.main_hotkey = Some(parsed);
+        guard.main_spec = Some(spec.to_string());
         Ok(())
     }
 
@@ -102,21 +140,70 @@ impl NativeHotkeyHost {
             .ids
             .lock()
             .map_err(|_| AppError::internal("热键状态锁中毒"))?;
-        if let Some(prev) = guard.ocr_hotkey.take() {
-            let _ = self.manager.unregister(prev);
+        let prev = guard.ocr_hotkey.take();
+        if let Some(prev_hk) = prev {
+            let _ = self.manager.unregister(prev_hk);
         }
         if guard.enabled {
-            self.manager.register(parsed).map_err(|e| {
-                AppError::invalid_input(format!("注册 OCR 快捷键 `{spec}` 失败：{e}"))
-            })?;
+            if let Err(err) = self.manager.register(parsed) {
+                if let Some(prev_hk) = prev {
+                    let _ = self.manager.register(prev_hk);
+                    guard.ocr_hotkey = Some(prev_hk);
+                }
+                return Err(AppError::invalid_input(format!(
+                    "注册 OCR 快捷键 `{spec}` 失败：{err}"
+                )));
+            }
+            guard.ocr_hotkey = Some(parsed);
+            guard.ocr_id = Some(parsed.id());
+        } else {
+            guard.ocr_id = None;
         }
-        guard.ocr_id = Some(parsed.id());
-        guard.ocr_hotkey = Some(parsed);
+        guard.ocr_spec = Some(spec.to_string());
         Ok(())
+    }
+
+    /// 录制快捷键时暂停全局热键（保留 spec 以便恢复），结束后再重新向 OS 注册。
+    pub fn set_enabled(&self, enabled: bool) {
+        let Ok(mut guard) = self.ids.lock() else {
+            return;
+        };
+        if guard.enabled == enabled {
+            return;
+        }
+        guard.enabled = enabled;
+        if !enabled {
+            if let Some(hk) = guard.main_hotkey.take() {
+                let _ = self.manager.unregister(hk);
+            }
+            if let Some(hk) = guard.ocr_hotkey.take() {
+                let _ = self.manager.unregister(hk);
+            }
+            guard.main_id = None;
+            guard.ocr_id = None;
+        } else {
+            if let Some(spec) = guard.main_spec.clone() {
+                if let Ok(parsed) = parse_hotkey_spec(&spec) {
+                    if self.manager.register(parsed).is_ok() {
+                        guard.main_id = Some(parsed.id());
+                        guard.main_hotkey = Some(parsed);
+                    }
+                }
+            }
+            if let Some(spec) = guard.ocr_spec.clone() {
+                if let Ok(parsed) = parse_hotkey_spec(&spec) {
+                    if self.manager.register(parsed).is_ok() {
+                        guard.ocr_id = Some(parsed.id());
+                        guard.ocr_hotkey = Some(parsed);
+                    }
+                }
+            }
+        }
     }
 
     pub fn unregister_all(&self) {
         if let Ok(mut guard) = self.ids.lock() {
+            guard.enabled = false;
             if let Some(hk) = guard.main_hotkey.take() {
                 let _ = self.manager.unregister(hk);
             }
@@ -223,6 +310,39 @@ mod tests {
         assert!(parse_hotkey_spec("CommandOrControl+Shift+V").is_ok());
         assert!(parse_hotkey_spec("CommandOrControl+Shift+O").is_ok());
         assert!(parse_hotkey_spec("Alt+Space").is_ok());
+        assert!(parse_hotkey_spec("Ctrl+Alt+F2").is_ok());
+        assert!(parse_hotkey_spec("Control+Shift+Comma").is_ok());
+        assert!(parse_hotkey_spec("Control+Alt+Up").is_ok());
         assert!(parse_hotkey_spec("NotAKey+++").is_err());
+    }
+
+    #[test]
+    fn queued_hotkey_port_records_update_and_toggle_commands() {
+        let port = QueuedHotkeyPort::new();
+        assert!(port.update_main_shortcut("NotAKey+++").is_err());
+        assert!(port.drain_commands().is_empty());
+
+        port.update_main_shortcut("CommandOrControl+Alt+K")
+            .expect("update main");
+        port.update_ocr_shortcut("Control+Shift+Comma")
+            .expect("update ocr");
+        port.set_enabled(false).expect("disable");
+        port.set_enabled(true).expect("enable");
+        port.unregister_all();
+
+        let cmds = port.drain_commands();
+        assert_eq!(cmds.len(), 5);
+        assert!(matches!(
+            &cmds[0],
+            HotkeyCommand::UpdateMain(s) if s == "CommandOrControl+Alt+K"
+        ));
+        assert!(matches!(
+            &cmds[1],
+            HotkeyCommand::UpdateOcr(s) if s == "Control+Shift+Comma"
+        ));
+        assert!(matches!(cmds[2], HotkeyCommand::SetEnabled(false)));
+        assert!(matches!(cmds[3], HotkeyCommand::SetEnabled(true)));
+        assert!(matches!(cmds[4], HotkeyCommand::UnregisterAll));
+        assert!(port.drain_commands().is_empty());
     }
 }

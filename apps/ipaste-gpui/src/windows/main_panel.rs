@@ -3,14 +3,14 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, Context, Entity, Focusable, IntoElement, KeyDownEvent, Render,
-    Subscription, Window,
+    div, prelude::*, px, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
+    Render, Subscription, Window,
 };
 use ipaste_core::events::AppEvent;
 use ipaste_core::model::{CollectionKind, Language, PanelLayout, PasteRequest};
 
 use crate::app::{
-    open_clip_viewer_window_for_item, open_lan_sync_window, open_settings_window_with_commands,
+    open_clip_viewer_window_for_item, open_lan_sync_window, open_settings_window_with_runtime,
     open_update_dialog_window_with_hook,
 };
 use crate::events::EventBus;
@@ -38,9 +38,16 @@ use crate::windows::update_dialog::BeforeInstallHook;
 
 const HISTORY_PAGE_LIMIT: usize = 80;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingPageAdvance {
+    ScrollRows(usize),
+    SelectBy(usize),
+}
+
 pub struct MainPanelWindow {
     pub state: MainPanelState,
     pub search_input: Entity<TextInputWindow>,
+    panel_focus_handle: FocusHandle,
     pub layout: PanelLayout,
     pub language: Language,
     pub theme_mode: ThemeMode,
@@ -49,6 +56,8 @@ pub struct MainPanelWindow {
     bench_start: Option<Instant>,
     bench_emitted: bool,
     last_viewport_height_px: f32,
+    measured_list_height_px: Option<f32>,
+    pending_page_advance: Option<PendingPageAdvance>,
     next_aux_request_id: u64,
     commands: Option<AppCommands>,
     is_production: bool,
@@ -91,6 +100,7 @@ impl MainPanelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let panel_focus_handle = cx.focus_handle();
         let search_input = cx.new(|cx| {
             let mut input = TextInputWindow::new(window, cx);
             input.set_close_window_on_escape(false);
@@ -109,12 +119,26 @@ impl MainPanelWindow {
                 TextInputEvent::EscapePressed => {
                     this.dispatch_and_run(PanelEvent::Command(PanelCommand::Escape), window, cx);
                 }
+                TextInputEvent::BackspaceOnEmpty => {
+                    this.dispatch_and_run(PanelEvent::Command(PanelCommand::Delete), window, cx);
+                }
+                TextInputEvent::Submitted(_) => {
+                    this.dispatch_and_run(PanelEvent::Command(PanelCommand::Activate), window, cx);
+                }
             },
         );
 
+        let state = MainPanelState {
+            search_request_id: commands
+                .as_ref()
+                .map_or(0, AppCommands::current_query_request_id),
+            ..Default::default()
+        };
+
         let mut panel = Self {
-            state: MainPanelState::default(),
+            state,
             search_input,
+            panel_focus_handle,
             layout: layout_override.unwrap_or(PanelLayout::Top),
             language: Language::ZhCn,
             theme_mode: ThemeMode::System,
@@ -122,7 +146,9 @@ impl MainPanelWindow {
             layout_override,
             bench_start,
             bench_emitted: false,
-            last_viewport_height_px: 440.0,
+            last_viewport_height_px: 382.0,
+            measured_list_height_px: None,
+            pending_page_advance: None,
             next_aux_request_id: 1,
             commands,
             is_production,
@@ -179,6 +205,7 @@ impl MainPanelWindow {
         let Some(cmds) = self.commands.clone() else {
             return;
         };
+        let init_req_id = self.state.search_request_id;
         let task = cmds.snapshot();
         cx.spawn_in(window, async move |this, cx| {
             let outcome = task.await;
@@ -197,12 +224,13 @@ impl MainPanelWindow {
                     );
                     panel.dispatch(
                         PanelEvent::HistoryPageLoaded {
-                            request_id: 0,
+                            request_id: init_req_id,
                             page: snap.page,
                             append: false,
                         },
                         cx,
                     );
+                    panel.maybe_trigger_load_more(window, cx);
                     if let Some(started) = panel.bench_start {
                         if !panel.bench_emitted {
                             panel.bench_emitted = true;
@@ -230,8 +258,22 @@ impl MainPanelWindow {
     }
 
     pub fn dispatch(&mut self, event: PanelEvent, cx: &mut Context<Self>) -> Vec<PanelEffect> {
+        self.state.page_step = self.visible_rows();
+        let prev_collection = self.state.collection.clone();
+        let should_keep_selection_in_view = matches!(
+            &event,
+            PanelEvent::SelectItem(_)
+                | PanelEvent::Command(PanelCommand::Move { .. } | PanelCommand::PageMove { .. })
+                | PanelEvent::RowRemoved { .. }
+                | PanelEvent::HistoryPageLoaded { append: false, .. }
+                | PanelEvent::SearchResultLoaded { append: false, .. }
+                | PanelEvent::CategoryItemsLoaded { .. }
+        );
         let effects = reduce_panel(&mut self.state, event);
-        self.keep_selection_in_view();
+        self.clamp_scroll_anchor();
+        if should_keep_selection_in_view || self.state.collection != prev_collection {
+            self.keep_selection_in_view();
+        }
         cx.notify();
         effects
     }
@@ -243,6 +285,42 @@ impl MainPanelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        match &event {
+            PanelEvent::SearchTextChanged(_)
+            | PanelEvent::SetTypeFilter(_)
+            | PanelEvent::Command(PanelCommand::ToggleType { .. })
+            | PanelEvent::Command(PanelCommand::CycleCategory { .. })
+            | PanelEvent::Command(PanelCommand::SelectCategoryIndex { .. })
+            | PanelEvent::Command(PanelCommand::Escape) => {
+                self.pending_page_advance = None;
+            }
+            PanelEvent::Command(PanelCommand::PageMove { delta })
+                if *delta > 0 && self.is_history_has_more() =>
+            {
+                let ids_len = self.state.visible_ids().len();
+                let cur_idx = self.state.selected_index().unwrap_or(0);
+                let step = self.visible_rows().max(1);
+                let desired = cur_idx.saturating_add((*delta as usize).saturating_mul(step));
+                if desired >= ids_len {
+                    self.pending_page_advance = Some(PendingPageAdvance::SelectBy(
+                        (desired - ids_len.saturating_sub(1)).clamp(1, step),
+                    ));
+                }
+            }
+            PanelEvent::Command(PanelCommand::Move { delta })
+                if *delta > 0 && self.is_history_has_more() =>
+            {
+                let ids_len = self.state.visible_ids().len();
+                let cur_idx = self.state.selected_index().unwrap_or(0);
+                let desired = cur_idx.saturating_add(*delta as usize);
+                if desired >= ids_len {
+                    self.pending_page_advance = Some(PendingPageAdvance::SelectBy(
+                        (desired - ids_len.saturating_sub(1)).max(1),
+                    ));
+                }
+            }
+            _ => {}
+        }
         let effects = self.dispatch(event, cx);
         for effect in effects {
             self.run_effect(effect, window, cx);
@@ -273,21 +351,35 @@ impl MainPanelWindow {
                         String::new(),
                         type_filter.as_db_str().to_string(),
                     );
-                    cx.spawn(async move |this, cx| {
+                    cx.spawn_in(window, async move |this, cx| {
                         let outcome = task.await;
-                        let _ = this.update(cx, |panel, cx| match outcome {
+                        let _ = this.update_in(cx, |panel, window, cx| match outcome {
                             Ok(Some(page)) => {
+                                let append = offset > 0;
+                                let prev_len = panel.current_rows().len();
                                 panel.dispatch(
                                     PanelEvent::HistoryPageLoaded {
                                         request_id,
                                         page,
-                                        append: offset > 0,
+                                        append,
                                     },
                                     cx,
                                 );
+                                if append {
+                                    panel.apply_pending_page_advance(prev_len, window, cx);
+                                }
+                                panel.maybe_trigger_load_more(window, cx);
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                if request_id == panel.state.search_request_id {
+                                    panel.state.loading = false;
+                                    panel.state.loading_more = false;
+                                    panel.pending_page_advance = None;
+                                    cx.notify();
+                                }
+                            }
                             Err(err) => {
+                                panel.pending_page_advance = None;
                                 panel.dispatch(PanelEvent::LoadError(err.to_string()), cx);
                             }
                         });
@@ -301,17 +393,35 @@ impl MainPanelWindow {
                         search,
                         type_filter.as_db_str().to_string(),
                     );
-                    cx.spawn(async move |this, cx| {
+                    cx.spawn_in(window, async move |this, cx| {
                         let outcome = task.await;
-                        let _ = this.update(cx, |panel, cx| match outcome {
+                        let _ = this.update_in(cx, |panel, window, cx| match outcome {
                             Ok(Some(result)) => {
+                                let append = offset > 0;
+                                let prev_len = panel.current_rows().len();
                                 panel.dispatch(
-                                    PanelEvent::SearchResultLoaded { request_id, result },
+                                    PanelEvent::SearchResultLoaded {
+                                        request_id,
+                                        result,
+                                        append,
+                                    },
                                     cx,
                                 );
+                                if append {
+                                    panel.apply_pending_page_advance(prev_len, window, cx);
+                                }
+                                panel.maybe_trigger_load_more(window, cx);
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                if request_id == panel.state.search_request_id {
+                                    panel.state.loading = false;
+                                    panel.state.loading_more = false;
+                                    panel.pending_page_advance = None;
+                                    cx.notify();
+                                }
+                            }
                             Err(err) => {
+                                panel.pending_page_advance = None;
                                 panel.dispatch(PanelEvent::LoadError(err.to_string()), cx);
                             }
                         });
@@ -417,18 +527,27 @@ impl MainPanelWindow {
                 .detach();
             }
             PanelEffect::DeleteItem { id, collection } => {
-                if !matches!(collection, PanelCollection::History) {
-                    return;
-                }
                 let Some(cmds) = self.commands.clone() else {
                     return;
                 };
-                let task = cmds.delete_clip(id.clone());
-                cx.spawn(async move |this, cx| {
+                let is_category_item = matches!(collection, PanelCollection::Category { .. })
+                    || self
+                        .state
+                        .fallback_groups
+                        .iter()
+                        .any(|g| g.items.iter().any(|i| i.id == id));
+                let task = if is_category_item {
+                    cmds.delete_category_item(id.clone())
+                } else {
+                    cmds.delete_clip(id.clone())
+                };
+                cx.spawn_in(window, async move |this, cx| {
                     let outcome = task.await;
-                    let _ = this.update(cx, |panel, cx| match outcome {
+                    let _ = this.update_in(cx, |panel, window, cx| match outcome {
                         Ok(true) => {
                             panel.dispatch(PanelEvent::RowRemoved { id }, cx);
+                            panel.clamp_scroll_anchor();
+                            panel.maybe_trigger_load_more(window, cx);
                             panel.dispatch(PanelEvent::ActionToast("已删除记录".to_string()), cx);
                         }
                         Ok(false) => {}
@@ -490,11 +609,87 @@ impl MainPanelWindow {
             })
     }
 
+    fn visible_rows(&self) -> usize {
+        let h = self
+            .measured_list_height_px
+            .unwrap_or(self.last_viewport_height_px);
+        ((h / ROW_HEIGHT).floor() as usize).max(1)
+    }
+
+    fn clamp_scroll_anchor(&mut self) {
+        let total = self.current_rows().len();
+        let max_anchor = total.saturating_sub(self.visible_rows());
+        self.state.scroll_anchor = self.state.scroll_anchor.min(max_anchor);
+    }
+
+    fn is_history_has_more(&self) -> bool {
+        matches!(self.state.collection, PanelCollection::History)
+            && self.state.fallback_groups.is_empty()
+            && self.state.page.has_more
+    }
+
+    fn should_load_more(&self, total_rows: usize) -> bool {
+        if !self.is_history_has_more() || self.state.loading || self.state.loading_more {
+            return false;
+        }
+        let near_viewport_end = self.state.scroll_anchor + self.visible_rows() + 10 >= total_rows;
+        let near_selection_end = self
+            .state
+            .selected_index()
+            .is_some_and(|idx| idx + 10 >= total_rows);
+        near_viewport_end || near_selection_end
+    }
+
+    fn maybe_trigger_load_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.should_load_more(self.current_rows().len()) {
+            self.dispatch_and_run(PanelEvent::LoadMoreHistory, window, cx);
+        }
+    }
+
+    fn apply_pending_page_advance(
+        &mut self,
+        prev_len: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(advance) = self.pending_page_advance.take() else {
+            return;
+        };
+        let ids = self.state.visible_ids();
+        let new_len = ids.len();
+        if new_len <= prev_len {
+            return;
+        }
+        let step = self.visible_rows().max(1);
+        match advance {
+            PendingPageAdvance::ScrollRows(rows) => {
+                let max_anchor = new_len.saturating_sub(step);
+                let next = self
+                    .state
+                    .scroll_anchor
+                    .saturating_add(rows)
+                    .min(max_anchor);
+                if next != self.state.scroll_anchor {
+                    self.state.scroll_anchor = next;
+                    cx.notify();
+                }
+            }
+            PendingPageAdvance::SelectBy(rows) => {
+                let cur = self.state.selected_index().unwrap_or(0);
+                let target = cur.saturating_add(rows).min(new_len.saturating_sub(1));
+                self.state.selected_id = Some(ids[target].clone());
+                self.keep_selection_in_view();
+                cx.notify();
+            }
+        }
+        self.maybe_trigger_load_more(window, cx);
+    }
+
     fn keep_selection_in_view(&mut self) {
         let Some(sel_idx) = self.state.selected_index() else {
             return;
         };
-        let visible_rows = ((self.last_viewport_height_px / ROW_HEIGHT).floor() as usize).max(1);
+        let visible_rows = self.visible_rows();
         if sel_idx < self.state.scroll_anchor {
             self.state.scroll_anchor = sel_idx;
         } else if sel_idx >= self.state.scroll_anchor + visible_rows {
@@ -520,25 +715,59 @@ impl MainPanelWindow {
         cx.notify();
     }
 
-    fn scroll_list_by(&mut self, delta_rows: isize, total_rows: usize, cx: &mut Context<Self>) {
+    pub fn scroll_list_by(
+        &mut self,
+        delta_rows: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let total_rows = self.current_rows().len();
         if total_rows == 0 {
             return;
         }
-        let visible_rows = ((self.last_viewport_height_px / ROW_HEIGHT).floor() as usize).max(1);
+        let visible_rows = self.visible_rows().max(1);
         let max_anchor = total_rows.saturating_sub(visible_rows);
-        let next = if delta_rows < 0 {
-            self.state
+        if delta_rows < 0 {
+            self.pending_page_advance = None;
+            let next = self
+                .state
                 .scroll_anchor
-                .saturating_sub(delta_rows.unsigned_abs())
-        } else {
-            self.state
-                .scroll_anchor
-                .saturating_add(delta_rows as usize)
-                .min(max_anchor)
-        };
-        if next != self.state.scroll_anchor {
-            self.state.scroll_anchor = next;
-            cx.notify();
+                .saturating_sub(delta_rows.unsigned_abs());
+            if next != self.state.scroll_anchor {
+                self.state.scroll_anchor = next;
+                cx.notify();
+            }
+        } else if delta_rows > 0 {
+            let desired = self.state.scroll_anchor.saturating_add(delta_rows as usize);
+            let next = desired.min(max_anchor);
+            if next != self.state.scroll_anchor {
+                self.state.scroll_anchor = next;
+                cx.notify();
+            }
+            if desired > max_anchor && self.is_history_has_more() {
+                let shortfall = desired - max_anchor;
+                let next_rem = match self.pending_page_advance {
+                    Some(PendingPageAdvance::ScrollRows(prev)) => prev.saturating_add(shortfall),
+                    _ => shortfall,
+                }
+                .min(visible_rows);
+                self.pending_page_advance = Some(PendingPageAdvance::ScrollRows(next_rem));
+            }
+            self.maybe_trigger_load_more(window, cx);
+        }
+    }
+
+    pub fn page_list_by(
+        &mut self,
+        delta_pages: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let step = self.visible_rows().max(1) as isize;
+        if delta_pages < 0 {
+            self.scroll_list_by(-step, window, cx);
+        } else if delta_pages > 0 {
+            self.scroll_list_by(step, window, cx);
         }
     }
 
@@ -560,7 +789,11 @@ impl MainPanelWindow {
         let key_str = ev.keystroke.key.as_str();
 
         if primary && !mods.alt && !mods.shift && key_str == "," {
-            open_settings_window_with_commands(cx, self.commands.clone());
+            open_settings_window_with_runtime(
+                cx,
+                self.commands.clone(),
+                self.before_install_hook.clone(),
+            );
             cx.stop_propagation();
             return;
         }
@@ -575,9 +808,14 @@ impl MainPanelWindow {
             return;
         }
 
-        // 搜索框聚焦时的 Escape 由 TextInputWindow::on_escape 经事件发出，避免重复执行
+        // 搜索框聚焦时的 Escape / Enter / Backspace / Delete 已由 TextInputWindow 动作转事件发出，避免重复执行
         if is_search_target
-            && (key_str.eq_ignore_ascii_case("escape") || key_str.eq_ignore_ascii_case("esc"))
+            && (key_str.eq_ignore_ascii_case("escape")
+                || key_str.eq_ignore_ascii_case("esc")
+                || key_str.eq_ignore_ascii_case("enter")
+                || key_str.eq_ignore_ascii_case("return")
+                || key_str.eq_ignore_ascii_case("backspace")
+                || key_str.eq_ignore_ascii_case("delete"))
         {
             return;
         }
@@ -706,8 +944,19 @@ impl Render for MainPanelWindow {
 
         let win_bounds = window.bounds().size;
         let win_w = f32::from(win_bounds.width);
-        let viewport_h = f32::from(win_bounds.height).max(200.0) - 160.0;
+        let estimated_h = (f32::from(win_bounds.height) - 210.0 - 28.0).max(ROW_HEIGHT);
+        let viewport_h = self.measured_list_height_px.unwrap_or(estimated_h);
         self.last_viewport_height_px = viewport_h;
+        self.state.page_step = self.visible_rows();
+
+        let is_history_paged = matches!(self.state.collection, PanelCollection::History)
+            && self.state.fallback_groups.is_empty();
+        let display_total_count = if is_history_paged {
+            self.state.page.total_count.max(total_rows)
+        } else {
+            total_rows
+        };
+        let has_more = is_history_paged && self.state.page.has_more;
 
         let panel_entity_search = cx.entity().downgrade();
         let panel_entity_row = cx.entity().downgrade();
@@ -721,6 +970,9 @@ impl Render for MainPanelWindow {
             ClipListViewport {
                 scroll_anchor: self.state.scroll_anchor,
                 height_px: viewport_h,
+                total_count: display_total_count,
+                has_more,
+                loading_more: self.state.loading_more,
                 has_search: !self.state.search_text.is_empty(),
                 zh,
             },
@@ -729,6 +981,7 @@ impl Render for MainPanelWindow {
             move |action, window, cx| {
                 let _ = panel_entity_row.update(cx, |panel, cx| match action {
                     ClipListAction::Select(id) => {
+                        window.focus(&panel.panel_focus_handle);
                         panel.dispatch_and_run(PanelEvent::SelectItem(id), window, cx);
                     }
                     ClipListAction::Activate(id) => {
@@ -740,7 +993,36 @@ impl Render for MainPanelWindow {
                         );
                     }
                     ClipListAction::ScrollRows(delta) => {
-                        panel.scroll_list_by(delta, total_rows, cx);
+                        panel.scroll_list_by(delta, window, cx);
+                    }
+                    ClipListAction::PageUp => {
+                        panel.page_list_by(-1, window, cx);
+                    }
+                    ClipListAction::PageDown => {
+                        panel.page_list_by(1, window, cx);
+                    }
+                    ClipListAction::LoadMore => {
+                        let rows_len = panel.current_rows().len();
+                        let step = panel.visible_rows().max(1);
+                        if panel.state.scroll_anchor >= rows_len.saturating_sub(step)
+                            && panel.is_history_has_more()
+                        {
+                            panel.pending_page_advance = Some(PendingPageAdvance::ScrollRows(step));
+                        }
+                        panel.dispatch_and_run(PanelEvent::LoadMoreHistory, window, cx);
+                    }
+                    ClipListAction::ViewportResized(h) => {
+                        if panel
+                            .measured_list_height_px
+                            .is_none_or(|prev| (prev - h).abs() >= 2.0)
+                        {
+                            panel.measured_list_height_px = Some(h);
+                            panel.last_viewport_height_px = h;
+                            panel.state.page_step = panel.visible_rows();
+                            panel.clamp_scroll_anchor();
+                            panel.maybe_trigger_load_more(window, cx);
+                            cx.notify();
+                        }
                     }
                 });
             },
@@ -817,7 +1099,11 @@ impl Render for MainPanelWindow {
                             );
                         }
                         SearchBarAction::OpenSettings => {
-                            open_settings_window_with_commands(cx, panel.commands.clone());
+                            open_settings_window_with_runtime(
+                                cx,
+                                panel.commands.clone(),
+                                panel.before_install_hook.clone(),
+                            );
                         }
                     });
                 },
@@ -830,6 +1116,7 @@ impl Render for MainPanelWindow {
                 theme,
                 move |index, window, cx| {
                     let _ = panel_entity_tab.update(cx, |panel, cx| {
+                        window.focus(&panel.panel_focus_handle);
                         panel.dispatch_and_run(
                             PanelEvent::Command(PanelCommand::SelectCategoryIndex { index }),
                             window,
@@ -852,6 +1139,7 @@ impl Render for MainPanelWindow {
                         theme,
                         move |filter, window, cx| {
                             let _ = panel_entity_filter.update(cx, |panel, cx| {
+                                window.focus(&panel.panel_focus_handle);
                                 panel.dispatch_and_run(
                                     PanelEvent::SetTypeFilter(filter),
                                     window,
@@ -865,6 +1153,7 @@ impl Render for MainPanelWindow {
 
         div()
             .size_full()
+            .track_focus(&self.panel_focus_handle)
             .font_family(ui_font_family())
             .bg(theme.bg_app)
             .flex()
@@ -901,6 +1190,13 @@ impl Render for MainPanelWindow {
                                         InspectorAction::OpenViewer => {
                                             panel.dispatch_and_run(
                                                 PanelEvent::Command(PanelCommand::OpenViewer),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        InspectorAction::Delete => {
+                                            panel.dispatch_and_run(
+                                                PanelEvent::Command(PanelCommand::Delete),
                                                 window,
                                                 cx,
                                             );

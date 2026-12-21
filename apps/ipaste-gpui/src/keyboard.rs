@@ -57,6 +57,7 @@ pub struct PanelContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelCommand {
     Move { delta: i32 },
+    PageMove { delta: i32 },
     Activate,
     Copy,
     Delete,
@@ -141,19 +142,21 @@ pub fn command_for(event: &KeyEvent, ctx: PanelContext) -> Option<PanelCommand> 
         };
     }
 
-    // Backspace / Delete：删除选中条目（搜索框内不生效）
+    // Backspace / Delete：删除选中条目（仅当搜索框聚焦且存在搜索文本时交由搜索框退格）
     if key_lower == "backspace" || key_lower == "delete" {
-        return if ctx.is_search_target {
+        return if ctx.is_search_target && ctx.has_search_query {
             None
         } else {
             Some(PanelCommand::Delete)
         };
     }
 
-    // 方向键：搜索框内仅接管上下，左右放行给光标移动
+    // 方向键与翻页键：搜索框内仅接管上下与 PageUp/PageDown，左右放行给光标移动
     match key_lower.as_str() {
         "arrowdown" | "down" => Some(PanelCommand::Move { delta: 1 }),
         "arrowup" | "up" => Some(PanelCommand::Move { delta: -1 }),
+        "pagedown" | "page_down" => Some(PanelCommand::PageMove { delta: 1 }),
+        "pageup" | "page_up" => Some(PanelCommand::PageMove { delta: -1 }),
         "arrowright" | "right" => {
             if ctx.is_search_target {
                 None
@@ -319,5 +322,75 @@ mod tests {
             command_for(&KeyEvent::new("Escape"), ctx),
             Some(PanelCommand::Escape)
         );
+    }
+
+    #[test]
+    fn backspace_and_delete_remove_selected_when_search_empty_or_unfocused() {
+        let empty_search = PanelContext {
+            is_search_target: true,
+            has_search_query: false,
+            has_search_selection: false,
+            is_composing: false,
+        };
+        assert_eq!(
+            command_for(&KeyEvent::new("Backspace"), empty_search),
+            Some(PanelCommand::Delete)
+        );
+        assert_eq!(
+            command_for(&KeyEvent::new("Delete"), empty_search),
+            Some(PanelCommand::Delete)
+        );
+
+        let typing_search = PanelContext {
+            is_search_target: true,
+            has_search_query: true,
+            has_search_selection: false,
+            is_composing: false,
+        };
+        assert_eq!(
+            command_for(&KeyEvent::new("Backspace"), typing_search),
+            None
+        );
+        assert_eq!(command_for(&KeyEvent::new("Delete"), typing_search), None);
+
+        let list_focus = PanelContext::default();
+        assert_eq!(
+            command_for(&KeyEvent::new("Backspace"), list_focus),
+            Some(PanelCommand::Delete)
+        );
+    }
+
+    #[test]
+    fn page_up_and_page_down_dispatch_page_move_unless_composing() {
+        let list_ctx = PanelContext::default();
+        assert_eq!(
+            command_for(&KeyEvent::new("pagedown"), list_ctx),
+            Some(PanelCommand::PageMove { delta: 1 })
+        );
+        assert_eq!(
+            command_for(&KeyEvent::new("pageup"), list_ctx),
+            Some(PanelCommand::PageMove { delta: -1 })
+        );
+
+        let search_ctx = PanelContext {
+            is_search_target: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            command_for(&KeyEvent::new("PageDown"), search_ctx),
+            Some(PanelCommand::PageMove { delta: 1 })
+        );
+        assert_eq!(
+            command_for(&KeyEvent::new("PageUp"), search_ctx),
+            Some(PanelCommand::PageMove { delta: -1 })
+        );
+
+        let composing_ctx = PanelContext {
+            is_search_target: true,
+            is_composing: true,
+            ..Default::default()
+        };
+        assert_eq!(command_for(&KeyEvent::new("pagedown"), composing_ctx), None);
+        assert_eq!(command_for(&KeyEvent::new("pageup"), composing_ctx), None);
     }
 }

@@ -1,12 +1,15 @@
 //! 右侧实时检查器（Hairline Ledger 双栏：顶部操作栏 + 按类型定制的色块/链接/代码/文本预览 + 底部元数据账本）。
 
-use gpui::{div, prelude::*, px, App, FontWeight, IntoElement, MouseButton, Window};
+use gpui::{
+    div, img, prelude::*, px, App, FontWeight, IntoElement, MouseButton, ObjectFit, Window,
+};
 
 use crate::assets::icon;
 use crate::format::{
     clip_metric_text, color_hex_string, color_hsl_string, color_rgb_string, extract_hostname,
     format_relative_time, is_code_snippet, parse_hex_color, rgba_from_hex, truncate_preview_body,
 };
+use crate::image_util::resolve_image_file_path;
 use crate::theme::{mono_font_family, ThemeTokens, CARD_RADIUS, CONTROL_RADIUS};
 use crate::views::main_panel::clip_row::{clip_type_icon_name, ClipRowModel};
 
@@ -14,6 +17,7 @@ use crate::views::main_panel::clip_row::{clip_type_icon_name, ClipRowModel};
 pub enum InspectorAction {
     Copy,
     OpenViewer,
+    Delete,
     Paste,
 }
 
@@ -65,6 +69,8 @@ pub fn render_inspector(
 
     let on_copy = on_action.clone();
     let on_viewer = on_action.clone();
+    let on_viewer_body = on_action.clone();
+    let on_delete = on_action.clone();
     let on_paste = on_action;
 
     let swatch = if item.clip_type == "color" {
@@ -147,6 +153,9 @@ pub fn render_inspector(
                         on_viewer(InspectorAction::OpenViewer, w, cx);
                     },
                 ))
+                .child(inspector_icon_btn("trash", false, theme, move |w, cx| {
+                    on_delete(InspectorAction::Delete, w, cx);
+                }))
                 .child(inspector_icon_btn(
                     "corner-down-left",
                     true,
@@ -157,7 +166,9 @@ pub fn render_inspector(
                 )),
         );
 
-    let body = render_inspector_body(item, zh, theme);
+    let body = render_inspector_body(item, zh, theme, move |w, cx| {
+        on_viewer_body(InspectorAction::OpenViewer, w, cx);
+    });
 
     let type_label = match item.clip_type.as_str() {
         "image" => {
@@ -196,7 +207,11 @@ pub fn render_inspector(
             }
         }
     };
-    let stats_val = clip_metric_text(&item.clip_type, &item.full_text, zh);
+    let stats_val = if item.clip_type == "image" && !item.subtitle.trim().is_empty() {
+        item.subtitle.clone()
+    } else {
+        clip_metric_text(&item.clip_type, &item.full_text, zh)
+    };
     let time_val = format_relative_time(&item.timestamp, zh);
 
     let footer = div()
@@ -240,7 +255,12 @@ pub fn render_inspector(
         .child(footer)
 }
 
-fn render_inspector_body(item: &ClipRowModel, zh: bool, theme: ThemeTokens) -> impl IntoElement {
+fn render_inspector_body(
+    item: &ClipRowModel,
+    zh: bool,
+    theme: ThemeTokens,
+    on_open_viewer: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     let mut wrap = div()
         .flex_1()
         .w_full()
@@ -367,40 +387,148 @@ fn render_inspector_body(item: &ClipRowModel, zh: bool, theme: ThemeTokens) -> i
     }
 
     if item.clip_type == "image" {
-        wrap = wrap.child(
+        let image_path = resolve_image_file_path(&item.full_text);
+        let fallback_path_text = item.full_text.clone();
+        let stage_bg = theme.surface_code;
+        let preview_stage = if let Some(path) = image_path {
+            let fallback_text_color = theme.text_3;
+            let fallback_icon_color = theme.text_3;
+            let fallback_msg = if zh {
+                "图片文件不存在或无法解码"
+            } else {
+                "Image file missing or unreadable"
+            };
+            div()
+                .relative()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.))
+                .overflow_hidden()
+                .bg(stage_bg)
+                .p(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(path)
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        .with_fallback(move || {
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.))
+                                .p(px(12.))
+                                .child(icon("image", 24.0, fallback_icon_color))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(fallback_text_color)
+                                        .child(fallback_msg),
+                                )
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .truncate()
+                                        .font_family(mono_font_family())
+                                        .text_size(px(10.5))
+                                        .text_color(fallback_text_color)
+                                        .child(fallback_path_text.clone()),
+                                )
+                                .into_any_element()
+                        }),
+                )
+                .into_any_element()
+        } else {
             div()
                 .flex_1()
                 .w_full()
-                .rounded(px(CONTROL_RADIUS))
-                .border_1()
-                .border_color(theme.border_hairline)
-                .bg(theme.surface_code)
+                .min_h(px(0.))
                 .p(px(16.))
+                .bg(stage_bg)
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
                 .gap(px(8.))
-                .child(icon("image", 24.0, theme.accent_strong))
+                .child(icon("image", 24.0, theme.text_3))
                 .child(
                     div()
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_1)
+                        .text_color(theme.text_2)
                         .child(if zh {
-                            "按 Space 查看原图或提取 OCR"
+                            "缺少图片文件路径"
                         } else {
-                            "Press Space for full image & OCR"
+                            "Missing image file path"
                         }),
                 )
+                .into_any_element()
+        };
+
+        let dim_label = if !item.subtitle.trim().is_empty() {
+            item.subtitle.clone()
+        } else if zh {
+            "图片".to_string()
+        } else {
+            "Image".to_string()
+        };
+
+        wrap = wrap.child(
+            div()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.))
+                .rounded(px(CONTROL_RADIUS))
+                .border_1()
+                .border_color(theme.border_hairline)
+                .bg(theme.surface_code)
+                .overflow_hidden()
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme.border_accent))
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+                    cx.stop_propagation();
+                    on_open_viewer(window, cx);
+                })
+                .child(preview_stage)
                 .child(
                     div()
-                        .max_w_full()
-                        .truncate()
-                        .font_family(mono_font_family())
-                        .text_size(px(10.5))
-                        .text_color(theme.text_3)
-                        .child(item.full_text.clone()),
+                        .w_full()
+                        .h(px(28.))
+                        .flex_shrink_0()
+                        .px(px(10.))
+                        .border_t_1()
+                        .border_color(theme.border_hairline)
+                        .bg(theme.surface_inset)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(mono_font_family())
+                                .text_size(px(10.5))
+                                .text_color(theme.text_2)
+                                .child(dim_label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .text_color(theme.accent_strong)
+                                .child(if zh {
+                                    "点击或 Space 放大"
+                                } else {
+                                    "Click or Space"
+                                }),
+                        ),
                 ),
         );
         return wrap;

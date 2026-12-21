@@ -7,6 +7,7 @@ use ipaste_core::error::AppError;
 use ipaste_core::model::{CapturedClipboardItem, PasteRequest, PasteResult};
 
 use crate::instance::LegacyProcessProbe;
+use crate::permissions::PermissionPort;
 
 pub trait ClipboardPort: Send + Sync {
     fn read_current(&self) -> Result<Option<CapturedClipboardItem>, AppError>;
@@ -62,6 +63,7 @@ pub struct PlatformPorts {
     pub paste: Arc<dyn PastePort>,
     pub hotkeys: Arc<dyn HotkeyPort>,
     pub screen_capture: Arc<dyn ScreenCapturePort>,
+    pub permissions: Arc<dyn PermissionPort>,
 }
 
 /// Preview / 测试专用空操作安全端口：不触碰系统剪贴板、热键、屏幕或真实按键。
