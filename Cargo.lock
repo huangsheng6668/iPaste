@@ -4515,6 +4515,7 @@ dependencies = [
  "base64 0.22.1",
  "image 0.25.10",
  "ipaste-core",
+ "ocr-rs",
  "reqwest",
  "serde",
  "serde_json",
