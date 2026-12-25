@@ -45,8 +45,8 @@ pub fn scale_paddle_lines(lines: &mut [PaddleLine], inv_scale: f64) {
 /// 每行 split_line_tokens 切词；
 /// - 横向文本（height <= width）：token 按 char 数比例横向切分行框；
 /// - 纵向文本（height > width）：token 按 char 数比例纵向切分行框；
-/// lineIndex=行号, wordIndex=token 序号；
-/// confidence 映射到 0–100。
+///
+/// lineIndex=行号, wordIndex=token 序号；confidence 映射到 0–100。
 pub fn paddle_lines_to_words(
     lines: &[PaddleLine],
     image_width: u32,
@@ -65,54 +65,54 @@ pub fn paddle_lines_to_words(
 
         let char_count = line.text.chars().count() as f64;
         let is_vertical = line.height > line.width;
-
-        if is_vertical {
-            let unit = line.height / char_count;
-            for (word_index, token) in tokens.iter().enumerate() {
-                let left = line.left.clamp(0.0, image_width);
-                let width = line.width.max(1.0).min((image_width - left).max(1.0));
-                let top = (line.top + token.char_start as f64 * unit).clamp(0.0, image_height);
-                let height = (token.char_len as f64 * unit)
-                    .max(1.0)
-                    .min((image_height - top).max(1.0));
-
-                words.push(OcrWord {
-                    text: token.text.clone(),
-                    left,
-                    top,
-                    width,
-                    height,
-                    confidence: (line.confidence * 100.0).clamp(0.0, 100.0),
-                    line_index: line_index as i64,
-                    word_index: word_index as i64,
-                });
-            }
+        // 比例切分：unit = 切分轴上行框长度 / 行 char 总数（token 含空白间隔，均摊到每 char）
+        let unit = if is_vertical {
+            line.height / char_count
         } else {
-            // 比例切分：unit = 行宽 / 行 char 总数（token 含空白间隔，均摊到每 char）
-            let unit = line.width / char_count;
-            for (word_index, token) in tokens.iter().enumerate() {
-                let left = (line.left + token.char_start as f64 * unit).clamp(0.0, image_width);
-                let width = (token.char_len as f64 * unit)
-                    .max(1.0)
-                    .min((image_width - left).max(1.0));
-                let top = line.top.clamp(0.0, image_height);
-                let height = line.height.max(1.0).min((image_height - top).max(1.0));
+            line.width / char_count
+        };
 
-                words.push(OcrWord {
-                    text: token.text.clone(),
-                    left,
-                    top,
-                    width,
-                    height,
-                    confidence: (line.confidence * 100.0).clamp(0.0, 100.0),
-                    line_index: line_index as i64,
-                    word_index: word_index as i64,
-                });
-            }
+        for (word_index, token) in tokens.iter().enumerate() {
+            let char_start = token.char_start as f64;
+            let char_len = token.char_len as f64;
+            let (left, top, width, height) = if is_vertical {
+                let (top, height) = split_span(line.top, char_start, char_len, unit, image_height);
+                let (left, width) = full_span(line.left, line.width, image_width);
+                (left, top, width, height)
+            } else {
+                let (left, width) = split_span(line.left, char_start, char_len, unit, image_width);
+                let (top, height) = full_span(line.top, line.height, image_height);
+                (left, top, width, height)
+            };
+
+            words.push(OcrWord {
+                text: token.text.clone(),
+                left,
+                top,
+                width,
+                height,
+                confidence: (line.confidence * 100.0).clamp(0.0, 100.0),
+                line_index: line_index as i64,
+                word_index: word_index as i64,
+            });
         }
     }
 
     words
+}
+
+/// 切分轴上的 token 区间（起点, 长度）：按 token 的 char 占比切分，并夹在 `[0, limit]` 内。
+fn split_span(origin: f64, char_start: f64, char_len: f64, unit: f64, limit: f64) -> (f64, f64) {
+    let start = (origin + char_start * unit).clamp(0.0, limit);
+    let length = (char_len * unit).max(1.0).min((limit - start).max(1.0));
+    (start, length)
+}
+
+/// 非切分轴上的区间（起点, 长度）：整行框不切分，仅夹在 `[0, limit]` 内。
+fn full_span(origin: f64, length: f64, limit: f64) -> (f64, f64) {
+    let start = origin.clamp(0.0, limit);
+    let length = length.max(1.0).min((limit - start).max(1.0));
+    (start, length)
 }
 
 /// 智能重排行级结果：
