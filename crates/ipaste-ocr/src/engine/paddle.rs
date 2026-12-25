@@ -114,8 +114,6 @@ impl OcrEnginePort for PaddleEngine {
             return Err(OcrError::ModelNotInstalled);
         }
 
-        let engine = self.acquire_engine()?;
-
         let validated = validate_image_source(
             request.source.clone(),
             std::slice::from_ref(&self.ocr_root),
@@ -134,6 +132,9 @@ impl OcrEnginePort for PaddleEngine {
             }
             None => Cow::Borrowed(&decoded),
         };
+
+        // 输入全部校验并解码通过后才加载模型权重：非法输入不付 MNN 加载代价
+        let engine = self.acquire_engine()?;
 
         let items = engine
             .recognize_with_options(&working_image, &self.recognize_options())
