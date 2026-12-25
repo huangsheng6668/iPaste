@@ -25,6 +25,7 @@ use ipaste_gpui::app::{
 };
 use ipaste_gpui::assets::IpasteAssets;
 use ipaste_gpui::bind_keys;
+use ipaste_gpui::windows::keep_alive::ensure_tray_keep_alive_window;
 use ipaste_gpui::windows::main_panel::MainPanelWindow;
 use ipaste_gpui::windows::update_dialog::BeforeInstallHook;
 use ipaste_platform::native_hotkey::{HotkeyAction, HotkeyCommand, NativeHotkeyHost};
@@ -142,6 +143,8 @@ fn run_production(opts: LaunchOptions) {
         .with_assets(IpasteAssets)
         .run(move |cx: &mut App| {
             bind_keys(cx);
+            // 必须先于任何可见窗口建立：Windows 下关闭最后一个窗口会结束 gpui 消息循环
+            ensure_tray_keep_alive_window(cx);
 
             let on_quit_ctx = Arc::clone(&app_ctx);
             cx.on_app_quit(move |_cx| {
