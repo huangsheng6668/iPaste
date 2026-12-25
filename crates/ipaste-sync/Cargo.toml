@@ -1,6 +1,6 @@
 [package]
 name = "ipaste-sync"
-version = "1.14.2"
+version = "1.14.3"
 description = "UI-independent LAN v6 sync and allowlisted self-hosted cloud sync for iPaste."
 authors = ["iPaste Contributors"]
 license = "Apache-2.0"
