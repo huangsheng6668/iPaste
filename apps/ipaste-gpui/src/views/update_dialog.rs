@@ -5,6 +5,7 @@ use gpui::{div, prelude::*, px, relative, App, FontWeight, IntoElement, MouseBut
 use crate::assets::icon;
 use crate::theme::{mono_font_family, ui_font_family, ThemeTokens, CARD_RADIUS, CONTROL_RADIUS};
 use crate::updater::{UpdateDialogPhase, UpdateDialogState};
+use crate::views::release_notes::{parse_release_notes, render_release_notes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateDialogAction {
@@ -122,6 +123,24 @@ pub fn render_update_dialog(
     let on_install = on_action.clone();
     let on_close = on_action;
 
+    // 只有「发现新版本」的 detail 是发布说明 Markdown；其余状态是普通提示文案
+    let release_notes = match &state.phase {
+        UpdateDialogPhase::Available { notes, .. } => notes
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .map(parse_release_notes),
+        _ => None,
+    };
+    let notes_body = match release_notes {
+        Some(blocks) => render_release_notes(&blocks, theme).into_any_element(),
+        None => div()
+            .text_size(px(12.5))
+            .line_height(px(19.))
+            .text_color(if is_error { theme.danger } else { theme.text_2 })
+            .child(detail)
+            .into_any_element(),
+    };
+
     div()
         .size_full()
         .font_family(ui_font_family())
@@ -132,12 +151,16 @@ pub fn render_update_dialog(
         .justify_between()
         .gap(px(14.))
         .child(
+            // 占满操作栏之上的剩余高度；min_h_0 允许在日志很长时收缩，把溢出留给内部滚动区
             div()
+                .flex_1()
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .gap(px(14.))
                 .child(
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -233,6 +256,8 @@ pub fn render_update_dialog(
                 .child(
                     div()
                         .w_full()
+                        .min_h_0()
+                        .overflow_hidden()
                         .p(px(14.))
                         .rounded(px(CARD_RADIUS))
                         .border_1()
@@ -250,11 +275,14 @@ pub fn render_update_dialog(
                         .flex_col()
                         .gap(px(10.))
                         .child(
+                            // 日志唯一的高度不受限来源：放进可收缩的滚动区，操作栏永远留在窗口内
                             div()
-                                .text_size(px(12.5))
-                                .line_height(px(19.))
-                                .text_color(if is_error { theme.danger } else { theme.text_2 })
-                                .child(detail),
+                                .id("update-notes-scroll")
+                                .w_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .debug_selector(|| "update-notes-scroll".into())
+                                .child(notes_body),
                         )
                         .when_some(progress_pct, |card, pct| {
                             card.child(
@@ -275,11 +303,13 @@ pub fn render_update_dialog(
                         }),
                 ),
         )
-        // 底部安全标识与操作按钮栏
+        // 底部安全标识与操作按钮栏：不参与收缩，长日志只压缩上方的阅读区
         .child(
             div()
                 .w_full()
+                .flex_none()
                 .pt(px(10.))
+                .debug_selector(|| "update-actions".into())
                 .border_t_1()
                 .border_color(theme.border_hairline)
                 .flex()

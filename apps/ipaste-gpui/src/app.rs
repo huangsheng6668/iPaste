@@ -26,7 +26,8 @@ use crate::events::EventBus;
 use crate::services::{AppCommands, AppContext, NativeAppConfig};
 use crate::theme::{
     PANEL_DEFAULT_HEIGHT, PANEL_DEFAULT_WIDTH, PANEL_MIN_HEIGHT, PANEL_MIN_WIDTH, PANEL_SIDE_WIDTH,
-    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, VIEWER_DEFAULT_HEIGHT, VIEWER_DEFAULT_WIDTH,
+    SETTINGS_DEFAULT_HEIGHT, SETTINGS_DEFAULT_WIDTH, UPDATE_DIALOG_DEFAULT_HEIGHT,
+    UPDATE_DIALOG_DEFAULT_WIDTH, VIEWER_DEFAULT_HEIGHT, VIEWER_DEFAULT_WIDTH,
 };
 use crate::viewer_state::{ViewerEvent, ViewerHandoff};
 use crate::windows::clip_viewer::ClipViewerWindow;
@@ -525,7 +526,14 @@ pub fn open_update_dialog_window_with_hook(
     cx: &mut App,
     before_install_hook: Option<BeforeInstallHook>,
 ) {
-    let bounds = Bounds::centered(None, size(px(520.), px(380.)), cx);
+    let bounds = Bounds::centered(
+        None,
+        size(
+            px(UPDATE_DIALOG_DEFAULT_WIDTH),
+            px(UPDATE_DIALOG_DEFAULT_HEIGHT),
+        ),
+        cx,
+    );
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         kind: WindowKind::Normal,

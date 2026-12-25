@@ -1,9 +1,10 @@
 //! Primary UI GPUI 窗口级集成测试（在 TestAppContext 上验证主面板、查看器与设置窗口渲染与状态契约）。
 
-use gpui::TestAppContext;
+use gpui::{px, size, TestAppContext};
 use ipaste_core::model::{ClipItem, ClipPage, CollectionKind, PanelLayout};
 use ipaste_gpui::main_panel_state::PanelEvent;
 use ipaste_gpui::ocr_state::OcrUiEvent;
+use ipaste_gpui::theme::{UPDATE_DIALOG_DEFAULT_HEIGHT, UPDATE_DIALOG_DEFAULT_WIDTH};
 use ipaste_gpui::updater::{UpdateDialogEvent, UpdateDialogPhase};
 use ipaste_gpui::viewer_state::{ViewerEvent, ViewerHandoff};
 use ipaste_gpui::windows::clip_viewer::ClipViewerWindow;
@@ -307,6 +308,80 @@ fn update_dialog_reopen_does_not_duplicate_install_and_renders_all_states(cx: &m
         UpdateDialogPhase::RestartPending {
             version: "1.0.1".into()
         }
+    );
+}
+
+/// 1.14.x 实际发布说明的体量（中英双语、Markdown 标题）。v1.14.3 及更早版本的更新弹窗
+/// 被这样的长日志撑破：「下载并安装」按钮被挤出 380px 高的窗口，用户无法在应用内更新。
+const LONG_RELEASE_NOTES: &str = "\
+## 原生 GPUI 桌面架构升级 / Native GPUI desktop architecture
+
+iPaste 已全面升级为原生 Rust + GPUI 桌面应用（零 WebView2 / 零浏览器内核开销），保留原有本地剪贴板历史数据库、分类快照、系统凭据与设置，并支持从旧版应用内无缝升级。
+
+iPaste now runs as a native Rust + GPUI desktop app with zero WebView2 overhead. Existing local history, saved categories, credentials, and preferences are preserved across in-app upgrades.
+
+## 设备同步兼容性 / Device sync compatibility
+
+设备同步协议已升级到 v6，v5 与 v6 不能互连。请升级同步双方；现有设备身份、配对记录和同步偏好将保留。升级后若双方都无法重连，请用新邀请恢复连接。
+
+Device sync uses protocol v6. v5 and v6 cannot connect to each other. Update both devices. Existing identities, pairings, and sync preferences are retained. If neither device can reconnect after updating, use a new invitation.
+
+## macOS 首次安装提示
+
+iPaste 的 macOS 安装包目前未经 Apple 公证，从浏览器下载后可能被 Gatekeeper 拦截并提示「已损坏，无法打开」。这不是文件损坏，可正常使用。
+
+```bash
+bash <(curl -fsSL https://github.com/huangsheng6668/iPaste/releases/latest/download/install-macos.sh)
+```
+
+## macOS 权限提示
+
+截图识别文字需要「屏幕录制」权限（与「辅助功能」是两个不同的权限），请在 系统设置 → 隐私与安全性 中开启，并完全重启 iPaste。";
+
+#[gpui::test]
+fn update_dialog_keeps_actions_visible_with_long_release_notes(cx: &mut TestAppContext) {
+    let (dlg, dcx) = cx.add_window_view(UpdateDialogWindow::new);
+    dcx.simulate_resize(size(
+        px(UPDATE_DIALOG_DEFAULT_WIDTH),
+        px(UPDATE_DIALOG_DEFAULT_HEIGHT),
+    ));
+    dcx.update(|_window, cx| {
+        dlg.update(cx, |w, cx| {
+            w.dispatch(
+                UpdateDialogEvent::UpdateAvailable {
+                    version: "9.9.9".into(),
+                    notes: Some(LONG_RELEASE_NOTES.to_string()),
+                },
+                cx,
+            );
+        });
+    });
+    dcx.run_until_parked();
+
+    let window_height = UPDATE_DIALOG_DEFAULT_HEIGHT;
+    let actions = dcx
+        .debug_bounds("update-actions")
+        .expect("底部操作栏应参与布局");
+    let actions_bottom = f32::from(actions.origin.y + actions.size.height);
+    assert!(
+        actions_bottom <= window_height,
+        "操作栏被长日志挤出窗口：bottom {actions_bottom} > {window_height}"
+    );
+
+    let notes = dcx
+        .debug_bounds("update-notes-scroll")
+        .expect("更新日志阅读区应参与布局");
+    let actions_top = f32::from(actions.origin.y);
+    let notes_top = f32::from(notes.origin.y);
+    let notes_bottom = f32::from(notes.origin.y + notes.size.height);
+    let notes_height = f32::from(notes.size.height);
+    assert!(
+        notes_top >= 0.0 && notes_bottom <= actions_top,
+        "日志阅读区必须完整落在操作栏上方：notes {notes_top}..{notes_bottom}，actions top {actions_top}"
+    );
+    assert!(
+        notes_height >= 120.0,
+        "日志阅读区过小，无法阅读：{notes_height}"
     );
 }
 
