@@ -1,0 +1,59 @@
+name: Release runner watchdog
+
+# GitHub 托管的 macOS 构建机自 2026-12 起容量紧张：排队约 15 分钟仍没有机器接单的任务会被
+# 调度器取消（注释 “The job was not acquired by Runner of type hosted even after multiple
+# attempts”），Release 停在草稿。这类失败与仓库无关，重新排队即可恢复。
+#
+# 本看门狗只对这一种失败自动执行「Re-run failed jobs」；真实构建失败、人工取消一律不碰。
+# 判定与保护条件见 scripts/release-runner-watchdog.mjs。
+#
+# 定时与手动触发只在默认分支生效，所以本文件和脚本必须同时存在于 main。
+# GitHub 恢复 macOS 容量后可以删除。
+
+on:
+  schedule:
+    # 每 20 分钟一次；避开整点与半点，那两个时刻调度最容易延迟
+    - cron: "13,33,53 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "只打印判定，不重跑任何任务"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  actions: write # rerun-failed-jobs
+  checks: read # 读取任务注释，确认失败原因确实是「没拿到构建机」
+  contents: read
+
+# 同一时刻只跑一轮巡检，避免两次巡检对同一次运行重复触发重跑
+concurrency:
+  group: release-runner-watchdog
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    name: Re-run release jobs that never got a runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Re-run releases that never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            node scripts/release-runner-watchdog.mjs --dry-run
+          else
+            node scripts/release-runner-watchdog.mjs
+          fi
