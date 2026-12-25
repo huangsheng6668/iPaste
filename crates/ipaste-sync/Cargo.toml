@@ -1,6 +1,6 @@
 [package]
 name = "ipaste-sync"
-version = "1.14.1"
+version = "1.14.2"
 description = "UI-independent LAN v6 sync and allowlisted self-hosted cloud sync for iPaste."
 authors = ["iPaste Contributors"]
 license = "Apache-2.0"
@@ -9,6 +9,12 @@ publish = false
 
 [dependencies]
 ipaste-core = { path = "../ipaste-core" }
+base64 = "0.22.1"
+getrandom = "0.2"
+hostname = "0.4"
+iroh = "1.0.3"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "ico"] }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "io-util", "time", "net", "sync"] }
 chrono = { version = "0.4", features = ["serde"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
@@ -16,3 +22,6 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

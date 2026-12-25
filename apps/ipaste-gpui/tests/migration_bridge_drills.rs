@@ -26,7 +26,7 @@ use ipaste_platform::ports::{
     NoopClipboardPort, NoopHotkeyPort, NoopPastePort, NoopScreenCapturePort, PlatformPorts,
 };
 use ipaste_sync::cloud::service::{CloudSyncService, KeyUpdate};
-use ipaste_sync::lan::identity::DeviceIdentity;
+use ipaste_sync::lan::identity::load_or_create_device_secret;
 use ipaste_updater::install::{AlwaysHealthyProbe, InstallTarget, StagedInstaller};
 use ipaste_updater::verify::{verify_staged_artifact, ArtifactVerifier, VerifyError};
 use rusqlite::{params, Connection};
@@ -327,7 +327,7 @@ fn handoff_failure_drills_abort_safely_and_keep_prior_data_intact() {
     let degraded = store.settings().unwrap();
     assert!(degraded.cloud.api_key.is_empty());
     let creds_dyn: Arc<dyn CredentialStore> = creds.clone();
-    assert!(DeviceIdentity::load_or_create(&creds_dyn).is_err());
+    assert!(load_or_create_device_secret(&creds_dyn).is_err());
     let cloud_svc =
         CloudSyncService::new(creds_dyn, Duration::from_secs(2), Duration::from_secs(2)).unwrap();
     assert!(cloud_svc.settings_view().is_err());
@@ -426,7 +426,7 @@ fn canary_privacy_audit_has_zero_leaks_across_settings_receipts_and_errors() {
     let settings_dump = serde_json::to_string(&store.settings().unwrap()).unwrap();
 
     let creds_dyn: Arc<dyn CredentialStore> = creds.clone();
-    let identity = DeviceIdentity::load_or_create(&creds_dyn).unwrap();
+    let identity = load_or_create_device_secret(&creds_dyn).unwrap();
     let identity_debug = format!("{identity:?}");
 
     let mut cloud_svc =

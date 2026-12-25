@@ -115,6 +115,8 @@ fn app_context_shuts_down_workers_before_store_and_is_idempotent() {
         vec![
             "stop_ingress",
             "unregister_platform",
+            // 同步的后台任务仍在读写 Store，必须先于 worker 与 Store 停止。
+            "sync_stopped",
             "worker_stopped",
             "store_dropped",
             "lock_released"

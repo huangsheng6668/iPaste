@@ -1,4 +1,3 @@
-pub mod approval_dialog;
-pub mod devices;
-pub mod nearby;
-pub mod pairing;
+//! 跨设备同步窗口的展示层：只根据传入的状态渲染，通过回调上报用户操作。
+
+pub mod view;

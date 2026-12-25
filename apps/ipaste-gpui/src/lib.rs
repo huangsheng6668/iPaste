@@ -12,6 +12,7 @@ pub mod main_panel_state;
 pub mod ocr_state;
 pub mod search;
 pub mod services;
+pub mod sync;
 pub mod text_input;
 pub mod theme;
 pub mod updater;

@@ -77,6 +77,8 @@ iPaste 是一款本地优先的 macOS 和 Windows 托盘剪贴板管理器。当
 - `commands.rs`：向 UI 暴露模块函数的薄 Tauri 命令层（业务编排在域模块中）。
 - `lan_sync/`：跨设备同步（protocol/frame/ticket/discovery/session/registry/identity/commands/pair_guard 分层，v5 协议见各文件头注释）。
 
+原生 GPUI 版（`apps/ipaste-gpui`）的设备同步在 `crates/ipaste-sync/src/lan/`，与上面的旧版传输层同源且线上互通；两份代码需保持线格式与设备身份一致。原生版的接线在 `apps/ipaste-gpui/src/sync.rs`，不含旧版的主动发送（右键“发送到设备”）。
+
 新增后端功能时：数据模型进 `models.rs`，持久化进 `store/`，平台能力进对应域模块，命令层保持薄壳。跨平台代码用 `#[cfg(target_os = "...")]` 包裹，并保持逐平台 import 与代码块一致。
 
 ## Rust 规范

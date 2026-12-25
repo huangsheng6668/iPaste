@@ -414,7 +414,9 @@ impl AutoSyncMode {
         match raw.trim() {
             "off" => Self::Off,
             "all" => Self::All,
-            _ => Self::TextOnly,
+            "text_only" => Self::TextOnly,
+            // 读不懂的值一律按关闭处理：自动同步的范围宁可变小，不可变大。
+            _ => Self::Off,
         }
     }
 }
@@ -431,6 +433,40 @@ pub struct PairedDevice {
     pub added_at: String,
     pub last_seen_at: Option<String>,
     pub revoked_at: Option<String>,
+}
+
+/// 自动推送全局设置（settings KV `sync_auto_push_master` / `sync_auto_push_notify`；缺省 false/false）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoPushSettings {
+    pub master: bool,
+    pub notify: bool,
+}
+
+/// 设备在线状态（同步注册表的运行态，不入库）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceOnline {
+    Offline,
+    Connecting,
+    Connected,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    pub device: PairedDevice,
+    pub online: DeviceOnline,
+}
+
+/// 追加复制进行中的状态。接收端据此决定收到的内容是否写入系统剪贴板：
+/// 追加复制进行中只入库，不覆盖用户正在合并的内容。
+#[derive(Debug, Clone, Default)]
+pub struct AppendCopyState {
+    pub is_enabled: bool,
+    pub clip_id: Option<String>,
+    pub session_id: Option<String>,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

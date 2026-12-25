@@ -186,9 +186,25 @@ impl<T> UiTask<T> {
         )
     }
 
-    fn failed(err: AppError) -> Self {
+    pub(crate) fn failed(err: AppError) -> Self {
         let (tx, rx) = Self::channel();
         tx.send(Err(err));
+        rx
+    }
+
+    /// 在同步运行时上执行一个异步操作，结果回填到任务句柄。供设备同步的命令使用：
+    /// 同步代码运行在自己的 tokio 运行时上，而不是核心工作线程。
+    pub(crate) fn spawn_on<F, Fut>(runtime: &tokio::runtime::Handle, job: F) -> Self
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, String>> + Send + 'static,
+    {
+        let (tx, rx) = Self::channel();
+        runtime.spawn(async move {
+            let outcome = job().await.map_err(AppError::internal);
+            tx.send(outcome);
+        });
         rx
     }
 
@@ -244,9 +260,15 @@ pub struct AppCommands {
     accepting: Arc<AtomicBool>,
     latest_history_request_id: Arc<AtomicU64>,
     latest_search_request_id: Arc<AtomicU64>,
+    /// 设备同步句柄；同步启动后填入，预览模式下始终为空。
+    sync: Arc<Mutex<Option<Arc<crate::sync::SyncShared>>>>,
 }
 
 impl AppCommands {
+    /// 设备同步句柄（同步未启动时为 `None`）。
+    pub fn sync(&self) -> Option<Arc<crate::sync::SyncShared>> {
+        self.sync.lock().ok().and_then(|g| g.clone())
+    }
     fn dispatch<T, F>(&self, f: F) -> UiTask<T>
     where
         T: Send + 'static,
@@ -274,6 +296,25 @@ impl AppCommands {
             return UiTask::failed(AppError::internal("后台工作队列已关闭"));
         }
         res_rx
+    }
+
+    /// 自动同步总开关（只改设置，不需要同步运行时）。
+    pub fn set_auto_push(&self, enabled: bool) -> UiTask<ipaste_core::model::AutoPushSettings> {
+        self.dispatch(move |store, _ports, _events| {
+            let notify = store.auto_push_settings()?.notify;
+            store.update_auto_push_settings(enabled, notify)
+        })
+    }
+
+    /// 读取设备同步的当前状态快照（同步未启动时 `running` 为 false）。
+    pub fn lan_state(&self) -> UiTask<crate::sync::LanState> {
+        let sync = self.sync();
+        self.dispatch(move |store, _ports, _events| {
+            Ok(match sync {
+                Some(sync) => sync.state(store),
+                None => crate::sync::LanState::default(),
+            })
+        })
     }
 
     pub fn current_query_request_id(&self) -> u64 {
@@ -630,6 +671,9 @@ pub struct AppContext {
     store: Mutex<Option<Store>>,
     lock: Mutex<Option<SingleInstanceLock>>,
     shutdown_log: Arc<Mutex<Vec<&'static str>>>,
+    /// 设备同步；预览模式下未启动（`registry` 为空），所有同步操作返回「未启动」。
+    /// 同步运行时的所有者。关闭需要可变访问，而 `shutdown` 只有 `&self`。
+    sync: Mutex<crate::sync::SyncOwner>,
 }
 
 impl AppContext {
@@ -669,15 +713,25 @@ impl AppContext {
             accepting,
             latest_history_request_id: Arc::new(AtomicU64::new(0)),
             latest_search_request_id: Arc::new(AtomicU64::new(0)),
+            sync: Arc::new(Mutex::new(None)),
         };
 
         let clipboard_polling = Arc::new(AtomicBool::new(false));
+        let sync = if config.data_profile.is_production() {
+            let clipboard: Arc<dyn ipaste_platform::ports::ClipboardPort> =
+                Arc::clone(&ports.clipboard);
+            crate::sync::start(store.clone(), Arc::clone(&ports.credentials), clipboard)
+        } else {
+            crate::sync::SyncOwner::inactive()
+        };
+
         let clipboard_poller = if config.data_profile.is_production() {
             clipboard_polling.store(true, Ordering::SeqCst);
             let poll_flag = Arc::clone(&clipboard_polling);
             let poll_store = store.clone();
             let poll_ports = Arc::clone(&ports);
             let poll_events = events.clone();
+            let poll_sync = sync.shared();
             let h = thread::Builder::new()
                 .name("ipaste-clipboard-poller".to_string())
                 .spawn(move || {
@@ -712,6 +766,7 @@ impl AppContext {
                         last_hash = Some(item.content_hash.clone());
                         if let Ok((clip, total_count, true)) = poll_store.insert_captured_item(item)
                         {
+                            poll_sync.fan_out(clip.clone());
                             poll_events.publish(AppEvent::ClipboardCaptured { clip, total_count });
                         }
                     }
@@ -721,6 +776,9 @@ impl AppContext {
         } else {
             None
         };
+        if let Ok(mut slot) = commands.sync.lock() {
+            *slot = Some(sync.shared());
+        }
 
         Self {
             config,
@@ -734,6 +792,7 @@ impl AppContext {
             store: Mutex::new(Some(store)),
             lock: Mutex::new(Some(lock)),
             shutdown_log,
+            sync: Mutex::new(sync),
         }
     }
 
@@ -753,12 +812,20 @@ impl AppContext {
         self.events.clone()
     }
 
+    pub fn sync(&self) -> Arc<crate::sync::SyncShared> {
+        self.sync
+            .lock()
+            .map(|owner| owner.shared())
+            .unwrap_or_else(|_| Arc::new(crate::sync::SyncShared::inactive()))
+    }
+
     /// 有序且幂等的关闭：
     /// 1. 停止接收新请求；
     /// 2. 注销平台热键/监听；
-    /// 3. 关闭工作队列并等待 worker 线程退出；
-    /// 4. 释放 Store；
-    /// 5. 释放 `SingleInstanceLock`。
+    /// 3. 停止设备同步（必须先于释放 Store）；
+    /// 4. 关闭工作队列并等待 worker 线程退出；
+    /// 5. 释放 Store；
+    /// 6. 释放 `SingleInstanceLock`。
     pub fn shutdown(&self) {
         if !self.commands.accepting.swap(false, Ordering::SeqCst) {
             return;
@@ -770,6 +837,13 @@ impl AppContext {
         self.ports.hotkeys.unregister_all();
         if let Ok(mut log) = self.shutdown_log.lock() {
             log.push("unregister_platform");
+        }
+        // 同步的后台任务仍在读写 Store，必须先于 Store 停止。
+        if let Ok(mut owner) = self.sync.lock() {
+            owner.shutdown();
+        }
+        if let Ok(mut log) = self.shutdown_log.lock() {
+            log.push("sync_stopped");
         }
         if let Ok(mut guard) = self.clipboard_poller.lock() {
             if let Some(handle) = guard.take() {

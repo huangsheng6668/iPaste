@@ -9,6 +9,9 @@
 //! - `import_theme_preference_once` / `import_ocr_language_once` 仅在缺失时校验并写入一次。
 
 pub mod backup;
+pub mod devices;
+
+pub use devices::ReceivedItem;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -300,7 +303,7 @@ impl Store {
     // 设置读取（公开入口始终脱敏）与写入
     // ------------------------------------------------------------------------
 
-    fn setting_value_with_conn(
+    pub(super) fn setting_value_with_conn(
         &self,
         conn: &Connection,
         key: &str,
@@ -1284,7 +1287,7 @@ impl Store {
     // 内部 SQL 辅助
     // ------------------------------------------------------------------------
 
-    fn get_clip_with_conn(&self, conn: &Connection, id: &str) -> Result<ClipItem, AppError> {
+    pub fn get_clip_with_conn(&self, conn: &Connection, id: &str) -> Result<ClipItem, AppError> {
         conn.query_row(
             "SELECT id, clip_type, content_hash, display_name, preview_text, text, source_app, last_captured_at, favorite_count, is_pinned
              FROM clips WHERE id = ?1",
@@ -1761,7 +1764,7 @@ fn map_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
     })
 }
 
-fn map_category(row: &rusqlite::Row<'_>) -> rusqlite::Result<Category> {
+pub(super) fn map_category(row: &rusqlite::Row<'_>) -> rusqlite::Result<Category> {
     Ok(Category {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -1772,7 +1775,7 @@ fn map_category(row: &rusqlite::Row<'_>) -> rusqlite::Result<Category> {
     })
 }
 
-fn map_category_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<CategoryItem> {
+pub(super) fn map_category_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<CategoryItem> {
     Ok(CategoryItem {
         id: row.get(0)?,
         category_id: row.get(1)?,

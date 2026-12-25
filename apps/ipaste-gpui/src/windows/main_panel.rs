@@ -798,7 +798,7 @@ impl MainPanelWindow {
             return;
         }
         if primary && !mods.alt && mods.shift && key_str.eq_ignore_ascii_case("l") {
-            open_lan_sync_window(cx);
+            open_lan_sync_window(cx, self.commands.clone());
             cx.stop_propagation();
             return;
         }
@@ -1082,6 +1082,10 @@ impl Render for MainPanelWindow {
                                 "Append Copy disabled"
                             };
                             panel.dispatch(PanelEvent::ActionToast(msg.to_string()), cx);
+                            // 追加复制进行中，远端发来的内容只入库、不覆盖剪贴板。
+                            if let Some(sync) = panel.commands.as_ref().and_then(|c| c.sync()) {
+                                sync.set_append_copy(panel.state.is_append_copy_enabled);
+                            }
                         }
                         SearchBarAction::ToggleTheme => {
                             panel.toggle_theme(system_dark, cx);
@@ -1090,7 +1094,7 @@ impl Render for MainPanelWindow {
                             panel.toggle_layout(cx);
                         }
                         SearchBarAction::OpenLanSync => {
-                            open_lan_sync_window(cx);
+                            open_lan_sync_window(cx, panel.commands.clone());
                         }
                         SearchBarAction::OpenUpdates => {
                             open_update_dialog_window_with_hook(

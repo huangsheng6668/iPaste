@@ -10,7 +10,7 @@ RequestExecutionLevel user
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-  !define VERSION "1.14.1"
+  !define VERSION "1.14.2"
 !endif
 !ifndef GPUI_EXE
   !define GPUI_EXE "target\x86_64-pc-windows-msvc\release\ipaste-gpui.exe"
@@ -46,6 +46,20 @@ BrandingText "iPaste ${VERSION}"
 Var IsUpdateMode
 
 Function .onInit
+  ; 沿用旧 Tauri 版安装目录：其 NSIS 安装器把目录记在 HKCU\Software\ipaste\iPaste（默认值）。
+  ; 只认上面的 InstallDirRegKey 会把更新装到别处——旧版原地保留、开机自启仍拉起旧版，
+  ; 表现为"应用内更新后每次重启又提示更新"。
+  ; 只在安装目录仍是「已记录的目录或默认目录」时沿用，显式传入的 /D= 不会被覆盖。
+  ReadRegStr $R1 HKCU "Software\iPaste" "InstallDir"
+  ${If} $INSTDIR == $R1
+  ${OrIf} $INSTDIR == "$LOCALAPPDATA\iPaste"
+    ReadRegStr $R0 HKCU "Software\ipaste\iPaste" ""
+    ${If} $R0 != ""
+    ${AndIf} ${FileExists} "$R0\iPaste.exe"
+      StrCpy $INSTDIR $R0
+    ${EndIf}
+  ${EndIf}
+
   StrCpy $IsUpdateMode "0"
   ${GetParameters} $R0
   ${GetOptions} $R0 "/P" $R1
@@ -77,7 +91,28 @@ Section "Install"
   Sleep 700
 
   SetOutPath "$INSTDIR"
-  File "/oname=iPaste.exe" "${GPUI_EXE}"
+
+  ; 旧进程可能还没完全退出（杀毒软件扫描、关闭较慢）。静默模式下 File 遇到被占用的
+  ; 目标会直接跳过且不报错，随后启动的还是旧版本——表现为「更新后又提示更新」。
+  ; 所以先把程序解压到临时名，确认旧文件可替换后再改名到位；替换不了就中止，
+  ; 不去启动旧版本。
+  File "/oname=iPaste.exe.new" "${GPUI_EXE}"
+  StrCpy $R2 "0"
+  replace_loop:
+    ClearErrors
+    Delete "$INSTDIR\iPaste.exe"
+    Rename "$INSTDIR\iPaste.exe.new" "$INSTDIR\iPaste.exe"
+    IfErrors 0 replace_done
+    IntOp $R2 $R2 + 1
+    ${If} $R2 < 10
+      Sleep 500
+      Goto replace_loop
+    ${EndIf}
+    Delete "$INSTDIR\iPaste.exe.new"
+    SetErrorLevel 2
+    Abort "iPaste is still running. Quit it and try again."
+  replace_done:
+
   File "/oname=icon.ico" "${ICON_ICO}"
 !ifdef MOCR_EXE
   File "/oname=mocr_engine.exe" "${MOCR_EXE}"
@@ -89,6 +124,8 @@ Section "Install"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   WriteRegStr HKCU "Software\iPaste" "InstallDir" "$INSTDIR"
+  ; 与 .onInit 的目录沿用成对：本安装器装到哪儿，旧键就指向哪儿
+  WriteRegStr HKCU "Software\ipaste\iPaste" "" "$INSTDIR"
   WriteRegStr HKCU "Software\iPaste" "Version" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\iPaste" "DisplayName" "iPaste"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\iPaste" "DisplayVersion" "${VERSION}"
@@ -134,5 +171,13 @@ Section "Uninstall"
   RMDir "$INSTDIR"
 
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\iPaste"
-  DeleteRegKey HKCU "Software\iPaste"
+  ; 注册表键名不分大小写，Software\ipaste\iPaste 是 Software\iPaste 的子键：
+  ; 整键删除会连带删掉别处并排安装的旧版所依赖的信息，所以只删自己的值。
+  DeleteRegValue HKCU "Software\iPaste" "InstallDir"
+  DeleteRegValue HKCU "Software\iPaste" "Version"
+  ReadRegStr $R0 HKCU "Software\ipaste\iPaste" ""
+  ${If} $R0 == "$INSTDIR"
+    DeleteRegKey HKCU "Software\ipaste\iPaste"
+  ${EndIf}
+  DeleteRegKey /ifempty HKCU "Software\iPaste"
 SectionEnd

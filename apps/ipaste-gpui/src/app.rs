@@ -497,7 +497,7 @@ pub fn open_settings_window_with_runtime(
     }
 }
 
-pub fn open_lan_sync_window(cx: &mut App) {
+pub fn open_lan_sync_window(cx: &mut App, commands: Option<AppCommands>) {
     let bounds = Bounds::centered(None, size(px(640.), px(560.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -513,7 +513,7 @@ pub fn open_lan_sync_window(cx: &mut App) {
         ..Default::default()
     };
     let _ = cx.open_window(options, |window, cx| {
-        cx.new(|cx| LanSyncWindow::new(window, cx))
+        cx.new(|cx| LanSyncWindow::with_commands(commands, window, cx))
     });
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "ipaste-platform"
-version = "1.14.1"
+version = "1.14.2"
 description = "OS path resolution, cross-version migration lease, instance locking, system credentials, and narrow platform ports for iPaste."
 authors = ["iPaste Contributors"]
 license = "Apache-2.0"

@@ -420,3 +420,38 @@ test("sign-updater-artifact CLI signs both unencrypted and password-protected ke
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("GPUI NSIS installer reuses the legacy Tauri install directory when updating", async () => {
+  const script = await readFile(new URL("./nsis/ipaste-gpui.nsi", import.meta.url), "utf8");
+  const onInitStart = script.indexOf("Function .onInit");
+  const onInit = script.slice(onInitStart, script.indexOf("FunctionEnd", onInitStart));
+
+  // 旧 Tauri 版 NSIS 把安装目录记在这个键；不沿用会把更新装到别处，
+  // 旧版开机自启后每次重启又提示更新。旧键指向的目录已不存在时不沿用。
+  assert.match(onInit, /ReadRegStr \$R0 HKCU "Software\\ipaste\\iPaste" ""/);
+  assert.match(onInit, /\$\{AndIf\} \$\{FileExists\} "\$R0\\iPaste\.exe"/);
+  assert.match(onInit, /StrCpy \$INSTDIR \$R0/);
+  assert.match(script, /WriteRegStr HKCU "Software\\ipaste\\iPaste" "" "\$INSTDIR"/);
+});
+
+test("GPUI NSIS installer replaces the exe atomically and aborts instead of relaunching a stale binary", async () => {
+  const script = await readFile(new URL("./nsis/ipaste-gpui.nsi", import.meta.url), "utf8");
+
+  // 静默模式下 File 覆盖被占用的文件会静默跳过，随后启动的还是旧版本。
+  assert.match(script, /File "\/oname=iPaste\.exe\.new" "\$\{GPUI_EXE\}"/);
+  assert.doesNotMatch(script, /File "\/oname=iPaste\.exe" "\$\{GPUI_EXE\}"/);
+
+  // 替换失败要重试，最终仍失败则带错误码中止，而不是继续往下走去启动程序。
+  const loopStart = script.indexOf("replace_loop:");
+  const loopEnd = script.indexOf("replace_done:", loopStart);
+  const replaceBlock = script.slice(loopStart, loopEnd);
+  assert.match(replaceBlock, /Sleep 500/);
+  assert.match(replaceBlock, /SetErrorLevel 2/);
+  assert.match(replaceBlock, /Abort /);
+
+  // 卸载只删自己的注册表值，不整键删除（键名不分大小写，整键删除会波及并排安装的旧版）。
+  const uninstallStart = script.indexOf('Section "Uninstall"');
+  const uninstall = script.slice(uninstallStart);
+  assert.doesNotMatch(uninstall, /DeleteRegKey HKCU "Software\\iPaste"\s*$/m);
+  assert.match(uninstall, /DeleteRegKey \/ifempty HKCU "Software\\iPaste"/);
+});

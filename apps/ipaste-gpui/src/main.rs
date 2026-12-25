@@ -8,10 +8,12 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{App, Application, WindowHandle};
+use ipaste_core::events::AppEvent;
 use ipaste_core::model::Language;
 use ipaste_core::util::{DEFAULT_OCR_SHORTCUT, DEFAULT_SHORTCUT};
 use ipaste_gpui::app::{
@@ -97,7 +99,7 @@ fn run_isolated_preview(opts: LaunchOptions) {
                 ),
                 InitialWindow::Settings => open_settings_window_with_commands(cx, Some(commands)),
                 InitialWindow::Viewer => open_clip_viewer_window_for_item(cx, Some(commands), None),
-                InitialWindow::LanSync => open_lan_sync_window(cx),
+                InitialWindow::LanSync => open_lan_sync_window(cx, None),
                 InitialWindow::Update => open_update_dialog_window(cx),
             }
             cx.activate(true);
@@ -204,7 +206,7 @@ fn run_production(opts: LaunchOptions) {
                 InitialWindow::Viewer => {
                     open_clip_viewer_window_for_item(cx, Some(commands.clone()), None);
                 }
-                InitialWindow::LanSync => open_lan_sync_window(cx),
+                InitialWindow::LanSync => open_lan_sync_window(cx, Some(commands.clone())),
                 InitialWindow::Update => {
                     open_update_dialog_window_with_hook(cx, Some(Arc::clone(&before_install_hook)));
                 }
@@ -214,6 +216,8 @@ fn run_production(opts: LaunchOptions) {
             let pump_commands = commands.clone();
             let pump_hook = Arc::clone(&before_install_hook);
             let pump_ctx = Arc::clone(&app_ctx);
+            let pump_events = events.clone();
+            let refresh_generation = AtomicU64::new(1);
             cx.spawn(async move |cx| loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(50))
@@ -248,6 +252,23 @@ fn run_production(opts: LaunchOptions) {
                     }
                 }
 
+                // 同步事件：配对请求必须让用户看到；收到远端内容时刷新主面板列表。
+                {
+                    // 预览模式下这是未启动的空壳，drain 直接返回空结果。
+                    let notices = pump_ctx.sync().drain();
+                    if notices.pair_requested {
+                        let _ = cx.update(|app| {
+                            open_lan_sync_window(app, Some(pump_commands.clone()));
+                            app.activate(true);
+                        });
+                    }
+                    if notices.content_received {
+                        pump_events.publish(AppEvent::ListRefreshRequested {
+                            generation: refresh_generation.fetch_add(1, Ordering::SeqCst),
+                        });
+                    }
+                }
+
                 if let Some(ref tray) = tray_host {
                     for action in tray.poll_actions() {
                         match action {
@@ -264,7 +285,7 @@ fn run_production(opts: LaunchOptions) {
                             }
                             TrayAction::OpenLanSync => {
                                 let _ = cx.update(|app| {
-                                    open_lan_sync_window(app);
+                                    open_lan_sync_window(app, Some(pump_commands.clone()));
                                     app.activate(true);
                                 });
                             }
