@@ -384,7 +384,7 @@ impl OpenAiOcrClient {
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -459,7 +459,8 @@ mod tests {
         let captured_c = Arc::clone(&captured);
 
         thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
+            // 持续接受连接直到 listener 被丢弃，每次请求都走完整的「读取-响应-等待对端关闭」流程。
+            while let Ok((mut stream, _)) = listener.accept() {
                 let raw = read_http_request(&mut stream);
                 hits_c.fetch_add(1, Ordering::SeqCst);
                 captured_c.lock().unwrap().push(raw);
@@ -470,11 +471,34 @@ mod tests {
                     "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = stream.write_all(resp.as_bytes());
+                respond_then_wait_for_peer_close(&mut stream, &resp);
             }
         });
 
         (format!("http://{addr}/v1"), hits, captured)
+    }
+
+    /// 写出响应，等对端先关闭连接，然后才释放套接字。
+    ///
+    /// 根因：响应带有 `Connection: close`，客户端读完响应会立刻关闭自己这一端。此前 mock 服务端写完
+    /// 响应就 drop `TcpStream`，两端几乎同时关闭。Windows 的回环 TCP 在这种「同时关闭」下会随机
+    /// 让客户端读不到已写出的响应，只看到 `Os { code: 10054, kind: ConnectionReset }` 或一直等到超时。
+    /// 这与 flush 无关（服务端 `write_all` + `flush` 均成功，改用 `shutdown(Write)` 后再关闭同样复现），
+    /// 也不经过代理。因此这里不主动关闭：写出并 flush 后持续读取，直到读到 EOF（对端已关闭）或
+    /// 读超时，再释放套接字。
+    fn respond_then_wait_for_peer_close(stream: &mut TcpStream, resp: &str) {
+        let _ = stream.set_nodelay(true);
+        if stream
+            .write_all(resp.as_bytes())
+            .and_then(|_| stream.flush())
+            .is_err()
+        {
+            return;
+        }
+        // 对端在正常路径下收到响应即关闭；超时只是兜底，避免异常客户端让服务端线程一直阻塞。
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut sink = [0u8; 1024];
+        while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
     }
 
     fn profile(id: &str, base_url: String, api_key: &str) -> OpenaiOcrProfile {
@@ -672,12 +696,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let redirect_target = format!("{untrusted_url}/chat/completions");
         thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
+            while let Ok((mut stream, _)) = listener.accept() {
                 let _ = read_http_request(&mut stream);
                 let resp = format!(
                     "HTTP/1.1 307 Temporary Redirect\r\nLocation: {redirect_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
-                let _ = stream.write_all(resp.as_bytes());
+                respond_then_wait_for_peer_close(&mut stream, &resp);
             }
         });
         let client = OpenAiOcrClient::new(Duration::from_secs(2), Duration::from_secs(2)).unwrap();
