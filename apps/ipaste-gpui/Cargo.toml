@@ -7,6 +7,10 @@ license = "Apache-2.0"
 edition = "2021"
 publish = false
 
+[features]
+# 测试目标可显式转发 gpui 的 test-support；生产默认不启用。
+test-support = ["gpui/test-support"]
+
 [dependencies]
 ipaste-core = { path = "../../crates/ipaste-core" }
 ipaste-ocr = { path = "../../crates/ipaste-ocr" }
