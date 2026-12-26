@@ -183,10 +183,15 @@ fn begin_returns_frames_and_second_begin_is_rejected() {
         commands.begin_screenshot().recv(),
         "同一时刻只允许一个截图会话",
     );
-    assert_eq!(err.code(), "internal");
+    assert_eq!(err.code(), "screenshot_capture");
+    let message = err.to_string();
     assert!(
-        err.to_string().contains("已有进行中的截图会话"),
-        "意外错误：{err}"
+        message.starts_with("concurrent_session_active: "),
+        "文案应以稳定令牌开头：{message}"
+    );
+    assert!(
+        message.contains("已有进行中的截图会话"),
+        "意外错误：{message}"
     );
     assert_eq!(
         f.freeze_calls.load(Ordering::SeqCst),
@@ -194,7 +199,10 @@ fn begin_returns_frames_and_second_begin_is_rejected() {
         "会话冲突时不得再次抓屏"
     );
 
-    commands.cancel_screenshot(begin.session_id);
+    assert!(
+        commands.cancel_screenshot(begin.session_id),
+        "取消现有会话应返回 true"
+    );
 }
 
 #[test]
@@ -217,10 +225,13 @@ fn crop_returns_frozen_marker_pixels_and_releases_session() {
             .recv(),
         "裁剪成功后会话必须已释放",
     );
+    assert_eq!(err.code(), "screenshot_capture");
+    let message = err.to_string();
     assert!(
-        err.to_string().contains("截图会话不存在"),
-        "意外错误：{err}"
+        message.starts_with("session_not_found: "),
+        "文案应以稳定令牌开头：{message}"
     );
+    assert!(message.contains("截图会话不存在"), "意外错误：{message}");
 }
 
 #[test]
@@ -235,10 +246,13 @@ fn crop_after_frame_disappearance_fails_closed() {
             .recv(),
         "选区指向不存在的显示器必须失败",
     );
+    assert_eq!(err.code(), "screenshot_capture");
+    let message = err.to_string();
     assert!(
-        err.to_string().contains("显示器拓扑已变化"),
-        "意外错误：{err}"
+        message.starts_with("display_topology_changed: "),
+        "文案应以稳定令牌开头：{message}"
     );
+    assert!(message.contains("显示器拓扑已变化"), "意外错误：{message}");
 
     // 失败的裁剪不释放会话：换回仍存在的显示器可以重试
     let retry = commands
@@ -254,7 +268,7 @@ fn cancel_releases_session() {
     let commands = f.ctx.commands();
     let begin = commands.begin_screenshot().recv().expect("冻结应成功");
 
-    commands.cancel_screenshot(begin.session_id);
+    assert!(commands.cancel_screenshot(begin.session_id));
 
     let err = expect_failure(
         commands
@@ -262,9 +276,16 @@ fn cancel_releases_session() {
             .recv(),
         "取消后会话必须已释放",
     );
+    assert_eq!(err.code(), "screenshot_capture");
+    let message = err.to_string();
     assert!(
-        err.to_string().contains("截图会话不存在"),
-        "意外错误：{err}"
+        message.starts_with("session_not_found: "),
+        "文案应以稳定令牌开头：{message}"
+    );
+    assert!(message.contains("截图会话不存在"), "意外错误：{message}");
+    assert!(
+        !commands.cancel_screenshot(begin.session_id),
+        "会话已释放后再次取消应返回 false"
     );
 
     let again = commands
@@ -273,7 +294,47 @@ fn cancel_releases_session() {
         .expect("取消后应能重新冻结");
     assert!(again.session_id > begin.session_id, "会话 id 必须递增");
     assert_eq!(f.freeze_calls.load(Ordering::SeqCst), 2);
-    commands.cancel_screenshot(again.session_id);
+    assert!(commands.cancel_screenshot(again.session_id));
+}
+
+/// 不知道会话 id 时也能释放活动会话（孤儿会话找回）。
+#[test]
+fn cancel_active_screenshot_releases_orphaned_session() {
+    let f = start_fixture(vec![marker_frame(PRIMARY_DISPLAY)]);
+    let commands = f.ctx.commands();
+    assert!(
+        !commands.cancel_active_screenshot(),
+        "没有活动会话时应返回 false"
+    );
+
+    // 模拟孤儿会话：begin 任务完成但结果未被等待，会话 id 无从得知
+    let orphan = commands.begin_screenshot();
+    orphan.recv().expect("冻结应成功");
+    let err = expect_failure(commands.begin_screenshot().recv(), "孤儿会话应阻止新会话");
+    assert_eq!(err.code(), "screenshot_capture");
+    assert!(err.to_string().starts_with("concurrent_session_active: "));
+
+    assert!(commands.cancel_active_screenshot(), "孤儿会话应被释放");
+    assert!(!commands.cancel_active_screenshot(), "释放后应返回 false");
+
+    let again = commands
+        .begin_screenshot()
+        .recv()
+        .expect("释放孤儿会话后应能重新冻结");
+    assert!(commands.cancel_active_screenshot());
+    assert!(!commands.cancel_screenshot(again.session_id));
+}
+
+#[test]
+fn capture_error_tokens_cover_unsupported_platform_and_unknown_session() {
+    assert_eq!(
+        ipaste_gpui::ocr_runtime::capture_error_reason(&CaptureError::UnsupportedPlatform),
+        "unsupported_platform"
+    );
+    assert_eq!(
+        ipaste_gpui::ocr_runtime::capture_error_reason(&CaptureError::SessionNotFound(42)),
+        "session_not_found"
+    );
 }
 
 #[cfg(target_os = "windows")]

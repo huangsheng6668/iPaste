@@ -10,7 +10,7 @@
 //! - 错误与事件绝不携带图片字节、识别正文或凭据。
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -60,6 +60,9 @@ pub struct OcrShared {
     ocr_root: PathBuf,
     /// 单会话协调器；这把锁同时充当「同一时刻只有一个截图会话」的互斥点。
     sessions: Mutex<ScreenshotCoordinator>,
+    /// 最近一次登记的截图会话 id。在会话锁内写入，所以活动会话（若有）的 id 必然等于它；
+    /// 供不知道 id 的 `cancel_active_screenshot` 使用。
+    last_session_id: AtomicU64,
     /// 模型安装/删除串行化锁：整个操作期间（含网络下载）持续持有。
     model_ops: Mutex<()>,
     /// 每个 OCR 模式一个常驻引擎；仅 Windows 有 Paddle 推理实现。
@@ -76,6 +79,7 @@ impl OcrShared {
                 screenshot,
                 DEFAULT_MAX_SESSION_FRAME_BYTES,
             )),
+            last_session_id: AtomicU64::new(0),
             model_ops: Mutex::new(()),
             #[cfg(target_os = "windows")]
             engines: Mutex::new(HashMap::new()),
@@ -87,6 +91,7 @@ impl OcrShared {
         // 持锁冻结：保证「判断无会话 → 抓屏 → 登记会话」对并发 begin 原子
         let mut coordinator = self.lock_sessions()?;
         let session_id = coordinator.begin_session()?;
+        self.last_session_id.store(session_id, Ordering::SeqCst);
         let frames = coordinator
             .session(session_id)
             .map(|session| session.frames.iter().cloned().map(Arc::new).collect())
@@ -118,12 +123,25 @@ impl OcrShared {
             .unwrap_or(false)
     }
 
+    /// 释放当前活动的截图会话（无需知道会话 id），返回是否确有会话被释放。
+    ///
+    /// 用于找回孤儿会话：`begin_screenshot` 的任务未被等待就被丢弃，或取消先于
+    /// `begin` 完成而到达。同步且极短，锁语义与 [`Self::cancel_screenshot`] 相同：
+    /// 会取会话锁，若另一线程上的 `begin_screenshot` 正在冻结屏幕，本调用会等它完成，
+    /// 因此不得在 GPUI 主线程、且有 `begin` 在途时调用。若从未登记过会话或当前
+    /// 没有活动会话，返回 `false`。
+    pub fn cancel_active_screenshot(&self) -> bool {
+        let session_id = self.last_session_id.load(Ordering::SeqCst);
+        session_id != 0 && self.cancel_screenshot(session_id)
+    }
+
     /// 查询单个模式的模型安装状态（逐文件比对大小与 SHA-256，属阻塞文件 I/O）。
     pub fn model_status(&self, mode: OcrMode) -> OcrModelStatus {
         paddle_model_status(&self.ocr_root, mode)
     }
 
     /// 下载并安装单个模式的模型：清单源为运行时 R2 地址（可选）加 GitHub 兜底。
+    /// 安装前丢弃该模式的引擎缓存，避免识别在重装/升级后继续使用旧权重。
     pub fn install_models(
         &self,
         mode: OcrMode,
@@ -131,6 +149,12 @@ impl OcrShared {
     ) -> Result<InstalledModel, AppError> {
         // 全程持有：两种模式的安装共享 staging 目录，并发会互相删除对方的临时文件
         let _serialized = self.lock_model_ops()?;
+        // 与 `remove_models` 一致：先丢弃该模式的引擎缓存，旧权重不得继续驻留
+        #[cfg(target_os = "windows")]
+        {
+            let mut engines = self.lock_engines();
+            engines.remove(mode.as_db_str());
+        }
         let http = HttpFetcher::new(MODEL_CONNECT_TIMEOUT, MODEL_REQUEST_TIMEOUT, on_progress)
             .map_err(|error| AppError::internal(format!("创建模型下载器失败：{error}")))?;
         let sources = manifest_sources(&env_ipaste_ocr_r2_base_urls(), mode);
@@ -247,6 +271,30 @@ impl OcrShared {
     }
 }
 
+/// 截图会话错误的稳定原因令牌：每个 `CaptureError` 变体对应唯一一个，
+/// 调用方按令牌分支，不解析可读文案。
+pub fn capture_error_reason(err: &CaptureError) -> &'static str {
+    match err {
+        CaptureError::PermissionDenied => "permission_denied",
+        CaptureError::NoDisplays => "no_displays",
+        CaptureError::FrameMemoryExceeded { .. } => "frame_memory_exceeded",
+        CaptureError::DisplayTopologyChanged(_) => "display_topology_changed",
+        CaptureError::SelectionTooSmall => "selection_too_small",
+        CaptureError::Cancelled => "cancelled",
+        CaptureError::ConcurrentSessionActive => "concurrent_session_active",
+        CaptureError::SessionNotFound(_) => "session_not_found",
+        CaptureError::InvalidFrameBuffer => "invalid_frame_buffer",
+        CaptureError::CaptureFailed(_) => "capture_failed",
+        CaptureError::UnsupportedPlatform => "unsupported_platform",
+    }
+}
+
+/// 把截图会话错误转换为应用错误：`code()` 为 `screenshot_capture`，
+/// 文案以稳定原因令牌开头、后接原有可读说明。
+pub fn capture_app_error(err: &CaptureError) -> AppError {
+    AppError::screenshot_capture(format!("{}: {err}", capture_error_reason(err)))
+}
+
 /// 运行时额外的模型清单源：环境变量 `IPASTE_OCR_R2_BASE_URL`（自托管 R2/CDN 地址），
 /// 未设置或空白时为空，随后由 `manifest_sources` 追加 GitHub 兜底源。
 pub fn env_ipaste_ocr_r2_base_urls() -> Vec<String> {
@@ -274,6 +322,108 @@ fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, CaptureEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingPort {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ScreenshotCapturePort for CountingPort {
+        fn freeze_displays(&self) -> Result<Vec<DisplayFrame>, CaptureError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![DisplayFrame {
+                display_id: "display-a".to_string(),
+                physical_origin: (0, 0),
+                physical_size: (2, 2),
+                scale_factor: 1.0,
+                immutable_pixels: Arc::new(vec![0; 16]),
+            }])
+        }
+    }
+
+    #[test]
+    fn capture_error_reason_covers_every_variant() {
+        let cases: Vec<(CaptureError, &'static str)> = vec![
+            (CaptureError::PermissionDenied, "permission_denied"),
+            (CaptureError::NoDisplays, "no_displays"),
+            (
+                CaptureError::FrameMemoryExceeded {
+                    actual: 2,
+                    limit: 1,
+                },
+                "frame_memory_exceeded",
+            ),
+            (
+                CaptureError::DisplayTopologyChanged("display-a".to_string()),
+                "display_topology_changed",
+            ),
+            (CaptureError::SelectionTooSmall, "selection_too_small"),
+            (CaptureError::Cancelled, "cancelled"),
+            (
+                CaptureError::ConcurrentSessionActive,
+                "concurrent_session_active",
+            ),
+            (CaptureError::SessionNotFound(4), "session_not_found"),
+            (CaptureError::InvalidFrameBuffer, "invalid_frame_buffer"),
+            (
+                CaptureError::CaptureFailed("boom".to_string()),
+                "capture_failed",
+            ),
+            (CaptureError::UnsupportedPlatform, "unsupported_platform"),
+        ];
+        for (err, reason) in &cases {
+            assert_eq!(capture_error_reason(err), *reason, "意外令牌：{err}");
+            let converted = capture_app_error(err);
+            assert_eq!(converted.code(), "screenshot_capture");
+            let message = converted.to_string();
+            assert!(
+                message.starts_with(&format!("{reason}: ")),
+                "文案应以令牌开头：{message}"
+            );
+            assert!(
+                message.ends_with(&err.to_string()),
+                "应保留可读说明：{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_active_screenshot_releases_session_without_id() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let shared = OcrShared::new(
+            dir.path().to_path_buf(),
+            Arc::new(CountingPort {
+                calls: Arc::clone(&calls),
+            }),
+        );
+        assert!(
+            !shared.cancel_active_screenshot(),
+            "从未开启会话时应返回 false"
+        );
+
+        let begin = shared.begin_screenshot().expect("首次冻结应成功");
+        assert!(shared.cancel_active_screenshot(), "应释放活动会话");
+        assert!(
+            !shared.cancel_screenshot(begin.session_id),
+            "同一会话不得被释放两次"
+        );
+        assert!(
+            !shared.cancel_active_screenshot(),
+            "没有活动会话时应返回 false"
+        );
+
+        // 模拟孤儿会话：丢弃 begin 结果后，仅凭 cancel_active 也能解除单会话限制
+        let _orphan = shared.begin_screenshot().expect("应能重新冻结");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            shared.begin_screenshot(),
+            Err(CaptureError::ConcurrentSessionActive)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "会话冲突时不得再次抓屏");
+        assert!(shared.cancel_active_screenshot(), "孤儿会话应可释放");
+        assert!(shared.begin_screenshot().is_ok(), "释放后应能再次冻结");
+    }
 
     #[test]
     fn png_encoding_rejects_mismatched_buffers_and_keeps_pixels() {

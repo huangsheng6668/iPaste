@@ -32,7 +32,7 @@ use ipaste_platform::permissions::{PermissionKind, PermissionSnapshot};
 use ipaste_platform::ports::PlatformPorts;
 
 use crate::events::EventBus;
-use crate::ocr_runtime::{OcrShared, ScreenshotBegin, ScreenshotCrop};
+use crate::ocr_runtime::{capture_app_error, OcrShared, ScreenshotBegin, ScreenshotCrop};
 
 /// 原生入口身份与版本配置（构造自 Phase 0 兼容矩阵）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,12 +221,21 @@ impl<T> UiTask<T> {
         T: Send + 'static,
         F: FnOnce() -> Result<T, String> + Send + 'static,
     {
+        Self::spawn_typed(move || job().map_err(AppError::internal))
+    }
+
+    /// [`Self::spawn_blocking`] 的类型化版本：任务直接返回 `AppError`，
+    /// 供需要保留错误 `code`（如截图会话错误）的命令使用；线程与回填机制相同。
+    pub(crate) fn spawn_typed<F>(job: F) -> Self
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, AppError> + Send + 'static,
+    {
         let (tx, rx) = Self::channel();
         let spawned = thread::Builder::new()
             .name("ipaste-ocr".to_string())
             .spawn(move || {
-                let outcome = job().map_err(AppError::internal);
-                tx.send(outcome);
+                tx.send(job());
             });
         if let Err(error) = spawned {
             // 线程未能启动：闭包（含发送端）已被丢弃，这里改为返回明确的失败任务
@@ -643,7 +652,10 @@ impl AppCommands {
     /// 冻结全部显示器并开始一个截图会话。
     pub fn begin_screenshot(&self) -> UiTask<ScreenshotBegin> {
         let ocr = Arc::clone(&self.ocr);
-        UiTask::spawn_blocking(move || ocr.begin_screenshot().map_err(|error| error.to_string()))
+        UiTask::spawn_typed(move || {
+            ocr.begin_screenshot()
+                .map_err(|error| capture_app_error(&error))
+        })
     }
 
     /// 裁剪选区并编码为 PNG；成功后会话即被释放。
@@ -653,15 +665,28 @@ impl AppCommands {
         selection: LogicalSelection,
     ) -> UiTask<ScreenshotCrop> {
         let ocr = Arc::clone(&self.ocr);
-        UiTask::spawn_blocking(move || {
+        UiTask::spawn_typed(move || {
             ocr.crop_screenshot(session_id, &selection)
-                .map_err(|error| error.to_string())
+                .map_err(|error| capture_app_error(&error))
         })
     }
 
-    /// 取消截图会话并释放冻结帧（同步且极短，供遮罩窗关闭时直接调用）。
-    pub fn cancel_screenshot(&self, session_id: u64) {
-        self.ocr.cancel_screenshot(session_id);
+    /// 取消截图会话并释放冻结帧，返回是否确有会话被释放。
+    ///
+    /// 同步且极短，供遮罩窗关闭时直接调用。会取截图会话锁：若另一线程上的
+    /// `begin_screenshot` 正在冻结屏幕，本调用会等它完成，因此不得在 GPUI 主线程、
+    /// 且有 [`Self::begin_screenshot`] 在途时调用。
+    pub fn cancel_screenshot(&self, session_id: u64) -> bool {
+        self.ocr.cancel_screenshot(session_id)
+    }
+
+    /// 释放当前活动的截图会话（无需会话 id），返回是否确有会话被释放。
+    ///
+    /// 用于找回孤儿会话：`begin_screenshot` 的任务未被等待就被丢弃，或取消先于
+    /// `begin` 完成而到达。锁语义与 [`Self::cancel_screenshot`] 相同：不得在
+    /// GPUI 主线程、且有 [`Self::begin_screenshot`] 在途时调用。
+    pub fn cancel_active_screenshot(&self) -> bool {
+        self.ocr.cancel_active_screenshot()
     }
 
     /// 把截图 PNG 作为图片片段写入历史，并像剪贴板轮询一样发布 `ClipboardCaptured`。
