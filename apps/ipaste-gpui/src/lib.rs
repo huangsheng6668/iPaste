@@ -12,6 +12,7 @@ pub mod main_panel_state;
 pub mod ocr_runtime;
 pub mod ocr_state;
 pub mod overlay_state;
+pub mod screenshot_ocr;
 pub mod search;
 pub mod services;
 pub mod sync;
@@ -26,5 +27,8 @@ pub mod windows;
 pub use bootstrap::AppBootstrap;
 pub use events::EventBus;
 pub use ocr_runtime::{OcrShared, ScreenshotBegin, ScreenshotCrop};
+pub use screenshot_ocr::{
+    start_screenshot_ocr, OcrResultOpener, ScreenshotFlow, ScreenshotFlowView,
+};
 pub use services::{AppCommands, AppContext, NativeAppConfig, UiTask};
 pub use text_input::{bind_keys, utf16_offset_in_str, TextInputEvent, TextInputWindow};

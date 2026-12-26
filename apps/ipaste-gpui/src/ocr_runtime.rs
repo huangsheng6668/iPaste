@@ -295,6 +295,35 @@ pub fn capture_app_error(err: &CaptureError) -> AppError {
     AppError::screenshot_capture(format!("{}: {err}", capture_error_reason(err)))
 }
 
+/// 全部截图会话错误原因令牌，顺序与 [`capture_error_reason`] 的变体一一对应。
+const CAPTURE_ERROR_REASONS: [&str; 11] = [
+    "permission_denied",
+    "no_displays",
+    "frame_memory_exceeded",
+    "display_topology_changed",
+    "selection_too_small",
+    "cancelled",
+    "concurrent_session_active",
+    "session_not_found",
+    "invalid_frame_buffer",
+    "capture_failed",
+    "unsupported_platform",
+];
+
+/// 从应用错误中取回截图会话错误的原因令牌。
+///
+/// 仅当 `code` 为 `screenshot_capture` 且文案以某个已知令牌加 `": "` 开头时返回 `Some`；
+/// 其余情况（其他错误码、令牌未知）一律 `None`。调用方按令牌分支，不解析可读文案。
+pub fn capture_error_reason_of(err: &AppError) -> Option<&'static str> {
+    if err.code() != "screenshot_capture" {
+        return None;
+    }
+    let message = err.to_string();
+    CAPTURE_ERROR_REASONS
+        .into_iter()
+        .find(|reason| message.starts_with(&format!("{reason}: ")))
+}
+
 /// 运行时额外的模型清单源：环境变量 `IPASTE_OCR_R2_BASE_URL`（自托管 R2/CDN 地址），
 /// 未设置或空白时为空，随后由 `manifest_sources` 追加 GitHub 兜底源。
 pub fn env_ipaste_ocr_r2_base_urls() -> Vec<String> {
@@ -385,6 +414,27 @@ mod tests {
                 "应保留可读说明：{message}"
             );
         }
+    }
+
+    #[test]
+    fn capture_error_reason_of_returns_only_known_tokens() {
+        // 任意一个已知令牌都能原样取回
+        let err = capture_app_error(&CaptureError::ConcurrentSessionActive);
+        assert_eq!(
+            capture_error_reason_of(&err),
+            Some("concurrent_session_active")
+        );
+        let err = capture_app_error(&CaptureError::NoDisplays);
+        assert_eq!(capture_error_reason_of(&err), Some("no_displays"));
+
+        // 其他错误码：不是截图会话错误
+        assert_eq!(capture_error_reason_of(&AppError::internal("boom")), None);
+        // 截图会话错误但令牌未知：不得误判
+        let err = AppError::screenshot_capture("mystery_token: boom");
+        assert_eq!(capture_error_reason_of(&err), None);
+        // 令牌未带 ": " 分隔：不得误判
+        let err = AppError::screenshot_capture("no_displays");
+        assert_eq!(capture_error_reason_of(&err), None);
     }
 
     #[test]

@@ -37,7 +37,7 @@ use crate::windows::clip_viewer::ClipViewerWindow;
 use crate::windows::lan_sync::LanSyncWindow;
 use crate::windows::main_panel::MainPanelWindow;
 use crate::windows::ocr_overlay::{OcrOverlayWindow, OverlayOutcomeSink};
-use crate::windows::settings::SettingsWindow;
+use crate::windows::settings::{SettingsSection, SettingsWindow};
 use crate::windows::update_dialog::{BeforeInstallHook, UpdateDialogWindow};
 
 /// 启动目标窗口枚举（支持实机冒烟直接打开各辅助窗口）。
@@ -515,6 +515,44 @@ pub fn open_settings_window_with_runtime(
     }
 }
 
+/// 打开设置窗口并切换到指定分区；返回设置窗口句柄（创建失败时为 `None`）。
+pub fn open_settings_window_at(
+    cx: &mut App,
+    commands: Option<AppCommands>,
+    before_install_hook: Option<BeforeInstallHook>,
+    section: SettingsSection,
+) -> Option<WindowHandle<SettingsWindow>> {
+    let bounds = Bounds::centered(
+        None,
+        size(px(SETTINGS_DEFAULT_WIDTH), px(SETTINGS_DEFAULT_HEIGHT)),
+        cx,
+    );
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        kind: WindowKind::Normal,
+        titlebar: Some(TitlebarOptions {
+            title: Some("iPaste Settings".into()),
+            ..Default::default()
+        }),
+        focus: true,
+        show: true,
+        is_movable: true,
+        is_resizable: true,
+        ..Default::default()
+    };
+    let handle = cx
+        .open_window(options, |window, cx| {
+            cx.new(|cx| SettingsWindow::new(window, cx))
+        })
+        .ok()?;
+    let _ = handle.update(cx, |view, window, cx| {
+        view.set_runtime_handles(commands, before_install_hook);
+        view.start_runtime_bootstrap(window, cx);
+        view.select_section(section, cx);
+    });
+    Some(handle)
+}
+
 pub fn open_lan_sync_window(cx: &mut App, commands: Option<AppCommands>) {
     let bounds = Bounds::centered(None, size(px(640.), px(560.)), cx);
     let options = WindowOptions {
@@ -600,21 +638,35 @@ pub fn open_overlay_window(
         return None;
     };
     // 记录显示器归属，调用方可通过 `view.display_id` 判断结果对应哪块屏幕。
-    let _ = handle.update(cx, |view, window, _cx| {
+    let _ = handle.update(cx, |view, window, cx| {
         view.display_id = display_id;
-        make_overlay_topmost(window);
+        make_overlay_topmost(window, cx);
     });
     Some(handle)
 }
 
-/// Windows：把刚创建的遮罩窗置顶（`HWND_TOPMOST`），其他平台暂不做额外处理。
+/// 是否运行在 gpui 测试平台上（没有真实平台窗口，窗口句柄不可用）。
+///
+/// 与 gpui 自己识别测试平台的方式相同：查询执行器的测试分发器。用于避免在测试里
+/// 对没有原生句柄的窗口调用 `window_handle()`——那会直接 panic 而不是返回错误。
 #[cfg(target_os = "windows")]
-fn make_overlay_topmost(window: &gpui::Window) {
+fn is_test_platform(cx: &App) -> bool {
+    cx.background_executor().dispatcher.as_test().is_some()
+}
+
+/// Windows：把刚创建的遮罩窗置顶（`HWND_TOPMOST`），其他平台暂不做额外处理。
+///
+/// 测试平台上没有真实窗口句柄，直接跳过。
+#[cfg(target_os = "windows")]
+fn make_overlay_topmost(window: &gpui::Window, cx: &App) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     };
 
+    if is_test_platform(cx) {
+        return;
+    }
     let Ok(raw) = HasWindowHandle::window_handle(window) else {
         return;
     };
@@ -641,4 +693,4 @@ fn make_overlay_topmost(window: &gpui::Window) {
 
 /// 非 Windows 平台：遮罩窗不额外置顶。
 #[cfg(not(target_os = "windows"))]
-fn make_overlay_topmost(_window: &gpui::Window) {}
+fn make_overlay_topmost(_window: &gpui::Window, _cx: &App) {}

@@ -689,6 +689,22 @@ impl AppCommands {
         self.ocr.cancel_active_screenshot()
     }
 
+    /// [`Self::cancel_screenshot`] 的异步形式：在独立线程上释放会话，返回是否确有会话被释放。
+    ///
+    /// 若另一线程上的 [`Self::begin_screenshot`] 正在冻结屏幕，本任务会排队等它完成后
+    /// 再释放会话，而不是卡住 GPUI 主线程。流程编排只应使用这一形式。
+    pub fn cancel_screenshot_async(&self, session_id: u64) -> UiTask<bool> {
+        let ocr = Arc::clone(&self.ocr);
+        UiTask::spawn_blocking(move || Ok(ocr.cancel_screenshot(session_id)))
+    }
+
+    /// [`Self::cancel_active_screenshot`] 的异步形式，锁语义与排队行为同
+    /// [`Self::cancel_screenshot_async`]：用于收回孤儿会话而不阻塞 GPUI 主线程。
+    pub fn cancel_active_screenshot_async(&self) -> UiTask<bool> {
+        let ocr = Arc::clone(&self.ocr);
+        UiTask::spawn_blocking(move || Ok(ocr.cancel_active_screenshot()))
+    }
+
     /// 把截图 PNG 作为图片片段写入历史，并像剪贴板轮询一样发布 `ClipboardCaptured`。
     pub fn insert_image_clip(&self, png: Vec<u8>, width: u32, height: u32) -> UiTask<ClipItem> {
         self.dispatch(move |store, _ports, events| {
