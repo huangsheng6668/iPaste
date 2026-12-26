@@ -166,6 +166,10 @@ pub fn reduce_screenshot_flow(state: &mut ScreenshotFlow, input: FlowInput) -> V
 
 /// 遮罩窗失活后的宽限时间：宽限内没有任一遮罩窗重新获得激活才按取消收尾。
 ///
+/// 只在至少一扇遮罩窗曾经处于激活状态之后才启用：遮罩窗可能始终得不到系统焦点
+/// （Windows 可能拒绝前台激活），这时流程不得自行结束，由 [`SCREENSHOT_SESSION_TIMEOUT`]
+/// 兜底，期间鼠标拖拽选区照常可用。
+///
 /// 多显示器下每块屏一扇遮罩窗，焦点在遮罩之间转移时「上一扇失活」可能先于
 /// 「下一扇激活」到达；没有这段宽限会把正常的焦点转移误判为取消。
 const OVERLAY_DEACTIVATE_GRACE: Duration = Duration::from_millis(250);
@@ -275,6 +279,8 @@ pub struct ScreenshotFlowView {
     timeout_task: Option<Task<()>>,
     /// 遮罩全部失活后的宽限定时器；宽限内有遮罩窗重新激活或离开 `Selecting` 时丢弃。
     deactivate_task: Option<Task<()>>,
+    /// 是否已有遮罩窗被观察到处于激活状态；在此之前失活事件不作为取消依据。
+    activated_once: bool,
 }
 
 impl ScreenshotFlowView {
@@ -308,6 +314,7 @@ impl ScreenshotFlowView {
             activation_subscriptions: Vec::new(),
             timeout_task: None,
             deactivate_task: None,
+            activated_once: false,
         }
     }
 
@@ -607,7 +614,8 @@ impl ScreenshotFlowView {
 
     /// 某扇遮罩窗的激活状态变化：选区期间据此判断焦点是否已完全离开遮罩。
     ///
-    /// 只要还有一扇遮罩窗处于激活状态就继续等待；全部失活时启动宽限定时器，
+    /// 只在曾有遮罩窗处于激活状态之后才生效（见 [`Self::activated_once`]）：
+    /// 只要还有一扇遮罩窗处于激活状态就继续等待；此后全部失活时启动宽限定时器，
     /// 宽限内没有任何遮罩窗重新激活才按取消收尾（见 [`OVERLAY_DEACTIVATE_GRACE`]）。
     /// 调用时已不在任何窗口的更新之内。
     fn on_overlay_activation_changed(&mut self, cx: &mut Context<Self>) {
@@ -620,7 +628,13 @@ impl ScreenshotFlowView {
                 .unwrap_or(false)
         });
         if any_active {
+            self.activated_once = true;
             self.deactivate_task = None;
+            return;
+        }
+        // 从未有遮罩窗被激活：观察者注册时的首次回调、以及迟到的激活之前，
+        // 都不代表「焦点离开遮罩」，不得据此结束流程
+        if !self.activated_once {
             return;
         }
         if self.deactivate_task.is_some() {
@@ -642,6 +656,7 @@ impl ScreenshotFlowView {
     fn close_overlays(&mut self, cx: &mut Context<Self>) {
         self.timeout_task = None;
         self.deactivate_task = None;
+        self.activated_once = false;
         self.activation_subscriptions.clear();
         for handle in self.overlays.drain(..) {
             let _ = handle.update(cx, |_, window, _| window.remove_window());

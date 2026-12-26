@@ -21,6 +21,7 @@ use gpui::{
 use ipaste_core::credentials::InMemoryCredentialStore;
 use ipaste_core::error::AppError;
 use ipaste_core::model::{ClipItem, OcrMode};
+use ipaste_gpui::screenshot_ocr::SCREENSHOT_SESSION_TIMEOUT;
 use ipaste_gpui::windows::ocr_overlay::OcrOverlayWindow;
 use ipaste_gpui::windows::settings::{SettingsSection, SettingsWindow};
 use ipaste_gpui::{AppBootstrap, AppContext, NativeAppConfig, ScreenshotFlow, ScreenshotFlowView};
@@ -310,6 +311,7 @@ fn overlay_deactivation_cancels_the_flow(cx: &mut TestAppContext) {
     // 测试平台不会因打开窗口而激活它：先模拟系统把焦点交给遮罩窗，再模拟焦点被夺走
     ocx.update(|window, _| window.activate_window());
     ocx.run_until_parked();
+    // 宽限时间远未到：仅失活不得立即取消
     assert!(
         matches!(flow_state(cx, &flow), ScreenshotFlow::Selecting { .. }),
         "遮罩窗处于激活状态时不得取消"
@@ -421,4 +423,119 @@ fn missing_models_opens_settings_without_freezing(cx: &mut TestAppContext) {
         "模型缺失时不得打开遮罩窗"
     );
     assert_eq!(log.borrow().hide_calls, 0, "模型缺失时不得隐藏主面板");
+}
+
+/// 遮罩窗始终没有得到系统焦点（例如 Windows 拒绝前台激活）时，流程不得自行结束：
+/// 5 分钟会话超时才是兜底，期间遮罩窗保持打开、鼠标拖拽照常可用。
+#[gpui::test]
+fn overlays_that_never_activate_keep_the_flow_alive(cx: &mut TestAppContext) {
+    let f = start_fixture();
+    let log = Rc::new(RefCell::new(HandoffLog::default()));
+    let flow = cx.update(|app| new_flow(app, &f.app_ctx, log.clone()));
+
+    cx.update(|app| ipaste_gpui::screenshot_ocr::start_screenshot_ocr(app, &flow));
+    let _ = wait_for_selecting(cx, &flow);
+
+    // 远远越过失活宽限时间，且全程没有任何激活事件
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(
+        flow_state(cx, &flow),
+        ScreenshotFlow::Selecting {
+            session_id: 1,
+            restore_panel: true,
+        },
+        "遮罩从未激活时不得因失活宽限而取消"
+    );
+    assert_eq!(
+        cx.update(|app| overlay_windows(app).len()),
+        1,
+        "遮罩窗应保持打开"
+    );
+    assert_eq!(log.borrow().restore_calls, 0);
+    assert_eq!(log.borrow().hide_calls, 1);
+
+    // 鼠标拖拽选区仍然可用：确认后正常交接结果窗
+    let overlay: AnyWindowHandle = cx.update(|app| overlay_windows(app)[0].into());
+    let mut ocx = VisualTestContext::from_window(overlay, cx);
+    drag_select(&mut ocx);
+    wait_until(cx, |cx| flow_state(cx, &flow) == ScreenshotFlow::Idle);
+    assert_eq!(log.borrow().clips.len(), 1, "未激活的遮罩也应能完成选区");
+}
+
+/// 会话超时：到达 `SCREENSHOT_SESSION_TIMEOUT` 后按取消收尾，释放会话、关闭遮罩并恢复主面板。
+#[gpui::test]
+fn session_timeout_cancels_and_restores_panel(cx: &mut TestAppContext) {
+    let f = start_fixture();
+    let log = Rc::new(RefCell::new(HandoffLog::default()));
+    let flow = cx.update(|app| new_flow(app, &f.app_ctx, log.clone()));
+
+    cx.update(|app| ipaste_gpui::screenshot_ocr::start_screenshot_ocr(app, &flow));
+    let _session_id = wait_for_selecting(cx, &flow);
+
+    cx.executor()
+        .advance_clock(SCREENSHOT_SESSION_TIMEOUT + Duration::from_secs(1));
+    cx.run_until_parked();
+
+    wait_until(cx, |cx| {
+        cx.update(|app| overlay_windows(app).is_empty())
+            && flow_state(cx, &flow) == ScreenshotFlow::Idle
+    });
+    {
+        let log = log.borrow();
+        assert_eq!(log.restore_calls, 1, "超时取消后应恢复主面板");
+        assert!(log.clips.is_empty(), "超时不得写入历史");
+    }
+
+    // 会话已释放：可以直接开始新的截图会话
+    // 超时后会话应已释放：可以直接重新冻结屏幕
+    let session = f
+        .app_ctx
+        .commands()
+        .begin_screenshot()
+        .recv()
+        .expect("超时后应能重新冻结屏幕");
+    assert!(session.session_id > 0);
+    assert!(f
+        .app_ctx
+        .commands()
+        .cancel_active_screenshot_async()
+        .recv()
+        .expect("清理测试会话"));
+}
+
+/// 另一方留下的孤儿会话：冻结报并发冲突后流程收回孤儿会话、恢复主面板并回到空闲，
+/// 之后的截图请求可以正常冻结。
+#[gpui::test]
+fn orphaned_session_is_reclaimed_and_flow_recovers(cx: &mut TestAppContext) {
+    let f = start_fixture();
+    // 流程之外的一次冻结（例如上一次请求的任务未被等待）：会话被登记并保持活动
+    let orphan = f.app_ctx.commands().begin_screenshot();
+    assert!(orphan.recv().expect("孤儿会话应冻结成功").session_id > 0);
+
+    let log = Rc::new(RefCell::new(HandoffLog::default()));
+    let flow = cx.update(|app| new_flow(app, &f.app_ctx, log.clone()));
+
+    cx.update(|app| ipaste_gpui::screenshot_ocr::start_screenshot_ocr(app, &flow));
+
+    wait_until(cx, |cx| {
+        cx.update(|app| overlay_windows(app).is_empty())
+            && flow_state(cx, &flow) == ScreenshotFlow::Idle
+    });
+    assert_eq!(log.borrow().hide_calls, 1, "冻结前仍会隐藏主面板");
+    assert_eq!(log.borrow().restore_calls, 1, "冻结失败后应恢复主面板");
+    assert!(log.borrow().clips.is_empty());
+    assert_eq!(
+        cx.update(|app| flow.read(app).last_error.clone()),
+        Some("已有进行中的截图会话，请重试".to_string())
+    );
+
+    // 孤儿会话已被收回：再次开始流程应正常进入选区状态
+    cx.update(|app| ipaste_gpui::screenshot_ocr::start_screenshot_ocr(app, &flow));
+    wait_until(cx, |cx| {
+        matches!(
+            flow_state(cx, &flow),
+            ScreenshotFlow::Selecting { session_id: 2, .. }
+        )
+    });
 }
