@@ -337,4 +337,16 @@ fn freezes_every_display_with_non_empty_frames() {
             frame.immutable_pixels.len()
         );
     }
+
+    // 裁剪按 display_id 取第一块匹配帧：同型号显示器的友好名相同，id 只能靠物理原点区分，
+    // 一旦重复，副屏上的选区会静默裁到主屏的像素。
+    for (index, left) in frames.iter().enumerate() {
+        for right in &frames[index + 1..] {
+            assert_ne!(
+                left.display_id, right.display_id,
+                "显示器 id 必须两两不同：{:?} 与 {:?}",
+                left.display_id, right.display_id
+            );
+        }
+    }
 }
