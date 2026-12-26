@@ -3,6 +3,7 @@
 pub mod capture;
 pub mod credentials;
 pub mod instance;
+pub mod native_capture;
 pub mod native_clipboard;
 pub mod native_hotkey;
 pub mod native_paste;

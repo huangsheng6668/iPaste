@@ -1,20 +1,23 @@
 //! Primary UI GPUI 窗口级集成测试（在 TestAppContext 上验证主面板、查看器与设置窗口渲染与状态契约）。
 
-use gpui::{px, size, TestAppContext};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui::{point, px, size, Modifiers, MouseButton, TestAppContext};
 use ipaste_core::model::{ClipItem, ClipPage, CollectionKind, PanelLayout};
 use ipaste_gpui::main_panel_state::PanelEvent;
 use ipaste_gpui::ocr_state::OcrUiEvent;
+use ipaste_gpui::overlay_state::{OverlayOutcome, OverlayRect};
 use ipaste_gpui::theme::{UPDATE_DIALOG_DEFAULT_HEIGHT, UPDATE_DIALOG_DEFAULT_WIDTH};
 use ipaste_gpui::updater::{UpdateDialogEvent, UpdateDialogPhase};
 use ipaste_gpui::viewer_state::{ViewerEvent, ViewerHandoff};
 use ipaste_gpui::windows::clip_viewer::ClipViewerWindow;
 use ipaste_gpui::windows::main_panel::MainPanelWindow;
-use ipaste_gpui::windows::ocr_overlay::OcrOverlayWindow;
+use ipaste_gpui::windows::ocr_overlay::{OcrOverlayWindow, OverlayOutcomeSink};
 use ipaste_gpui::windows::ocr_result::OcrResultWindow;
 use ipaste_gpui::windows::settings::{SettingsSection, SettingsWindow};
 use ipaste_gpui::windows::update_dialog::UpdateDialogWindow;
 use ipaste_ocr::types::{OcrEngineId, OcrLanguage, OcrResult, OcrWord};
-use ipaste_platform::capture::PhysicalRect;
 use ipaste_updater::service::UpdaterState;
 
 #[gpui::test]
@@ -140,29 +143,42 @@ fn clip_viewer_and_settings_windows_render_cleanly(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn ocr_overlay_and_result_windows_render_cleanly(cx: &mut TestAppContext) {
-    let (overlay, ocx) = cx
-        .add_window_view(|window, cx| OcrOverlayWindow::new("display-primary".into(), window, cx));
-    ocx.update(|_window, cx| {
-        overlay.update(cx, |o, cx| {
-            o.update_selection(
-                Some(PhysicalRect {
-                    x: 10,
-                    y: 20,
-                    width: 240,
-                    height: 120,
-                }),
-                cx,
-            );
-        });
-    });
+    let (overlay, ocx) =
+        cx.add_window_view(|window, cx| OcrOverlayWindow::new(None, None, window, cx));
+    ocx.simulate_resize(size(px(800.), px(600.)));
     ocx.run_until_parked();
-    assert!(ocx.read(|app| overlay.read(app).selection.is_some()));
+    assert!(ocx.read(|app| overlay.read(app).rect().is_none()));
 
-    ocx.update(|_window, cx| {
-        overlay.update(cx, |o, cx| o.cancel(cx));
-    });
+    // 拖拽中：选区实时规范化并绘制
+    ocx.simulate_mouse_down(
+        point(px(250.), px(140.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.simulate_mouse_move(
+        point(px(10.), px(20.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
     ocx.run_until_parked();
-    assert!(ocx.read(|app| overlay.read(app).cancelled));
+    assert_eq!(
+        ocx.read(|app| overlay.read(app).rect()),
+        Some(OverlayRect {
+            left: 10.0,
+            top: 20.0,
+            width: 240.0,
+            height: 120.0
+        })
+    );
+    assert!(ocx
+        .debug_bounds("ocr-overlay-root")
+        .is_some_and(|b| f32::from(b.size.width) == 800.0 && f32::from(b.size.height) == 600.0));
+
+    // Esc 立即取消并清空选区
+    ocx.simulate_keystrokes("escape");
+    ocx.run_until_parked();
+    assert!(ocx.read(|app| overlay.read(app).rect().is_none()));
+    assert!(ocx.read(|app| overlay.read(app).is_finished()));
 
     let (ocr_win, rcx) = cx.add_window_view(OcrResultWindow::new);
     rcx.update(|_window, cx| {
@@ -1550,4 +1566,788 @@ fn clipboard_image_renders_in_inspector_and_viewer_supports_zoom_rotate_copy(
     assert!(vcx.read(|app| viewer.read(app).render_image.is_none()));
 
     app_ctx.shutdown();
+}
+
+/// 记录 sink 收到的结果（每个手势应恰好投递一次）。
+#[derive(Default)]
+struct RecordingSink(RefCell<Vec<OverlayOutcome>>);
+
+impl RecordingSink {
+    fn new() -> Rc<Self> {
+        Rc::new(Self::default())
+    }
+}
+
+fn outcomes(sink: &Rc<RecordingSink>) -> Vec<OverlayOutcome> {
+    sink.0.borrow().clone()
+}
+
+fn sink_for(sink: &Rc<RecordingSink>) -> OverlayOutcomeSink {
+    let sink = sink.clone();
+    Rc::new(move |outcome: OverlayOutcome| sink.0.borrow_mut().push(outcome))
+}
+
+#[gpui::test]
+fn overlay_reports_logical_rect_for_drag(cx: &mut TestAppContext) {
+    let sink = RecordingSink::new();
+    let (_, ocx) = cx.add_window_view(|window, cx| {
+        OcrOverlayWindow::new(None, Some(sink_for(&sink)), window, cx)
+    });
+    ocx.simulate_resize(size(px(800.), px(600.)));
+    ocx.run_until_parked();
+
+    ocx.simulate_mouse_down(
+        point(px(100.), px(50.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.simulate_mouse_move(
+        point(px(60.), px(320.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    ocx.simulate_mouse_up(
+        point(px(60.), px(320.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.run_until_parked();
+
+    assert_eq!(
+        outcomes(&sink),
+        vec![OverlayOutcome::Confirm(OverlayRect {
+            left: 60.0,
+            top: 50.0,
+            width: 40.0,
+            height: 270.0,
+        })]
+    );
+}
+
+#[gpui::test]
+fn overlay_escape_cancels(cx: &mut TestAppContext) {
+    let sink = RecordingSink::new();
+    let (_, ocx) = cx.add_window_view(|window, cx| {
+        OcrOverlayWindow::new(None, Some(sink_for(&sink)), window, cx)
+    });
+    ocx.run_until_parked();
+
+    // Esc 依赖窗口焦点：与生产路径一致，由构造函数内的 focus 步骤保证。
+    ocx.simulate_keystrokes("escape");
+    ocx.run_until_parked();
+
+    assert_eq!(outcomes(&sink), vec![OverlayOutcome::Cancel]);
+}
+
+/// 完成（Confirm / Cancel）之后的事件一律惰性，不重复投递。
+#[gpui::test]
+fn overlay_events_after_finish_are_inert(cx: &mut TestAppContext) {
+    let sink = RecordingSink::new();
+    let (_, ocx) = cx.add_window_view(|window, cx| {
+        OcrOverlayWindow::new(None, Some(sink_for(&sink)), window, cx)
+    });
+    ocx.simulate_resize(size(px(800.), px(600.)));
+    ocx.run_until_parked();
+
+    ocx.simulate_mouse_down(
+        point(px(10.), px(10.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.simulate_mouse_up(
+        point(px(200.), px(120.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.run_until_parked();
+    ocx.simulate_keystrokes("escape");
+    ocx.simulate_mouse_down(
+        point(px(10.), px(10.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.simulate_mouse_up(
+        point(px(200.), px(120.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.run_until_parked();
+
+    assert_eq!(outcomes(&sink).len(), 1);
+    assert!(matches!(outcomes(&sink)[0], OverlayOutcome::Confirm(_)));
+}
+
+// ---- OCR 结果窗（Task 9）----
+
+fn ocr_completed(generation: u64, text: &str) -> OcrResult {
+    OcrResult {
+        generation,
+        text: text.to_string(),
+        detected_languages: vec!["auto".into()],
+        engine_id: OcrEngineId::Local,
+        words: Vec::new(),
+        error: None,
+    }
+}
+
+#[gpui::test]
+fn ocr_result_window_shows_text_and_copies_once(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| {
+            w.dispatch(
+                OcrUiEvent::OpenForImage {
+                    item_id: "shot-1".into(),
+                },
+                cx,
+            );
+            let generation = w.state.generation;
+            let effects = w.dispatch(
+                OcrUiEvent::RecognitionCompleted(ocr_completed(generation, "hello")),
+                cx,
+            );
+            assert_eq!(
+                effects,
+                vec![ipaste_gpui::ocr_state::OcrUiEffect::WriteClipboard(
+                    "hello".to_string()
+                )]
+            );
+        });
+    });
+    wcx.run_until_parked();
+    assert!(wcx.read(|app| w.read(app).state.text == "hello"));
+    assert_eq!(
+        wcx.read(|app| w.read(app).state.last_clipboard_write.clone()),
+        Some("hello".to_string())
+    );
+}
+
+#[gpui::test]
+fn closing_result_window_while_recognizing_never_copies(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| {
+            w.start_for_screenshot(vec![1, 2, 3], cx);
+            assert!(w.state.recognizing);
+            let flag = w.in_flight_cancel().expect("识别中应持有在途取消标志");
+            let generation = w.state.generation;
+            let effects = w.dispatch(OcrUiEvent::CloseWindow, cx);
+            assert!(
+                effects
+                    .iter()
+                    .any(|e| matches!(e, ipaste_gpui::ocr_state::OcrUiEffect::CancelJob { .. })),
+                "关闭窗口应发出 CancelJob"
+            );
+            assert!(
+                flag.load(std::sync::atomic::Ordering::SeqCst),
+                "关闭应置位取消标志"
+            );
+            assert!(w.in_flight_cancel().is_none(), "关闭后不再持有在途作业");
+            w.dispatch(
+                OcrUiEvent::RecognitionCompleted(ocr_completed(generation, "late")),
+                cx,
+            );
+        });
+    });
+    wcx.run_until_parked();
+    assert_eq!(
+        wcx.read(|app| w.read(app).state.last_clipboard_write.clone()),
+        None
+    );
+}
+
+#[gpui::test]
+fn unwired_engine_reports_not_available(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.update(|window, cx| {
+        w.update(cx, |w, cx| {
+            w.start_for_screenshot(vec![1, 2, 3], cx);
+            let before = w.state.generation;
+            w.handle_action(
+                ipaste_gpui::windows::ocr_result::OcrResultAction::SelectEngine(OcrEngineId::Manga),
+                window,
+                cx,
+            );
+            assert!(!w.state.recognizing, "未接入引擎不应开始识别");
+            assert!(w
+                .state
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("暂未接入")));
+            w.handle_action(
+                ipaste_gpui::windows::ocr_result::OcrResultAction::SelectEngine(
+                    OcrEngineId::Openai,
+                ),
+                window,
+                cx,
+            );
+            assert!(!w.state.recognizing);
+            assert!(w
+                .state
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("暂未接入")));
+            assert_eq!(
+                w.state.generation,
+                before + 2,
+                "每次选择未接入引擎都前移一代，使在途结果被门控丢弃"
+            );
+            // 在途任务迟到的结果不得覆盖提示或写入剪贴板
+            w.dispatch(
+                OcrUiEvent::RecognitionCompleted(ocr_completed(before, "late")),
+                cx,
+            );
+            assert!(w
+                .state
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("暂未接入")));
+            assert_eq!(w.state.last_clipboard_write, None);
+            assert!(w.state.text.is_empty());
+        });
+    });
+    wcx.run_until_parked();
+    assert!(!wcx.read(|app| w.read(app).state.recognizing));
+}
+
+#[gpui::test]
+fn ocr_result_actions_stay_visible_with_long_text(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.simulate_resize(size(px(640.), px(520.)));
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| {
+            w.dispatch(
+                OcrUiEvent::OpenForImage {
+                    item_id: "shot-1".into(),
+                },
+                cx,
+            );
+            let generation = w.state.generation;
+            let long_text = (0..300)
+                .map(|i| format!("line {i} 中文 long enough to wrap across the width"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            w.dispatch(
+                OcrUiEvent::RecognitionCompleted(ocr_completed(generation, &long_text)),
+                cx,
+            );
+        });
+    });
+    wcx.run_until_parked();
+
+    let actions = wcx
+        .debug_bounds("ocr-result-actions")
+        .expect("底部操作栏应参与布局");
+    let bottom = f32::from(actions.origin.y + actions.size.height);
+    assert!(bottom <= 520., "操作栏被长文本挤出窗口：bottom {bottom}");
+    let text = wcx
+        .debug_bounds("ocr-result-text")
+        .expect("文本阅读区应参与布局");
+    assert!(
+        f32::from(text.size.height) < 470.,
+        "文本区应自身滚动而不是撑开"
+    );
+}
+
+#[gpui::test]
+fn titlebar_close_cancels_in_flight_recognition(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| w.start_for_screenshot(vec![1, 2, 3], cx));
+    });
+    let flag = wcx
+        .read(|app| w.read(app).in_flight_cancel())
+        .expect("在途识别");
+    assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(wcx.simulate_close(), "标题栏关闭应被放行");
+    assert!(
+        flag.load(std::sync::atomic::Ordering::SeqCst),
+        "标题栏关闭应置位取消标志"
+    );
+    assert!(!wcx.read(|app| w.read(app).state.window_open));
+}
+
+#[gpui::test]
+fn escape_closes_result_window_and_cancels(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| w.start_for_screenshot(vec![1, 2, 3], cx));
+    });
+    let flag = wcx
+        .read(|app| w.read(app).in_flight_cancel())
+        .expect("在途识别");
+    wcx.simulate_keystrokes("escape");
+    wcx.run_until_parked();
+    assert!(
+        flag.load(std::sync::atomic::Ordering::SeqCst),
+        "Esc 应置位取消标志"
+    );
+    assert!(!wcx.read(|app| w.read(app).state.window_open));
+}
+
+/// 状态在上一帧之后变化时强制重画一帧（`debug_bounds` 只读取已渲染帧）。
+fn redraw(cx: &mut gpui::VisualTestContext) {
+    cx.refresh().expect("refresh");
+    cx.run_until_parked();
+}
+
+/// 真实命令层 + 未安装模型：结果窗收到 `ModelNotInstalled` 后显示错误并提供「打开设置」。
+#[gpui::test]
+fn missing_models_error_offers_settings(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_ctx =
+        ipaste_gpui::app::start_preview_context(dir.path().to_path_buf()).expect("preview ctx");
+    let commands = app_ctx.commands();
+    let settings = ipaste_gpui::windows::settings::default_masked_settings();
+    let (w, wcx) = cx.add_window_view(|window, cx| {
+        OcrResultWindow::new_with_runtime(commands, settings, None, window, cx)
+    });
+    wcx.simulate_resize(size(
+        px(ipaste_gpui::windows::ocr_result::OCR_RESULT_DEFAULT_WIDTH),
+        px(ipaste_gpui::windows::ocr_result::OCR_RESULT_DEFAULT_HEIGHT),
+    ));
+    // 1x1 的合法 PNG
+    let mut png = Vec::new();
+    {
+        use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+        PngEncoder::new(&mut png)
+            .write_image(&[0, 0, 0, 255], 1, 1, ExtendedColorType::Rgba8)
+            .expect("encode png");
+    }
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| w.start_for_screenshot(png, cx));
+    });
+    // 等后台识别回到窗口
+    for _ in 0..200 {
+        wcx.run_until_parked();
+        if !wcx.read(|app| w.read(app).state.recognizing) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    wcx.run_until_parked();
+    let state = wcx.read(|app| w.read(app).state.clone());
+    assert!(!state.recognizing, "识别应已结束");
+    assert!(state.error.is_some(), "未安装模型应报错");
+    assert!(
+        wcx.read(|app| w.read(app).missing_models),
+        "类型化错误应标记缺模型"
+    );
+    assert!(state.text.is_empty());
+    assert_eq!(state.last_clipboard_write, None);
+    wcx.run_until_parked();
+    // 状态在上一帧之后才变化：重画一帧再查询布局
+    wcx.simulate_resize(size(px(641.), px(520.)));
+    assert!(
+        wcx.debug_bounds("ocr-result-open-settings").is_some(),
+        "未安装模型时应显示「打开设置」"
+    );
+    assert!(wcx.debug_bounds("ocr-result-copy").is_some());
+}
+
+/// 结果窗三段布局（标题行 / 正文 / 操作栏）在 640×520 内依次堆叠、互不重叠，
+/// 且操作栏贴底、正文占据剩余高度并自身滚动。
+#[gpui::test]
+fn ocr_result_layout_stacks_without_overlap_in_every_state(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.simulate_resize(size(px(640.), px(520.)));
+    redraw(wcx);
+
+    let check = |wcx: &mut gpui::VisualTestContext, label: &str| {
+        let title = wcx.debug_bounds("ocr-result-title-row").expect("标题行");
+        let text = wcx.debug_bounds("ocr-result-text").expect("正文区");
+        let actions = wcx.debug_bounds("ocr-result-actions").expect("操作栏");
+        let title_bottom = f32::from(title.origin.y + title.size.height);
+        let text_bottom = f32::from(text.origin.y + text.size.height);
+        let actions_bottom = f32::from(actions.origin.y + actions.size.height);
+        assert!(
+            f32::from(text.origin.y) >= title_bottom,
+            "{label}: 正文不得压住标题行"
+        );
+        assert!(
+            f32::from(actions.origin.y) >= text_bottom,
+            "{label}: 操作栏不得压住正文"
+        );
+        assert!(
+            (520. - actions_bottom - 12.).abs() < 1.5,
+            "{label}: 操作栏应贴底（底边 {actions_bottom}）"
+        );
+        assert!(
+            f32::from(text.size.height) > 300.,
+            "{label}: 正文应占满剩余高度"
+        );
+    };
+
+    check(wcx, "初始");
+
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| {
+            w.dispatch(
+                OcrUiEvent::OpenForImage {
+                    item_id: "shot-1".into(),
+                },
+                cx,
+            )
+        })
+    });
+    redraw(wcx);
+    check(wcx, "识别中");
+
+    // 截图抓屏/裁剪失败：即使文案提到「模型未安装」，也不是缺模型，不提供「打开设置」
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| {
+            w.show_error("截图失败：本地 OCR 模型未安装".to_string(), cx)
+        })
+    });
+    redraw(wcx);
+    check(wcx, "截图失败");
+    assert!(
+        !wcx.read(|app| w.read(app).missing_models),
+        "截图失败即使文案提到模型也不应标记缺模型"
+    );
+
+    // 真正的缺模型：类型化 `ModelNotInstalled` 经 reducer 到达，操作栏有三个按钮
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| {
+            w.start_for_screenshot(vec![1, 2, 3], cx);
+            let generation = w.state.generation;
+            let mut result = ocr_completed(generation, "");
+            result.error = Some(ipaste_ocr::types::OcrError::ModelNotInstalled);
+            w.dispatch(OcrUiEvent::RecognitionCompleted(result), cx)
+        })
+    });
+    redraw(wcx);
+    check(wcx, "缺模型错误");
+    assert!(wcx.read(|app| w.read(app).missing_models));
+    assert!(wcx.debug_bounds("ocr-result-open-settings").is_some());
+
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| {
+            w.handle_action(
+                ipaste_gpui::windows::ocr_result::OcrResultAction::SelectEngine(OcrEngineId::Manga),
+                _window,
+                cx,
+            )
+        })
+    });
+    redraw(wcx);
+    check(wcx, "未接入引擎");
+    // 非缺模型错误不显示「打开设置」。gpui 0.2.2 的 `debug_bounds` 不会在帧间清理
+    // 已消失的元素，无法用它断言「不存在」，因此用视图层的同一判定。
+    assert!(
+        !wcx.read(|app| w.read(app).missing_models),
+        "未接入引擎的错误不应标记缺模型"
+    );
+}
+
+/// Task 9 修复 2：缺模型状态来自类型化错误，而不是错误文案。
+#[gpui::test]
+fn missing_models_state_is_typed_not_text_matched(cx: &mut TestAppContext) {
+    use ipaste_ocr::types::OcrError;
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| {
+            // 类型化的 ModelNotInstalled ⇒ 提供「打开设置」
+            w.start_for_screenshot(vec![1, 2, 3], cx);
+            let generation = w.state.generation;
+            let mut result = ocr_completed(generation, "");
+            result.error = Some(OcrError::ModelNotInstalled);
+            w.dispatch(OcrUiEvent::RecognitionCompleted(result), cx);
+            assert!(w.missing_models);
+
+            // 新识别开始时清除
+            w.start_for_screenshot(vec![1, 2, 3], cx);
+            assert!(!w.missing_models);
+
+            // 其他类型化错误不是缺模型
+            let generation = w.state.generation;
+            let mut result = ocr_completed(generation, "");
+            result.error = Some(OcrError::EngineFailed("model not installed".into()));
+            w.dispatch(OcrUiEvent::RecognitionCompleted(result), cx);
+            assert!(!w.missing_models, "EngineFailed 不是缺模型");
+
+            // 文案相同但来自截图失败的 show_error ⇒ 不是缺模型
+            w.dispatch(
+                OcrUiEvent::RecognitionCompleted({
+                    let mut r = ocr_completed(w.state.generation, "");
+                    r.error = Some(OcrError::ModelNotInstalled);
+                    r
+                }),
+                cx,
+            );
+            assert!(w.missing_models);
+            w.show_error("本地 OCR 模型未安装，请先在设置中下载".to_string(), cx);
+            assert!(
+                !w.missing_models,
+                "截图失败即使文案含「模型未安装」也不是缺模型错误"
+            );
+        });
+    });
+}
+
+/// Task 9 修复 3：Tab 按视觉顺序依次到达各控件（引擎 → 语言 → 复制 → 关闭），
+/// 未接线的引擎不是 Tab 停靠点，到末尾后回到根视图。
+#[gpui::test]
+fn ocr_result_controls_are_reachable_by_tab(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.simulate_resize(size(px(640.), px(520.)));
+    wcx.run_until_parked();
+    // 测试用构造函数不自动聚焦；与 `open_ocr_result_window` 一致先聚焦根视图
+    wcx.update(|window, cx| w.update(cx, |w, _cx| w.focus_root(window)));
+
+    let focused_id = |wcx: &mut gpui::VisualTestContext| {
+        wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx))
+    };
+    assert_eq!(focused_id(wcx), Some("root"), "初始焦点在根视图");
+
+    let mut visited = Vec::new();
+    for _ in 0..16 {
+        wcx.simulate_keystrokes("tab");
+        let Some(id) = focused_id(wcx) else {
+            break;
+        };
+        visited.push(id);
+    }
+    // 标题行（引擎、语言从左到右）→ 操作栏（从左到右）；非缺模型状态没有「打开设置」
+    let expected = [
+        "engine-Local",
+        "language-auto",
+        "language-zh-Hans",
+        "language-zh-Hant",
+        "language-en",
+        "language-ja",
+        "copy",
+        "close",
+    ];
+    // 走满两圈：第二圈应完全重复，证明末尾回到第一个控件而不是停住
+    assert_eq!(&visited[..8], expected, "Tab 顺序应与视觉顺序一致");
+    assert_eq!(&visited[8..], expected, "Tab 应从末尾回到第一个控件");
+    assert!(
+        !visited
+            .iter()
+            .any(|id| id.starts_with("engine-") && *id != "engine-Local"),
+        "未接线的引擎不应是 Tab 停靠点：{visited:?}"
+    );
+
+    // Shift+Tab 从「复制」倒退到语言行的最后一项
+    wcx.update(|window, cx| window.focus(&w.read(cx).focus.action[1].clone()));
+    wcx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_id(wcx), Some("language-ja"), "Shift+Tab 应倒退");
+}
+
+/// 缺模型时三个操作按钮按视觉顺序参与 Tab，而不是只按编号公式推断。
+#[gpui::test]
+fn ocr_result_missing_models_action_buttons_follow_visual_tab_order(cx: &mut TestAppContext) {
+    use ipaste_ocr::types::OcrError;
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.simulate_resize(size(px(640.), px(520.)));
+    wcx.run_until_parked();
+    wcx.update(|window, cx| {
+        w.update(cx, |w, cx| {
+            w.start_for_screenshot(vec![1, 2, 3], cx);
+            let generation = w.state.generation;
+            let mut result = ocr_completed(generation, "");
+            result.error = Some(OcrError::ModelNotInstalled);
+            w.dispatch(OcrUiEvent::RecognitionCompleted(result), cx);
+            w.focus_root(window);
+        });
+    });
+
+    let mut visited = Vec::new();
+    for _ in 0..9 {
+        wcx.simulate_keystrokes("tab");
+        let id = wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx));
+        visited.push(id);
+    }
+    assert_eq!(
+        &visited[..],
+        &[
+            Some("engine-Local"),
+            Some("language-auto"),
+            Some("language-zh-Hans"),
+            Some("language-zh-Hant"),
+            Some("language-en"),
+            Some("language-ja"),
+            Some("open-settings"),
+            Some("copy"),
+            Some("close"),
+        ]
+    );
+    wcx.simulate_keystrokes("tab");
+    assert_eq!(
+        wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx)),
+        Some("engine-Local"),
+        "末尾应回到第一个控件"
+    );
+}
+
+/// Task 9 修复 3：键盘激活已聚焦的「关闭」等同点击——关闭窗口并置位在途取消标志。
+#[gpui::test]
+fn keyboard_activation_of_focused_close_cancels_recognition(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.simulate_resize(size(px(640.), px(520.)));
+    wcx.update(|window, cx| w.update(cx, |w, _cx| w.focus_root(window)));
+    wcx.update(|_window, cx| w.update(cx, |w, cx| w.start_for_screenshot(vec![1, 2, 3], cx)));
+    let flag = wcx
+        .read(|app| w.read(app).in_flight_cancel())
+        .expect("在途识别");
+    // 只用 Tab 走到「关闭」（不直接设置焦点），证明键盘可达
+    for _ in 0..12 {
+        wcx.simulate_keystrokes("tab");
+        let focused = wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx));
+        if focused == Some("close") {
+            break;
+        }
+    }
+    let focused = wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx));
+    assert_eq!(focused, Some("close"));
+    wcx.simulate_keystrokes("enter");
+    wcx.run_until_parked();
+    assert!(
+        flag.load(std::sync::atomic::Ordering::SeqCst),
+        "回车应触发关闭"
+    );
+    assert!(!wcx.read(|app| w.read(app).state.window_open));
+}
+
+/// Task 9 修复 3：空格同样激活已聚焦的控件；聚焦的语言选项触发切换并取消在途识别。
+#[gpui::test]
+fn keyboard_activation_with_space_selects_language(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.simulate_resize(size(px(640.), px(520.)));
+    wcx.run_until_parked();
+    wcx.update(|window, cx| w.update(cx, |w, _cx| w.focus_root(window)));
+    wcx.update(|_window, cx| w.update(cx, |w, cx| w.start_for_screenshot(vec![1, 2, 3], cx)));
+    let flag = wcx
+        .read(|app| w.read(app).in_flight_cancel())
+        .expect("在途识别");
+
+    wcx.simulate_keystrokes("tab tab tab");
+    let focused = wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx));
+    assert_eq!(
+        focused,
+        Some("language-zh-Hans"),
+        "第三个 Tab 停靠点是 zh-Hans"
+    );
+    wcx.simulate_keystrokes("space");
+    wcx.run_until_parked();
+    assert!(
+        flag.load(std::sync::atomic::Ordering::SeqCst),
+        "切换语言应先取消在途识别"
+    );
+    assert_eq!(
+        wcx.read(|app| w.read(app).state.selected_language),
+        OcrLanguage::ZhHans
+    );
+}
+
+/// 注入的模型卡片状态在 `debug_bounds` 中可见；删除按钮点击一次只进入确认态，
+/// 第二次点击才派发删除效果；Escape 取消确认。
+#[gpui::test]
+fn settings_ocr_section_shows_model_card(cx: &mut TestAppContext) {
+    use ipaste_gpui::views::settings::ocr::{ModelInstallState, OcrAction};
+    use ipaste_ocr::installer::source::OcrModelStatus;
+
+    let status = |installed: bool| OcrModelStatus {
+        mode: ipaste_core::model::OcrMode::Fast,
+        installed,
+        engine_version: if installed {
+            Some("2.1.0".into())
+        } else {
+            None
+        },
+        downloaded_bytes: if installed { 100 } else { 0 },
+        total_bytes: if installed { 100 } else { 0 },
+        missing_files: Vec::new(),
+    };
+
+    let (settings, scx) = cx.add_window_view(SettingsWindow::new);
+    scx.update(|_window, cx| {
+        settings.update(cx, |win, cx| {
+            win.select_section(SettingsSection::Ocr, cx);
+            win.set_model_install_state(ModelInstallState::Ready(status(false)), cx);
+        });
+    });
+    scx.run_until_parked();
+    scx.simulate_resize(size(px(900.), px(720.)));
+    scx.run_until_parked();
+
+    assert!(
+        scx.debug_bounds("ocr-model-install").is_some(),
+        "未安装状态也要渲染模型卡片"
+    );
+    assert!(scx.debug_bounds("ocr-model-install-download").is_some());
+
+    // 点击「下载」：Ready{installed:false} + InstallRequested → 进入 Installing
+    let dl = scx
+        .debug_bounds("ocr-model-install-download")
+        .expect("下载按钮");
+    let center = point(
+        dl.origin.x + dl.size.width / 2.0,
+        dl.origin.y + dl.size.height / 2.0,
+    );
+    scx.simulate_click(center, Modifiers::default());
+    scx.run_until_parked();
+    assert!(
+        matches!(
+            scx.read(|app| settings.read(app).model_install_state.clone()),
+            ModelInstallState::Installing { .. }
+        ),
+        "未安装时点击应开始安装（无命令层时停留在安装中，不影响渲染契约）"
+    );
+
+    // 已安装态：删除一次进入确认，二次点击不直接生效，Escape 取消
+    scx.update(|_window, cx| {
+        settings.update(cx, |win, cx| {
+            win.set_model_install_state(ModelInstallState::Ready(status(true)), cx);
+        });
+    });
+    scx.run_until_parked();
+    scx.simulate_resize(size(px(900.), px(721.)));
+    scx.run_until_parked();
+    let del = scx
+        .debug_bounds("ocr-model-install-delete")
+        .expect("删除按钮");
+    let del_center = point(
+        del.origin.x + del.size.width / 2.0,
+        del.origin.y + del.size.height / 2.0,
+    );
+    scx.simulate_click(del_center, Modifiers::default());
+    scx.run_until_parked();
+    assert_eq!(
+        scx.read(|app| settings.read(app).model_install_state.clone()),
+        ModelInstallState::ConfirmRemove,
+        "第一次删除只进入确认态"
+    );
+    let esc_ev = gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke {
+            modifiers: Modifiers::default(),
+            key: "escape".into(),
+            key_char: None,
+        },
+        is_held: false,
+    };
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.handle_key_down(&esc_ev, window, cx);
+        });
+    });
+    scx.run_until_parked();
+    assert_eq!(
+        scx.read(|app| settings.read(app).model_install_state.clone()),
+        ModelInstallState::Ready(status(true)),
+        "Escape 应取消删除确认"
+    );
+
+    // 直接经动作入口验证二次确认链路（不依赖后台任务）
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.handle_ocr_action(OcrAction::RemoveModels, window, cx);
+            assert_eq!(win.model_install_state, ModelInstallState::ConfirmRemove);
+            win.handle_ocr_action(OcrAction::RemoveModels, window, cx);
+            // 无命令层：StartRemove 无法派发 Removed，确认态保持
+            assert_eq!(win.model_install_state, ModelInstallState::ConfirmRemove);
+            win.set_model_install_state(ModelInstallState::Ready(status(true)), cx);
+        });
+    });
 }

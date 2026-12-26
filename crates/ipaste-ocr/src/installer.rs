@@ -2,6 +2,7 @@
 
 pub mod manifest;
 pub mod paths;
+pub mod source;
 
 use std::fs;
 use std::io::Cursor;

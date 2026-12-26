@@ -166,7 +166,9 @@ where
 
 /// 受限跨跳 HTTPS 文本拉取（用于 GitHub Releases `latest.json` 等存在受信任 CDN 302 跳转的更新清单）：
 /// - 每跳强制校验 HTTPS（或测试 loopback）与显式主机白名单；
-/// - 最多跟随 5 跳，绝不附带 Cookie / Authorization / 系统代理；
+/// - 最多跟随 5 跳，绝不附带 Cookie / Authorization；
+/// - 遵循系统/环境代理设置（仅在 `allow_http_loopback` 测试配置下禁用），
+///   使处于系统代理/公司代理后的用户也能检查与下载更新；
 /// - 限制最大响应字节数，防内存放大。
 pub fn fetch_text_with_trusted_redirects(
     url: &str,

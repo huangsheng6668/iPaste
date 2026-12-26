@@ -11,11 +11,17 @@ publish = false
 ipaste-core = { path = "../ipaste-core" }
 base64 = "0.22.1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "ico"] }
-reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls"] }
+# 系统代理设置依赖 `system-proxy` 特性；它是 reqwest 的默认特性，`default-features = false` 时必须显式开启
+reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
+
+# macOS 走系统 Vision 管线，不编译 MNN/bindgen（engine/paddle.rs 仅 Windows 编译）
+[target.'cfg(target_os = "windows")'.dependencies]
+# PaddleOCR 进程内推理（MNN 后端）；版本与 src-tauri 一致钉死
+ocr-rs = "=2.4.1"
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,5 +1,7 @@
 //! GPUI 设置窗口壳（196px 图标侧栏 + 2px 青绿脊线 + 全页签实时交互与持久化；脱敏 `AppSettings`，绝不渲染明文凭据）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
@@ -32,7 +34,9 @@ use crate::views::settings::cloud_sync::render_cloud_sync_section;
 use crate::views::settings::data::{render_data_section, DataAction, DataFormView, StorageStats};
 use crate::views::settings::general::{render_general_section, GeneralAction};
 use crate::views::settings::ocr::{
-    render_ocr_section, OcrAction, OcrField, OcrFormView, OcrPromptRowView,
+    reduce_model_install, render_ocr_section, ModelInstallEffect, ModelInstallEvent,
+    ModelInstallFocusHandles, ModelInstallState, OcrAction, OcrField, OcrFormView,
+    OcrPromptRowView,
 };
 use crate::views::settings::permissions::{render_permissions_section, PermissionsAction};
 use crate::views::settings::shortcuts::{
@@ -84,6 +88,12 @@ pub struct SettingsWindow {
     pub permissions_feedback: Option<(bool, String)>,
     pub ocr_feedback: Option<(bool, String)>,
     pub bootstrap_loaded: bool,
+    /// 本地识别模型卡片的安装状态机（进入 OCR 分区时刷新）。
+    pub model_install_state: ModelInstallState,
+    /// 最近一次加载的模型状态，用于取消删除确认时无需重查。
+    model_status_cache: Option<ipaste_ocr::installer::source::OcrModelStatus>,
+    /// 模型卡片控件焦点句柄。
+    model_focus: ModelInstallFocusHandles,
     user_modified_settings: bool,
     data_feedback_seq: u64,
     ocr_feedback_seq: u64,
@@ -190,6 +200,9 @@ impl SettingsWindow {
             permissions_feedback: None,
             ocr_feedback: None,
             bootstrap_loaded: false,
+            model_install_state: ModelInstallState::Unknown,
+            model_status_cache: None,
+            model_focus: ModelInstallFocusHandles::new(cx),
             user_modified_settings: false,
             data_feedback_seq: 0,
             ocr_feedback_seq: 0,
@@ -396,12 +409,142 @@ impl SettingsWindow {
                 .detach();
             }
         }
+        if section == SettingsSection::Ocr {
+            self.on_model_event(ModelInstallEvent::SectionEntered, cx);
+        }
         cx.notify();
     }
 
     pub fn set_updater_state(&mut self, state: UpdaterState, cx: &mut Context<Self>) {
         self.updater_state = state;
         cx.notify();
+    }
+
+    /// 测试接缝：直接注入模型卡片状态并重绘（生产路径走 `SectionEntered`）。
+    pub fn set_model_install_state(&mut self, state: ModelInstallState, cx: &mut Context<Self>) {
+        if let ModelInstallState::Ready(status) = &state {
+            self.model_status_cache = Some(status.clone());
+        }
+        self.model_install_state = state;
+        cx.notify();
+    }
+
+    /// 运行模型卡片 reducer 并执行其副作用。
+    fn on_model_event(&mut self, event: ModelInstallEvent, cx: &mut Context<Self>) {
+        if let ModelInstallEvent::StatusLoaded(ref status) = event {
+            self.model_status_cache = Some(status.clone());
+        }
+        let effect = reduce_model_install(&mut self.model_install_state, event);
+        cx.notify();
+        if let Some(effect) = effect {
+            self.run_model_effect(effect, cx);
+        }
+    }
+
+    /// 执行 reducer 副作用：拉取状态 / 后台安装（250ms 定时器轮询进度）/ 后台删除。
+    fn run_model_effect(&mut self, effect: ModelInstallEffect, cx: &mut Context<Self>) {
+        let Some(cmds) = self.commands.clone() else {
+            return;
+        };
+        let mode = self.settings.ocr_mode;
+        match effect {
+            ModelInstallEffect::LoadStatus => {
+                let task = cmds.ocr_model_status(mode);
+                cx.spawn(async move |this, cx| {
+                    if let Ok(status) = task.await {
+                        let _ = this.update(cx, |view, cx| {
+                            view.on_model_event(ModelInstallEvent::StatusLoaded(status), cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+            ModelInstallEffect::StartInstall => {
+                // 进度共享槽：安装线程写入，UI 侧每 250ms 读一次并派发 Progress。
+                let progress = Arc::new(Mutex::new((0_u64, 0_u64)));
+                let done = Arc::new(AtomicBool::new(false));
+                let sink = Arc::clone(&progress);
+                let on_progress = Arc::new(move |read: u64, total: u64| {
+                    if let Ok(mut guard) = sink.lock() {
+                        *guard = (read, total);
+                    }
+                });
+                let task = cmds.install_ocr_models(mode, on_progress);
+                let completion_done = Arc::clone(&done);
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    completion_done.store(true, Ordering::SeqCst);
+                    let _ = this.update(cx, |view, cx| match outcome {
+                        Ok(_) => view.on_model_event(ModelInstallEvent::Succeeded, cx),
+                        Err(err) => {
+                            view.on_model_event(ModelInstallEvent::Failed(err.to_string()), cx)
+                        }
+                    });
+                })
+                .detach();
+                let poll_progress = Arc::clone(&progress);
+                let poll_done = Arc::clone(&done);
+                cx.spawn(async move |this, cx| loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    if poll_done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let (read, total) = match poll_progress.lock() {
+                        Ok(guard) => *guard,
+                        Err(_) => break,
+                    };
+                    let Ok(keep_polling) = this.update(cx, |view, cx| {
+                        if matches!(
+                            view.model_install_state,
+                            ModelInstallState::Installing { .. }
+                        ) {
+                            view.on_model_event(ModelInstallEvent::Progress(read, total), cx);
+                            true
+                        } else {
+                            false
+                        }
+                    }) else {
+                        break;
+                    };
+                    if !keep_polling {
+                        break;
+                    }
+                })
+                .detach();
+            }
+            ModelInstallEffect::StartRemove => {
+                let task = cmds.remove_ocr_models(mode);
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |view, cx| match outcome {
+                        Ok(()) => view.on_model_event(ModelInstallEvent::Removed, cx),
+                        Err(_) => {
+                            // 删除失败：退回未知态并重新拉取真实状态（确认标记随之清除）
+                            view.model_install_state = ModelInstallState::Unknown;
+                            view.run_model_effect(ModelInstallEffect::LoadStatus, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// 取消删除确认：恢复到最近一次加载的真实状态（无缓存则重新查询）。
+    fn cancel_model_confirm(&mut self, cx: &mut Context<Self>) {
+        match self.model_status_cache.clone() {
+            Some(status) => {
+                self.model_install_state = ModelInstallState::Ready(status);
+                cx.notify();
+            }
+            None => {
+                self.model_install_state = ModelInstallState::Unknown;
+                cx.notify();
+                self.run_model_effect(ModelInstallEffect::LoadStatus, cx);
+            }
+        }
     }
 
     fn is_zh(&self) -> bool {
@@ -1201,6 +1344,12 @@ impl SettingsWindow {
                     cx.notify();
                 }
             }
+            OcrAction::InstallModels => {
+                self.on_model_event(ModelInstallEvent::InstallRequested, cx);
+            }
+            OcrAction::RemoveModels => {
+                self.on_model_event(ModelInstallEvent::RemoveRequested, cx);
+            }
         }
     }
 
@@ -1352,6 +1501,15 @@ impl SettingsWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key_lower = ev.keystroke.key.to_ascii_lowercase();
+        if (key_lower == "escape" || key_lower == "esc")
+            && self.active_section == SettingsSection::Ocr
+            && matches!(self.model_install_state, ModelInstallState::ConfirmRemove)
+        {
+            self.cancel_model_confirm(cx);
+            cx.stop_propagation();
+            return;
+        }
         let Some(target) = self.recording_target else {
             return;
         };
@@ -1727,6 +1885,7 @@ impl Render for SettingsWindow {
                     })
                     .collect();
 
+                let model_focused_handle = window.focused(cx);
                 render_ocr_section(
                     &self.settings,
                     OcrFormView {
@@ -1739,6 +1898,9 @@ impl Render for SettingsWindow {
                         prompt_rows: &prompt_rows,
                         focused_field,
                         feedback: self.ocr_feedback.as_ref(),
+                        model_install: &self.model_install_state,
+                        model_focus: &self.model_focus,
+                        focused_handle: model_focused_handle,
                     },
                     strings,
                     theme,

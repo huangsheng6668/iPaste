@@ -1,4 +1,4 @@
-//! 多显示器冻结帧截图端口、物理像素选区几何换算与有界帧内存协调器。
+//! 多显示器冻结帧截图端口、显示器与冻结帧匹配、物理像素选区几何换算与有界帧内存协调器。
 
 use std::fmt;
 use std::sync::Arc;
@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 pub const MIN_SELECTION_PHYSICAL: u32 = 8;
 pub const DEFAULT_MAX_SESSION_FRAME_BYTES: usize = 128 * 1024 * 1024;
+/// 逻辑原点换算出的物理原点与冻结帧物理原点的最大允许偏差（两轴都必须命中）。
+const FRAME_MATCH_TOLERANCE_PX: i32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicalRect {
@@ -53,6 +55,8 @@ pub enum CaptureError {
     ConcurrentSessionActive,
     SessionNotFound(u64),
     InvalidFrameBuffer,
+    CaptureFailed(String),
+    UnsupportedPlatform,
 }
 
 impl fmt::Display for CaptureError {
@@ -69,6 +73,8 @@ impl fmt::Display for CaptureError {
             Self::ConcurrentSessionActive => write!(f, "已有进行中的截图会话"),
             Self::SessionNotFound(id) => write!(f, "截图会话不存在：{id}"),
             Self::InvalidFrameBuffer => write!(f, "冻结帧像素缓冲尺寸非法"),
+            Self::CaptureFailed(reason) => write!(f, "抓屏失败：{reason}"),
+            Self::UnsupportedPlatform => write!(f, "当前平台不支持屏幕截图"),
         }
     }
 }
@@ -78,6 +84,24 @@ impl std::error::Error for CaptureError {}
 /// 平台抓屏端口：必须在展示任何遮罩窗口前冻结所有显示器像素。
 pub trait ScreenshotCapturePort: Send + Sync {
     fn freeze_displays(&self) -> Result<Vec<DisplayFrame>, CaptureError>;
+}
+
+/// 按 GPUI 显示器的逻辑原点与缩放，在冻结帧列表中定位对应帧的下标。
+///
+/// UI 层只知道显示器的逻辑原点，而冻结帧记录的是物理原点，因此用
+/// `round(logical_origin * scale_factor)` 换算后再比较，两轴差值均不超过
+/// 2 物理像素才算命中；没有任何帧命中时返回 `None`（拓扑已变化）。
+pub fn match_frame(
+    frames: &[DisplayFrame],
+    logical_origin: (f32, f32),
+    scale_factor: f32,
+) -> Option<usize> {
+    let target_x = (logical_origin.0 * scale_factor).round() as i32;
+    let target_y = (logical_origin.1 * scale_factor).round() as i32;
+    frames.iter().position(|frame| {
+        (frame.physical_origin.0 - target_x).abs() <= FRAME_MATCH_TOLERANCE_PX
+            && (frame.physical_origin.1 - target_y).abs() <= FRAME_MATCH_TOLERANCE_PX
+    })
 }
 
 /// 方向无关归一化：任意拖拽方向转为正宽高的左上角坐标。

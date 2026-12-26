@@ -6,6 +6,7 @@ use ipaste_core::credentials::CredentialStore;
 use ipaste_core::error::AppError;
 use ipaste_core::model::{CapturedClipboardItem, PasteRequest, PasteResult};
 
+use crate::capture::ScreenshotCapturePort;
 use crate::instance::LegacyProcessProbe;
 use crate::permissions::PermissionPort;
 
@@ -62,7 +63,10 @@ pub struct PlatformPorts {
     pub clipboard: Arc<dyn ClipboardPort>,
     pub paste: Arc<dyn PastePort>,
     pub hotkeys: Arc<dyn HotkeyPort>,
+    /// 旧版窄抓屏端口：只上报显示器尺寸，不产生冻结帧。
     pub screen_capture: Arc<dyn ScreenCapturePort>,
+    /// 截图 OCR 冻结帧端口：在遮罩窗口出现前冻结全部显示器像素。
+    pub screenshot: Arc<dyn ScreenshotCapturePort>,
     pub permissions: Arc<dyn PermissionPort>,
 }
 

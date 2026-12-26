@@ -12,19 +12,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{App, Application, WindowHandle};
+use gpui::{App, AppContext, Application, WindowHandle};
 use ipaste_core::events::AppEvent;
-use ipaste_core::model::Language;
+use ipaste_core::model::{AppSettings, Language};
 use ipaste_core::util::{DEFAULT_OCR_SHORTCUT, DEFAULT_SHORTCUT};
 use ipaste_gpui::app::{
     assert_safe_isolated_data_dir, open_clip_viewer_window_for_item, open_lan_sync_window,
     open_main_panel_window_with_options, open_main_panel_window_with_runtime,
-    open_settings_window_with_commands, open_settings_window_with_runtime,
+    open_ocr_result_window, open_settings_window_with_commands, open_settings_window_with_runtime,
     open_update_dialog_window, open_update_dialog_window_with_hook, start_preview_context,
     start_production_context, InitialWindow, LaunchOptions,
 };
 use ipaste_gpui::assets::IpasteAssets;
 use ipaste_gpui::bind_keys;
+use ipaste_gpui::screenshot_ocr::trigger_screenshot_ocr;
 use ipaste_gpui::windows::keep_alive::ensure_tray_keep_alive_window;
 use ipaste_gpui::windows::main_panel::MainPanelWindow;
 use ipaste_gpui::windows::update_dialog::BeforeInstallHook;
@@ -107,6 +108,11 @@ fn run_isolated_preview(opts: LaunchOptions) {
         });
 }
 
+/// 快照读取失败时的兜底设置（与设置窗默认脱敏设置一致，仅用于让 UI 仍能启动）。
+fn fallback_app_settings() -> AppSettings {
+    ipaste_gpui::windows::settings::default_masked_settings()
+}
+
 fn run_production(opts: LaunchOptions) {
     let (app_ctx, hotkey_queue) = match start_production_context() {
         Ok(pair) => pair,
@@ -120,17 +126,19 @@ fn run_production(opts: LaunchOptions) {
     let commands = app_ctx.commands();
     let events = app_ctx.subscribe();
 
-    // 预读用户保存的快捷键与语言偏好
-    let (main_shortcut, ocr_shortcut, zh) = match commands.snapshot().recv() {
+    // 预读用户保存的快捷键、语言偏好与完整设置（截图流程要用 ocr_mode / ocr_engine）
+    let (main_shortcut, ocr_shortcut, zh, initial_settings) = match commands.snapshot().recv() {
         Ok(snap) => (
-            snap.settings.shortcut,
-            snap.settings.ocr_shortcut,
+            snap.settings.shortcut.clone(),
+            snap.settings.ocr_shortcut.clone(),
             matches!(snap.settings.language, Language::System | Language::ZhCn),
+            snap.settings,
         ),
         Err(_) => (
             DEFAULT_SHORTCUT.to_string(),
             DEFAULT_OCR_SHORTCUT.to_string(),
             true,
+            fallback_app_settings(),
         ),
     };
 
@@ -168,7 +176,7 @@ fn run_production(opts: LaunchOptions) {
                 let popup = opts.popup;
                 let frameless = opts.frameless;
                 let layout_override = opts.layout_override;
-                move |cx: &mut App| {
+                Rc::new(move |cx: &mut App| {
                     let existing = main_handle.borrow().as_ref().copied();
                     if let Some(handle) = existing {
                         let closed = handle
@@ -195,7 +203,77 @@ fn run_production(opts: LaunchOptions) {
                     );
                     *main_handle.borrow_mut() = opened;
                     cx.activate(true);
-                }
+                })
+            };
+
+            // 截图 OCR 流程实体：整个热键泵共享同一个实例，只在启动时构造一次
+            let flow = {
+                let commands = commands.clone();
+                let settings = initial_settings.clone();
+                let hook = Arc::clone(&before_install_hook);
+                let hide_handle = Rc::clone(&main_handle);
+                let hide_main_panel = Rc::new(move |app: &mut App| -> bool {
+                    let existing = hide_handle.borrow().as_ref().copied();
+                    let Some(handle) = existing else {
+                        return false;
+                    };
+                    let closed = handle
+                        .update(app, |_view, window, _cx| {
+                            window.remove_window();
+                        })
+                        .is_ok();
+                    *hide_handle.borrow_mut() = None;
+                    closed
+                });
+                let restore_toggle = Rc::clone(&toggle_panel);
+                let restore_main_panel = Rc::new(move |app: &mut App| {
+                    restore_toggle(app);
+                });
+                let open_commands = commands.clone();
+                let open_settings = settings.clone();
+                let open_hook = Arc::clone(&hook);
+                let open_result: ipaste_gpui::screenshot_ocr::OcrResultOpener =
+                    Rc::new(move |app: &mut App, clip, png| {
+                        if let Some(handle) = open_ocr_result_window(
+                            app,
+                            open_commands.clone(),
+                            open_settings.clone(),
+                            Some(Arc::clone(&open_hook)),
+                        ) {
+                            let item_id = clip.id.clone();
+                            let _ = handle.update(app, |view, _window, cx| {
+                                view.start_for_screenshot_with_id(png, item_id, cx);
+                            });
+                        }
+                    });
+                let flow = cx.new(|_cx| {
+                    ipaste_gpui::screenshot_ocr::ScreenshotFlowView::new(
+                        commands,
+                        settings,
+                        Some(hook),
+                        hide_main_panel,
+                        restore_main_panel,
+                        open_result,
+                    )
+                });
+                // 抓屏/裁剪失败的错误通过结果窗展示（缺模型走设置窗，不经这里）
+                let err_commands = app_ctx.commands();
+                let err_settings = initial_settings.clone();
+                let err_hook = Arc::clone(&before_install_hook);
+                let error_opener: ipaste_gpui::screenshot_ocr::OcrErrorOpener =
+                    Rc::new(move |app: &mut App, message: String| {
+                        if let Some(handle) = open_ocr_result_window(
+                            app,
+                            err_commands.clone(),
+                            err_settings.clone(),
+                            Some(Arc::clone(&err_hook)),
+                        ) {
+                            let _ = handle
+                                .update(app, |view, _window, cx| view.show_error(message, cx));
+                        }
+                    });
+                flow.update(cx, |view, _cx| view.set_error_opener(error_opener));
+                flow
             };
 
             // 首次启动按目标窗口打开（默认展示主面板，便于安装/升级后立即可见）
@@ -249,7 +327,15 @@ fn run_production(opts: LaunchOptions) {
                                 let _ = cx.update(|app| toggle_panel(app));
                             }
                             HotkeyAction::TriggerOcr => {
-                                let _ = cx.update(|app| toggle_panel(app));
+                                let _ = cx.update(|app| {
+                                    trigger_screenshot_ocr(
+                                        app,
+                                        &flow,
+                                        &pump_commands,
+                                        &initial_settings,
+                                        Some(Arc::clone(&pump_hook)),
+                                    )
+                                });
                             }
                         }
                     }

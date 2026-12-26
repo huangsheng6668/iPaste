@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::RenderImage;
-use image::{Frame, ImageBuffer, ImageReader, Limits, Rgba};
-use smallvec::SmallVec;
+use image::{Frame, ImageBuffer, ImageReader, Limits, Rgba, RgbaImage};
+use ipaste_platform::capture::DisplayFrame;
+use smallvec::{smallvec, SmallVec};
 
 const IMAGE_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const IMAGE_MAX_DIMENSION: u32 = 32_768;
@@ -78,6 +79,18 @@ pub fn load_image_bgra(path: &Path) -> Result<DecodedImage, String> {
         height,
         bgra: rgba.into_raw(),
     })
+}
+
+/// 将冻结帧（RGBA8）转换为 GPUI 可直接绘制的 `RenderImage`（BGRA 字节序）。
+pub fn frame_to_render_image(frame: &DisplayFrame) -> Arc<RenderImage> {
+    let (w, h) = frame.physical_size;
+    let mut bgra = frame.immutable_pixels.as_ref().clone();
+    // GPUI RenderImage 要求 BGRA：逐像素交换 R(0) 与 B(2)
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let buffer = RgbaImage::from_raw(w, h, bgra).expect("冻结帧像素长度与尺寸不符");
+    Arc::new(RenderImage::new(smallvec![Frame::new(buffer)]))
 }
 
 /// 按顺时针 `0 / 90 / 180 / 270` 度旋转 BGRA 像素缓冲。
@@ -178,6 +191,19 @@ pub fn clamp_pan_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_to_render_image_swaps_red_and_blue() {
+        let frame = DisplayFrame {
+            display_id: "display-a".into(),
+            physical_origin: (0, 0),
+            physical_size: (1, 1),
+            scale_factor: 1.0,
+            immutable_pixels: Arc::new(vec![1, 2, 3, 255]),
+        };
+        let render = frame_to_render_image(&frame);
+        assert_eq!(render.as_bytes(0), Some([3, 2, 1, 255].as_slice()));
+    }
 
     #[test]
     fn resolve_image_file_path_handles_plain_quoted_and_file_uri() {

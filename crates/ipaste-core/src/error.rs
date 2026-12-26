@@ -34,6 +34,9 @@ pub enum AppError {
     /// 资源不存在。
     #[error("{0}")]
     NotFound(String),
+    /// 截图会话失败；载荷以稳定的原因令牌开头（如 `permission_denied`），后接可读说明。
+    #[error("{0}")]
+    ScreenshotCapture(String),
 }
 
 impl AppError {
@@ -48,6 +51,7 @@ impl AppError {
             AppError::Store(_) => "store_error",
             AppError::InvalidInput(_) => "invalid_input",
             AppError::NotFound(_) => "not_found",
+            AppError::ScreenshotCapture(_) => "screenshot_capture",
         }
     }
 
@@ -89,6 +93,10 @@ impl AppError {
 
     pub fn not_found(message: impl Into<String>) -> Self {
         AppError::NotFound(message.into())
+    }
+
+    pub fn screenshot_capture(reason: impl Into<String>) -> Self {
+        AppError::ScreenshotCapture(reason.into())
     }
 }
 
@@ -139,5 +147,9 @@ mod tests {
             "instance_lock_busy"
         );
         assert_eq!(AppError::credential("x").code(), "credential_error");
+        assert_eq!(
+            AppError::screenshot_capture("cancelled").code(),
+            "screenshot_capture"
+        );
     }
 }

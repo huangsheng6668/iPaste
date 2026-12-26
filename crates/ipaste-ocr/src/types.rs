@@ -126,6 +126,8 @@ pub enum OcrError {
     MissingFile,
     #[error("不支持的图片格式或文件头损坏")]
     InvalidImageFormat,
+    #[error("本地 OCR 模型未安装，请先在设置中下载")]
+    ModelNotInstalled,
     #[error("图片原始大小超过上限（{actual} > {limit} 字节）")]
     OversizedPayload { actual: usize, limit: usize },
     #[error("图片解码尺寸超过上限（{width}x{height}）")]
