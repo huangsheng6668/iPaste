@@ -1,20 +1,23 @@
 //! Primary UI GPUI 窗口级集成测试（在 TestAppContext 上验证主面板、查看器与设置窗口渲染与状态契约）。
 
-use gpui::{px, size, TestAppContext};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui::{point, px, size, Modifiers, MouseButton, TestAppContext};
 use ipaste_core::model::{ClipItem, ClipPage, CollectionKind, PanelLayout};
 use ipaste_gpui::main_panel_state::PanelEvent;
 use ipaste_gpui::ocr_state::OcrUiEvent;
+use ipaste_gpui::overlay_state::{OverlayOutcome, OverlayRect};
 use ipaste_gpui::theme::{UPDATE_DIALOG_DEFAULT_HEIGHT, UPDATE_DIALOG_DEFAULT_WIDTH};
 use ipaste_gpui::updater::{UpdateDialogEvent, UpdateDialogPhase};
 use ipaste_gpui::viewer_state::{ViewerEvent, ViewerHandoff};
 use ipaste_gpui::windows::clip_viewer::ClipViewerWindow;
 use ipaste_gpui::windows::main_panel::MainPanelWindow;
-use ipaste_gpui::windows::ocr_overlay::OcrOverlayWindow;
+use ipaste_gpui::windows::ocr_overlay::{OcrOverlayWindow, OverlayOutcomeSink};
 use ipaste_gpui::windows::ocr_result::OcrResultWindow;
 use ipaste_gpui::windows::settings::{SettingsSection, SettingsWindow};
 use ipaste_gpui::windows::update_dialog::UpdateDialogWindow;
 use ipaste_ocr::types::{OcrEngineId, OcrLanguage, OcrResult, OcrWord};
-use ipaste_platform::capture::PhysicalRect;
 use ipaste_updater::service::UpdaterState;
 
 #[gpui::test]
@@ -140,29 +143,42 @@ fn clip_viewer_and_settings_windows_render_cleanly(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn ocr_overlay_and_result_windows_render_cleanly(cx: &mut TestAppContext) {
-    let (overlay, ocx) = cx
-        .add_window_view(|window, cx| OcrOverlayWindow::new("display-primary".into(), window, cx));
-    ocx.update(|_window, cx| {
-        overlay.update(cx, |o, cx| {
-            o.update_selection(
-                Some(PhysicalRect {
-                    x: 10,
-                    y: 20,
-                    width: 240,
-                    height: 120,
-                }),
-                cx,
-            );
-        });
-    });
+    let (overlay, ocx) =
+        cx.add_window_view(|window, cx| OcrOverlayWindow::new(None, None, window, cx));
+    ocx.simulate_resize(size(px(800.), px(600.)));
     ocx.run_until_parked();
-    assert!(ocx.read(|app| overlay.read(app).selection.is_some()));
+    assert!(ocx.read(|app| overlay.read(app).rect().is_none()));
 
-    ocx.update(|_window, cx| {
-        overlay.update(cx, |o, cx| o.cancel(cx));
-    });
+    // 拖拽中：选区实时规范化并绘制
+    ocx.simulate_mouse_down(
+        point(px(250.), px(140.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.simulate_mouse_move(
+        point(px(10.), px(20.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
     ocx.run_until_parked();
-    assert!(ocx.read(|app| overlay.read(app).cancelled));
+    assert_eq!(
+        ocx.read(|app| overlay.read(app).rect()),
+        Some(OverlayRect {
+            left: 10.0,
+            top: 20.0,
+            width: 240.0,
+            height: 120.0
+        })
+    );
+    assert!(ocx
+        .debug_bounds("ocr-overlay-root")
+        .is_some_and(|b| f32::from(b.size.width) == 800.0 && f32::from(b.size.height) == 600.0));
+
+    // Esc 立即取消并清空选区
+    ocx.simulate_keystrokes("escape");
+    ocx.run_until_parked();
+    assert!(ocx.read(|app| overlay.read(app).rect().is_none()));
+    assert!(ocx.read(|app| overlay.read(app).is_finished()));
 
     let (ocr_win, rcx) = cx.add_window_view(OcrResultWindow::new);
     rcx.update(|_window, cx| {
@@ -1550,4 +1566,113 @@ fn clipboard_image_renders_in_inspector_and_viewer_supports_zoom_rotate_copy(
     assert!(vcx.read(|app| viewer.read(app).render_image.is_none()));
 
     app_ctx.shutdown();
+}
+
+/// 记录 sink 收到的结果（每个手势应恰好投递一次）。
+#[derive(Default)]
+struct RecordingSink(RefCell<Vec<OverlayOutcome>>);
+
+impl RecordingSink {
+    fn new() -> Rc<Self> {
+        Rc::new(Self::default())
+    }
+}
+
+fn outcomes(sink: &Rc<RecordingSink>) -> Vec<OverlayOutcome> {
+    sink.0.borrow().clone()
+}
+
+fn sink_for(sink: &Rc<RecordingSink>) -> OverlayOutcomeSink {
+    let sink = sink.clone();
+    Rc::new(move |outcome: OverlayOutcome| sink.0.borrow_mut().push(outcome))
+}
+
+#[gpui::test]
+fn overlay_reports_logical_rect_for_drag(cx: &mut TestAppContext) {
+    let sink = RecordingSink::new();
+    let (_, ocx) = cx.add_window_view(|window, cx| {
+        OcrOverlayWindow::new(None, Some(sink_for(&sink)), window, cx)
+    });
+    ocx.simulate_resize(size(px(800.), px(600.)));
+    ocx.run_until_parked();
+
+    ocx.simulate_mouse_down(
+        point(px(100.), px(50.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.simulate_mouse_move(
+        point(px(60.), px(320.)),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    ocx.simulate_mouse_up(
+        point(px(60.), px(320.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.run_until_parked();
+
+    assert_eq!(
+        outcomes(&sink),
+        vec![OverlayOutcome::Confirm(OverlayRect {
+            left: 60.0,
+            top: 50.0,
+            width: 40.0,
+            height: 270.0,
+        })]
+    );
+}
+
+#[gpui::test]
+fn overlay_escape_cancels(cx: &mut TestAppContext) {
+    let sink = RecordingSink::new();
+    let (_, ocx) = cx.add_window_view(|window, cx| {
+        OcrOverlayWindow::new(None, Some(sink_for(&sink)), window, cx)
+    });
+    ocx.run_until_parked();
+
+    // Esc 依赖窗口焦点：与生产路径一致，由构造函数内的 focus 步骤保证。
+    ocx.simulate_keystrokes("escape");
+    ocx.run_until_parked();
+
+    assert_eq!(outcomes(&sink), vec![OverlayOutcome::Cancel]);
+}
+
+/// 完成（Confirm / Cancel）之后的事件一律惰性，不重复投递。
+#[gpui::test]
+fn overlay_events_after_finish_are_inert(cx: &mut TestAppContext) {
+    let sink = RecordingSink::new();
+    let (_, ocx) = cx.add_window_view(|window, cx| {
+        OcrOverlayWindow::new(None, Some(sink_for(&sink)), window, cx)
+    });
+    ocx.simulate_resize(size(px(800.), px(600.)));
+    ocx.run_until_parked();
+
+    ocx.simulate_mouse_down(
+        point(px(10.), px(10.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.simulate_mouse_up(
+        point(px(200.), px(120.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.run_until_parked();
+    ocx.simulate_keystrokes("escape");
+    ocx.simulate_mouse_down(
+        point(px(10.), px(10.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.simulate_mouse_up(
+        point(px(200.), px(120.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.run_until_parked();
+
+    assert_eq!(outcomes(&sink).len(), 1);
+    assert!(matches!(outcomes(&sink)[0], OverlayOutcome::Confirm(_)));
 }

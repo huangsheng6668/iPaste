@@ -11,6 +11,7 @@ pub mod keyboard;
 pub mod main_panel_state;
 pub mod ocr_runtime;
 pub mod ocr_state;
+pub mod overlay_state;
 pub mod search;
 pub mod services;
 pub mod sync;

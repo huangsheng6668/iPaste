@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    px, size, App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions,
+    px, size, App, AppContext as _, Bounds, DisplayId, Pixels, TitlebarOptions, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions,
 };
 use ipaste_core::credentials::InMemoryCredentialStore;
 use ipaste_core::model::PanelLayout;
@@ -36,6 +36,7 @@ use crate::viewer_state::{ViewerEvent, ViewerHandoff};
 use crate::windows::clip_viewer::ClipViewerWindow;
 use crate::windows::lan_sync::LanSyncWindow;
 use crate::windows::main_panel::MainPanelWindow;
+use crate::windows::ocr_overlay::{OcrOverlayWindow, OverlayOutcomeSink};
 use crate::windows::settings::SettingsWindow;
 use crate::windows::update_dialog::{BeforeInstallHook, UpdateDialogWindow};
 
@@ -567,3 +568,77 @@ pub fn open_update_dialog_window_with_hook(
         cx.new(|_cx| UpdateDialogWindow::new_with_hook(before_install_hook.clone()))
     });
 }
+
+/// 打开一扇全屏截图遮罩窗（每个显示器一扇，显示冻结帧并接收拖拽选区）。
+///
+/// `bounds` 为该显示器的逻辑窗口边界；`display_id` 记录在窗口的 `display_id` 字段上，
+/// 调用方可据此（或在 sink 闭包中捕获）区分多显示器结果。返回 `None` 表示窗口创建失败。
+///
+/// 注意：遮罩窗不会自行关闭，调用方需在收到 `OverlayOutcome` 后调用
+/// `handle.update(cx, |_, window, _| window.remove_window())` 关闭对应窗口。
+pub fn open_overlay_window(
+    cx: &mut App,
+    bounds: Bounds<Pixels>,
+    display_id: Option<DisplayId>,
+    frame: Option<std::sync::Arc<gpui::RenderImage>>,
+    sink: OverlayOutcomeSink,
+) -> Option<WindowHandle<OcrOverlayWindow>> {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        kind: WindowKind::PopUp,
+        titlebar: None,
+        focus: true,
+        show: true,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        ..Default::default()
+    };
+    let Ok(handle) = cx.open_window(options, move |window, cx| {
+        cx.new(|cx| OcrOverlayWindow::new(frame, Some(sink), window, cx))
+    }) else {
+        return None;
+    };
+    // 记录显示器归属，调用方可通过 `view.display_id` 判断结果对应哪块屏幕。
+    let _ = handle.update(cx, |view, window, _cx| {
+        view.display_id = display_id;
+        make_overlay_topmost(window);
+    });
+    Some(handle)
+}
+
+/// Windows：把刚创建的遮罩窗置顶（`HWND_TOPMOST`），其他平台暂不做额外处理。
+#[cfg(target_os = "windows")]
+fn make_overlay_topmost(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+
+    let Ok(raw) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = raw.as_raw() else {
+        return;
+    };
+    // SAFETY：`handle.hwnd` 来自刚创建且仍存活的本进程窗口；仅调整 Z 序，不改变尺寸/位置/激活状态。
+    let ok = unsafe {
+        SetWindowPos(
+            handle.hwnd.get() as windows_sys::Win32::Foundation::HWND,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+    if ok == 0 {
+        // 置顶失败不影响选区功能，遮罩仍为普通弹出窗（仅可能被其他窗口遮挡）。
+        eprintln!("截图遮罩置顶失败");
+    }
+}
+
+/// 非 Windows 平台：遮罩窗不额外置顶。
+#[cfg(not(target_os = "windows"))]
+fn make_overlay_topmost(_window: &gpui::Window) {}

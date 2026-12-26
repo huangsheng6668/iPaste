@@ -4499,6 +4499,7 @@ dependencies = [
  "ipaste-sync",
  "ipaste-updater",
  "iroh",
+ "raw-window-handle",
  "rusqlite",
  "serde_json",
  "smallvec",
@@ -4506,6 +4507,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "unicode-segmentation",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
