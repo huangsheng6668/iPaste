@@ -232,6 +232,16 @@ impl OcrResultWindow {
         effects
     }
 
+    /// 该事件是否开启新一轮识别（缺模型提示随之清除）。
+    fn starts_new_recognition(event: &OcrUiEvent) -> bool {
+        matches!(
+            event,
+            OcrUiEvent::OpenForImage { .. }
+                | OcrUiEvent::SelectEngine(_)
+                | OcrUiEvent::SelectLanguage(_)
+        )
+    }
+
     /// 把一个事件交给 reducer 并运行其副作用。
     pub fn dispatch(&mut self, event: OcrUiEvent, cx: &mut Context<Self>) -> Vec<OcrUiEffect> {
         match &event {
@@ -240,9 +250,7 @@ impl OcrResultWindow {
                 self.missing_models = matches!(result.error, Some(OcrError::ModelNotInstalled));
             }
             // 新一轮识别开始：错误随之清除
-            OcrUiEvent::OpenForImage { .. }
-            | OcrUiEvent::SelectEngine(_)
-            | OcrUiEvent::SelectLanguage(_) => self.missing_models = false,
+            event if Self::starts_new_recognition(event) => self.missing_models = false,
             _ => {}
         }
         self.apply(event, cx)
@@ -335,9 +343,13 @@ impl OcrResultWindow {
                     cx.notify();
                     return;
                 }
+                // UI 路径与 `dispatch` 一致：选择已接线引擎即开始新一轮识别，
+                // 因此先清除缺模型标记
+                self.missing_models = false;
                 self.apply(OcrUiEvent::SelectEngine(engine), cx);
             }
             OcrResultAction::SelectLanguage(language) => {
+                self.missing_models = false;
                 self.apply(OcrUiEvent::SelectLanguage(language), cx);
             }
         }
@@ -364,6 +376,7 @@ fn render_title_row(
     strings: OcrResultStrings,
     theme: ThemeTokens,
     enabled: &[OcrEngineId],
+    zh: bool,
     focus: &OcrResultFocusHandles,
     focused: Option<FocusHandle>,
     first_tab_index: usize,
@@ -391,6 +404,7 @@ fn render_title_row(
             state.cloud_configured,
             theme,
             enabled,
+            zh,
             &focus.engine,
             focused.clone(),
             first_tab_index,
@@ -467,6 +481,7 @@ impl Render for OcrResultWindow {
                 strings,
                 theme,
                 WIRED_ENGINES,
+                self.is_zh(),
                 &focus,
                 focused.clone(),
                 1,
@@ -494,6 +509,27 @@ impl Render for OcrResultWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_engine_and_language_changes_clear_missing_models() {
+        // UI 路径与 `dispatch` 使用同一判定：选择引擎/语言即开始新一轮识别。
+        let events = [
+            OcrUiEvent::SelectEngine(OcrEngineId::Local),
+            OcrUiEvent::SelectLanguage(OcrLanguage::En),
+            OcrUiEvent::OpenForImage {
+                item_id: "shot".into(),
+            },
+        ];
+        for event in events {
+            assert!(
+                OcrResultWindow::starts_new_recognition(&event),
+                "事件应开启新一轮识别：{event:?}"
+            );
+        }
+        assert!(!OcrResultWindow::starts_new_recognition(
+            &OcrUiEvent::CloseWindow
+        ));
+    }
 
     #[test]
     fn only_unwired_engines_report_not_available() {

@@ -2135,6 +2135,52 @@ fn ocr_result_controls_are_reachable_by_tab(cx: &mut TestAppContext) {
     assert_eq!(focused_id(wcx), Some("language-ja"), "Shift+Tab 应倒退");
 }
 
+/// 缺模型时三个操作按钮按视觉顺序参与 Tab，而不是只按编号公式推断。
+#[gpui::test]
+fn ocr_result_missing_models_action_buttons_follow_visual_tab_order(cx: &mut TestAppContext) {
+    use ipaste_ocr::types::OcrError;
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.simulate_resize(size(px(640.), px(520.)));
+    wcx.run_until_parked();
+    wcx.update(|window, cx| {
+        w.update(cx, |w, cx| {
+            w.start_for_screenshot(vec![1, 2, 3], cx);
+            let generation = w.state.generation;
+            let mut result = ocr_completed(generation, "");
+            result.error = Some(OcrError::ModelNotInstalled);
+            w.dispatch(OcrUiEvent::RecognitionCompleted(result), cx);
+            w.focus_root(window);
+        });
+    });
+
+    let mut visited = Vec::new();
+    for _ in 0..9 {
+        wcx.simulate_keystrokes("tab");
+        let id = wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx));
+        visited.push(id);
+    }
+    assert_eq!(
+        &visited[..],
+        &[
+            Some("engine-Local"),
+            Some("language-auto"),
+            Some("language-zh-Hans"),
+            Some("language-zh-Hant"),
+            Some("language-en"),
+            Some("language-ja"),
+            Some("open-settings"),
+            Some("copy"),
+            Some("close"),
+        ]
+    );
+    wcx.simulate_keystrokes("tab");
+    assert_eq!(
+        wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx)),
+        Some("engine-Local"),
+        "末尾应回到第一个控件"
+    );
+}
+
 /// Task 9 修复 3：键盘激活已聚焦的「关闭」等同点击——关闭窗口并置位在途取消标志。
 #[gpui::test]
 fn keyboard_activation_of_focused_close_cancels_recognition(cx: &mut TestAppContext) {

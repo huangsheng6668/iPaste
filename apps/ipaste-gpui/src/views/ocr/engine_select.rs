@@ -8,7 +8,7 @@ use gpui::{div, prelude::*, px, App, Window};
 use ipaste_ocr::types::OcrEngineId;
 
 use crate::theme::{ThemeTokens, CONTROL_RADIUS};
-use crate::views::ocr::result_panel::{activatable, chip_border_color};
+use crate::views::ocr::result_panel::activatable;
 
 /// 引擎选择回调：由窗口层解释并决定是否发起识别。
 pub type EngineSelectCallback = Rc<dyn Fn(OcrEngineId, &mut Window, &mut App)>;
@@ -23,6 +23,15 @@ pub const ENGINE_ORDER: [OcrEngineId; 3] =
 /// 本切片已接线的引擎判定。
 pub fn engine_is_wired(engine: OcrEngineId) -> bool {
     matches!(engine, OcrEngineId::Local)
+}
+
+/// 引擎名称旁的「暂未接入」后缀。
+pub fn engine_not_available_suffix(zh: bool) -> &'static str {
+    if zh {
+        "暂未接入"
+    } else {
+        "not available"
+    }
 }
 
 /// 当前界面语言下的「引擎未接入」完整提示。
@@ -42,12 +51,14 @@ pub fn render_engine_select_display_only(
     cloud_configured: bool,
     theme: ThemeTokens,
     enabled: &[OcrEngineId],
+    zh: bool,
 ) -> impl IntoElement {
     render_engine_select(
         selected,
         cloud_configured,
         theme,
         enabled,
+        zh,
         // 不提供焦点句柄：选项保持可选外观，但不参与 Tab
         &[],
         None,
@@ -66,6 +77,7 @@ pub fn render_engine_select(
     cloud_configured: bool,
     theme: ThemeTokens,
     enabled: &[OcrEngineId],
+    zh: bool,
     focus: &[gpui::FocusHandle],
     focused: Option<gpui::FocusHandle>,
     first_tab_index: usize,
@@ -115,7 +127,7 @@ pub fn render_engine_select(
                 .child(if is_enabled {
                     label.to_string()
                 } else {
-                    format!("{label} · 暂未接入")
+                    format!("{label} · {}", engine_not_available_suffix(zh))
                 });
             if !is_enabled {
                 return div()
@@ -141,16 +153,12 @@ pub fn render_engine_select(
             let this_tab = tab_index;
             tab_index += 1;
             activatable(
-                chip.border_color(chip_border_color(
-                    focused.as_ref() == Some(&focus[index]),
-                    active,
-                    &theme,
-                ))
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.surface_hover)),
+                chip.cursor_pointer().hover(|s| s.bg(theme.surface_hover)),
                 focus[index].clone(),
                 this_tab,
                 focused.as_ref() == Some(&focus[index]),
+                false,
+                active,
                 theme,
                 {
                     let on_select = Rc::clone(&on_select);
@@ -172,6 +180,12 @@ mod tests {
         assert!(engine_is_wired(OcrEngineId::Local));
         assert!(!engine_is_wired(OcrEngineId::Manga));
         assert!(!engine_is_wired(OcrEngineId::Openai));
+    }
+
+    #[test]
+    fn not_available_suffix_is_localized() {
+        assert_eq!(engine_not_available_suffix(true), "暂未接入");
+        assert_eq!(engine_not_available_suffix(false), "not available");
     }
 
     #[test]

@@ -9,7 +9,7 @@ use gpui::{div, prelude::*, px, App, Window};
 use ipaste_ocr::types::OcrLanguage;
 
 use crate::theme::{ThemeTokens, CONTROL_RADIUS};
-use crate::views::ocr::result_panel::{activatable, chip_border_color};
+use crate::views::ocr::result_panel::activatable;
 
 /// 语言选择回调：由窗口层解释并重跑识别。
 pub type LanguageSelectCallback = Rc<dyn Fn(OcrLanguage, &mut Window, &mut App)>;
@@ -20,7 +20,6 @@ pub fn render_language_select(selected: OcrLanguage, theme: ThemeTokens) -> impl
 }
 
 /// 可交互形式。`focus` 顺序同 [`OcrLanguage::ALL`]；为 `None` 时所有选项只做展示。
-#[allow(clippy::too_many_arguments)]
 pub fn render_language_select_with(
     selected: OcrLanguage,
     theme: ThemeTokens,
@@ -66,12 +65,12 @@ pub fn render_language_select_with(
                         .into_any_element();
                 };
                 activatable(
-                    chip.border_color(chip_border_color(focused, active, &theme))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.surface_hover)),
+                    chip.cursor_pointer().hover(|s| s.bg(theme.surface_hover)),
                     handle.clone(),
                     first_tab_index + index,
                     focused,
+                    false,
+                    active,
                     theme,
                     {
                         let on_select = Rc::clone(&on_select);

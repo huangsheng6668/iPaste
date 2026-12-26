@@ -581,7 +581,7 @@ impl Render for ClipViewerWindow {
                             });
                         },
                     ))
-                    .child(render_ocr_slot(&self.ocr_state, theme))
+                    .child(render_ocr_slot(&self.ocr_state, zh, theme))
                     .into_any_element()
             } else {
                 render_text_editor(&self.state.draft_text, theme).into_any_element()

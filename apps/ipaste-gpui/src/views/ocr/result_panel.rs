@@ -86,23 +86,33 @@ pub fn render_result_display(state: &OcrUiState, theme: ThemeTokens) -> impl Int
         .child(body)
 }
 
-/// 控件边框颜色：已聚焦或已选中用强调色，其余用发丝线。
-/// 单独成函数便于单测「聚焦态在明暗主题下都与未聚焦态不同」。
-pub fn chip_border_color(focused: bool, active: bool, theme: &ThemeTokens) -> Rgba {
-    if focused || active {
+/// 控件边框颜色：实底按钮聚焦时用与底色形成对比的前景强调色；
+/// 其他控件聚焦时用强强调色，未聚焦的选中项用普通强调色。
+pub fn focus_border_color(focused: bool, filled: bool, active: bool, theme: &ThemeTokens) -> Rgba {
+    if focused {
+        if filled {
+            theme.on_accent_fill
+        } else {
+            theme.accent_strong
+        }
+    } else if active {
         theme.accent
     } else {
         theme.border_hairline
     }
 }
 
-/// 让控件可用键盘操作：Tab 可到达，聚焦时显示强调色边框，回车或空格触发。
+/// 让控件可用键盘操作：Tab 可到达，聚焦时显示可见的边框，回车或空格触发。
+/// `filled` 必须明确指定：实底主操作不能用与底色相同的边框。
 /// `tab_index` 按视觉顺序递增（gpui 按 `isize` 排序 Tab 焦点）。
+#[allow(clippy::too_many_arguments)]
 pub fn activatable(
     el: Div,
     focus: FocusHandle,
     tab_index: usize,
     focused: bool,
+    filled: bool,
+    active: bool,
     theme: ThemeTokens,
     on_key: impl Fn(&mut Window, &mut App) + Clone + 'static,
     on_click: impl Fn(&mut Window, &mut App) + Clone + 'static,
@@ -111,7 +121,8 @@ pub fn activatable(
     // 而 `TabStopMap::next_inner` 会跳过非 Tab 停靠点：只设 `tab_index` 不够，必须同时标记为
     // Tab 停靠点。`track_focus` 提供句柄后，元素自身的 `tab_index` 不再生效。
     let focus = focus.tab_index(tab_index as isize).tab_stop(true);
-    let mut el = el
+    let el = el
+        .border_color(focus_border_color(focused, filled, active, &theme))
         .track_focus(&focus)
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
             let key = event.keystroke.key.as_str();
@@ -124,14 +135,12 @@ pub fn activatable(
             cx.stop_propagation();
             on_click(window, cx);
         });
+    // 阴影是补充提示；可见边框是主提示，不能只靠浅阴影指示焦点。
     if focused {
-        // 聚焦态：与主面板搜索框一致用强调色边框，外加应用现有的小阴影，让实色的
-        // 「复制」按钮与已选中的引擎/语言选项在聚焦时也有清晰可见的变化。
-        el = el
-            .border_color(theme.accent_strong)
-            .shadow(theme.shadow_xs());
+        el.shadow(theme.shadow_xs())
+    } else {
+        el
     }
-    el
 }
 
 /// 结果窗所有可聚焦控件的焦点句柄。Tab 顺序与视觉顺序一致：
@@ -265,6 +274,8 @@ fn action_button(button: ActionButton, theme: ThemeTokens) -> impl IntoElement {
         focus,
         tab_index,
         focused,
+        primary,
+        false,
         theme,
         move |window, cx| on_key(action, window, cx),
         move |window, cx| on_click(action, window, cx),
@@ -418,20 +429,32 @@ mod tests {
         assert_ne!(zh.close, en.close);
     }
 
-    /// Task 9 修复 3：聚焦态在明暗主题下都是强调色，且与未聚焦、未选中时不同；
-    /// 已选中的选项聚焦时仍保持强调色（不会因聚焦而变淡）。
+    /// 聚焦边框必须取自实际渲染的样式规则；实底按钮尤其不能与底色相同。
     #[test]
     fn focused_controls_show_an_accent_border_in_both_themes() {
         for theme in [ThemeTokens::light(), ThemeTokens::dark()] {
-            let idle = chip_border_color(false, false, &theme);
-            let focused = chip_border_color(true, false, &theme);
-            let active = chip_border_color(false, true, &theme);
-            assert_ne!(focused, idle, "聚焦态必须与未聚焦态可区分");
-            assert_eq!(focused, theme.accent);
-            assert_eq!(active, theme.accent);
-            assert_eq!(chip_border_color(true, true, &theme), theme.accent);
-            assert_eq!(idle, theme.border_hairline);
-            assert_ne!(theme.accent_strong, theme.accent);
+            let chip_idle = focus_border_color(false, false, false, &theme);
+            let chip_focused = focus_border_color(true, false, false, &theme);
+            let chip_active = focus_border_color(false, false, true, &theme);
+            assert_eq!(chip_idle, theme.border_hairline);
+            assert_eq!(chip_focused, theme.accent_strong);
+            assert_eq!(chip_active, theme.accent);
+            assert_eq!(
+                focus_border_color(true, false, true, &theme),
+                theme.accent_strong
+            );
+            assert_ne!(chip_focused, chip_idle);
+
+            for active in [false, true] {
+                let secondary = focus_border_color(true, false, active, &theme);
+                let primary = focus_border_color(true, true, active, &theme);
+                assert_eq!(secondary, theme.accent_strong);
+                assert_eq!(primary, theme.on_accent_fill);
+                assert_ne!(
+                    primary, theme.accent_fill,
+                    "实底按钮的聚焦边框必须与按钮底色不同"
+                );
+            }
         }
     }
 }
