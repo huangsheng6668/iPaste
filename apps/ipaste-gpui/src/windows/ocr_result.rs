@@ -19,7 +19,7 @@ use gpui::{
     div, prelude::*, px, App, Context, FocusHandle, Focusable, FontWeight, IntoElement,
     KeyDownEvent, Render, Window,
 };
-use ipaste_core::model::{AppSettings, Language};
+use ipaste_core::model::{AppSettings, Language, OcrEngine};
 use ipaste_ocr::types::{OcrEngineId, OcrError, OcrLanguage, OcrResult};
 
 use crate::ocr_state::{reduce_ocr_ui, OcrUiEffect, OcrUiEvent, OcrUiState};
@@ -58,6 +58,15 @@ pub fn unwired_engine_error(engine: OcrEngineId, zh: bool) -> Option<String> {
         None
     } else {
         Some(engine_not_available_message(zh))
+    }
+}
+
+/// 设置里的默认引擎 → OCR 调度用的引擎标识（两种枚举的变体一一对应）。
+pub fn engine_id_of(engine: OcrEngine) -> OcrEngineId {
+    match engine {
+        OcrEngine::Local => OcrEngineId::Local,
+        OcrEngine::Manga => OcrEngineId::Manga,
+        OcrEngine::Openai => OcrEngineId::Openai,
     }
 }
 
@@ -140,7 +149,13 @@ impl OcrResultWindow {
             true
         });
         Self {
-            state: OcrUiState::default(),
+            // 截图结果窗沿用设置里选中的默认引擎：用户选了 OpenAI 兼容接口时，
+            // 预检按云端放行，识别也必须走云端，而不是落回本地引擎。
+            state: OcrUiState {
+                selected_engine: engine_id_of(settings.ocr_engine),
+                cloud_configured: settings.cloud_ocr.configured,
+                ..OcrUiState::default()
+            },
             theme_mode: ThemeMode::System,
             commands,
             settings,

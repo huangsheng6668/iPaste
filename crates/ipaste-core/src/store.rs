@@ -338,6 +338,15 @@ impl Store {
         self.settings_masked_with_conn(&conn)
     }
 
+    /// OpenAI 兼容 OCR 的明文配置（含各接口的真实 API Key 与共用提示词）。
+    ///
+    /// 仅供后台工作线程在发起识别请求时读取并直接使用；调用方不得把它传回界面层、
+    /// 写入日志或放进事件。与 [`Self::settings`] 的区别只在密钥不再脱敏。
+    pub fn cloud_ocr_unmasked(&self) -> Result<CloudOcrSettings, AppError> {
+        let conn = self.connect()?;
+        self.cloud_ocr_settings_unmasked_private(&conn)
+    }
+
     fn settings_masked_with_conn(&self, conn: &Connection) -> Result<AppSettings, AppError> {
         let mut settings = self.settings_unmasked_private(conn)?;
         mask_app_settings_secrets(&mut settings);

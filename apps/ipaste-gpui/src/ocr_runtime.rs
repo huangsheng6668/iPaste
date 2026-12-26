@@ -16,12 +16,13 @@ use std::time::Duration;
 
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use ipaste_core::error::AppError;
-use ipaste_core::model::OcrMode;
+use ipaste_core::model::{CloudOcrSettings, OcrMode};
 use ipaste_ocr::installer::source::{
     install_paddle_models, manifest_sources, paddle_model_status, remove_paddle_models,
     HttpFetcher, OcrModelStatus,
 };
-use ipaste_ocr::installer::InstalledModel;
+use ipaste_ocr::installer::{validate_image_source, InstalledModel};
+use ipaste_ocr::openai::OpenAiOcrClient;
 use ipaste_ocr::types::{OcrEngineId, OcrError, OcrLanguage, OcrRequest, OcrResult, OcrSource};
 use ipaste_platform::capture::{
     CaptureError, DisplayFrame, LogicalSelection, PhysicalRect, ScreenshotCapturePort,
@@ -346,6 +347,80 @@ fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, CaptureEr
         .write_image(rgba, width, height, ExtendedColorType::Rgba8)
         .map_err(|error| CaptureError::CaptureFailed(format!("PNG 编码失败：{error}")))?;
     Ok(png)
+}
+
+/// 云端识别连接超时。
+const CLOUD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 云端识别整次请求超时（含模型推理时间）。
+const CLOUD_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 用 OpenAI 兼容接口识别一张 PNG。必须在后台工作线程调用：`config` 含各接口的
+/// 明文密钥，读取与使用都只发生在这里，绝不流向界面层、日志或事件。
+///
+/// 永不返回 `Err`：取消、未配置接口与请求失败都表示为带 `error` 的空 `OcrResult`。
+pub(crate) fn recognize_with_cloud(
+    generation: u64,
+    png: &[u8],
+    language: OcrLanguage,
+    config: &CloudOcrSettings,
+    cancel: &AtomicBool,
+) -> OcrResult {
+    let failed = |error: OcrError| OcrResult {
+        generation,
+        text: String::new(),
+        detected_languages: Vec::new(),
+        engine_id: OcrEngineId::Openai,
+        words: Vec::new(),
+        error: Some(error),
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return failed(OcrError::Cancelled);
+    }
+    let usable = config
+        .openai_profiles
+        .iter()
+        .any(|profile| !profile.base_url.trim().is_empty() && !profile.model.trim().is_empty());
+    if !usable {
+        return failed(OcrError::UnsupportedEngine(
+            "未配置可用的 OpenAI 兼容接口".to_string(),
+        ));
+    }
+
+    let request = OcrRequest {
+        generation,
+        source: OcrSource::OwnedImageBytes {
+            bytes: png.to_vec(),
+            mime: "image/png".to_string(),
+        },
+        engine: OcrEngineId::Openai,
+        language,
+    };
+    let outcome = validate_image_source(
+        request.source,
+        &[],
+        1.0,
+        ipaste_ocr::installer::ImageLimits::default(),
+    )
+    .and_then(|image| {
+        OpenAiOcrClient::new(CLOUD_CONNECT_TIMEOUT, CLOUD_REQUEST_TIMEOUT).and_then(|client| {
+            client.recognize(
+                generation,
+                &config.openai_profiles,
+                &config.active_openai_profile_id,
+                &image,
+                language,
+                &config.custom_prompts,
+            )
+        })
+    });
+    match outcome {
+        Ok(mut result) => {
+            result.generation = generation;
+            result.engine_id = OcrEngineId::Openai;
+            result
+        }
+        Err(error) => failed(error),
+    }
 }
 
 #[cfg(test)]

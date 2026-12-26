@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use gpui::{App, AsyncApp, Context, Entity, Subscription, Task, WeakEntity, WindowHandle};
 use ipaste_core::error::AppError;
-use ipaste_core::model::{AppSettings, ClipItem, Language, OcrMode};
+use ipaste_core::model::{AppSettings, ClipItem, Language, OcrEngine, OcrMode};
 use ipaste_platform::capture::{DisplayFrame, LogicalSelection};
 
 #[cfg(not(target_os = "windows"))]
@@ -88,6 +88,30 @@ pub enum FlowEffect {
     ReleaseSession,
     /// 向用户显示的错误文案（由视图层根据原因令牌生成）。
     ShowError(String),
+}
+
+/// 预检结论：按用户选中的识别引擎决定能否开始截图。
+///
+/// - 本地引擎：需要本地模型已安装；
+/// - OpenAI 兼容引擎：只需有可用的接口配置，云端识别不需要本地模型；
+/// - Manga-OCR：本版本尚未接入，按「未就绪」处理，由设置页承接。
+///
+/// 纯函数，不做 I/O；就绪与否由调用方查明后传入。
+pub fn preflight_verdict(
+    engine: OcrEngine,
+    cloud_configured: bool,
+    local_models_installed: bool,
+) -> FlowInput {
+    let ready = match engine {
+        OcrEngine::Local => local_models_installed,
+        OcrEngine::Openai => cloud_configured,
+        OcrEngine::Manga => false,
+    };
+    if ready {
+        FlowInput::ModelsReady
+    } else {
+        FlowInput::ModelsMissing
+    }
 }
 
 /// 截图流程的纯状态机：根据当前状态与输入更新状态，并返回应按顺序执行的效果。
@@ -262,6 +286,10 @@ pub struct ScreenshotFlowView {
     pub state: ScreenshotFlow,
     commands: AppCommands,
     ocr_mode: OcrMode,
+    /// 用户选中的识别引擎（每次触发前从设置刷新）。
+    ocr_engine: OcrEngine,
+    /// OpenAI 兼容接口是否已配置（每次触发前从设置刷新；不含任何密钥）。
+    cloud_configured: bool,
     before_install_hook: Option<BeforeInstallHook>,
     hide_main_panel: Rc<dyn Fn(&mut App) -> bool>,
     restore_main_panel: Rc<dyn Fn(&mut App)>,
@@ -308,6 +336,8 @@ impl ScreenshotFlowView {
             state: ScreenshotFlow::Idle,
             commands,
             ocr_mode: settings.ocr_mode,
+            ocr_engine: settings.ocr_engine,
+            cloud_configured: settings.cloud_ocr.configured,
             before_install_hook,
             hide_main_panel,
             restore_main_panel,
@@ -331,9 +361,12 @@ impl ScreenshotFlowView {
         self.error_opener = Some(opener);
     }
 
-    /// 更新流程使用的 OCR 模式（设置变更后由接线层在下一次触发前写入）。
-    pub fn set_ocr_mode(&mut self, mode: OcrMode) {
-        self.ocr_mode = mode;
+    /// 在下一次触发前同步设置：本地精度、选中的识别引擎与云端接口是否已配置。
+    /// 只读取脱敏设置，不接触任何密钥。
+    pub fn apply_settings(&mut self, settings: &AppSettings) {
+        self.ocr_mode = settings.ocr_mode;
+        self.ocr_engine = settings.ocr_engine;
+        self.cloud_configured = settings.cloud_ocr.configured;
     }
 
     /// 处理一个流程输入：先经状态机得到效果，再按顺序执行。
@@ -360,14 +393,13 @@ impl ScreenshotFlowView {
         match effect {
             FlowEffect::None => {}
             FlowEffect::CheckModels => {
+                // 按选中的引擎预检：云端引擎不依赖本地模型，所以只在本地引擎下才查模型。
+                let engine = self.ocr_engine;
+                let cloud_configured = self.cloud_configured;
                 let task = self.commands.ocr_model_status(self.ocr_mode);
                 cx.spawn(async move |this, cx| {
-                    let installed = matches!(task.await, Ok(status) if status.installed);
-                    let input = if installed {
-                        FlowInput::ModelsReady
-                    } else {
-                        FlowInput::ModelsMissing
-                    };
+                    let local_installed = matches!(task.await, Ok(status) if status.installed);
+                    let input = preflight_verdict(engine, cloud_configured, local_installed);
                     let _ = this.update(cx, |view, cx| view.dispatch(input, cx));
                 })
                 .detach();
@@ -730,11 +762,11 @@ pub fn trigger_screenshot_ocr(
     let snapshot = commands.snapshot();
     let flow = flow.clone();
     cx.spawn(async move |cx| {
-        let mode = snapshot.await.ok().map(|snap| snap.settings.ocr_mode);
+        let settings = snapshot.await.ok().map(|snap| snap.settings);
         let _ = cx.update(|cx| {
             flow.update(cx, |view, _cx| {
-                if let Some(mode) = mode {
-                    view.set_ocr_mode(mode);
+                if let Some(settings) = settings {
+                    view.apply_settings(&settings);
                 }
             });
             start_screenshot_ocr(cx, &flow);
@@ -776,6 +808,50 @@ mod tests {
 
     fn reduce(state: &mut ScreenshotFlow, input: FlowInput) -> Vec<FlowEffect> {
         reduce_screenshot_flow(state, input)
+    }
+
+    /// 云端引擎只看接口配置：已配置即可截图，本地模型装没装都无关。
+    #[test]
+    fn preflight_cloud_engine_depends_only_on_cloud_configuration() {
+        assert_eq!(
+            preflight_verdict(OcrEngine::Openai, true, false),
+            FlowInput::ModelsReady
+        );
+        assert_eq!(
+            preflight_verdict(OcrEngine::Openai, true, true),
+            FlowInput::ModelsReady
+        );
+        assert_eq!(
+            preflight_verdict(OcrEngine::Openai, false, true),
+            FlowInput::ModelsMissing,
+            "云端接口未配置时即使本地模型已安装也不得用错引擎识别"
+        );
+    }
+
+    /// 本地引擎只看本地模型：接口配置与否都无关。
+    #[test]
+    fn preflight_local_engine_depends_only_on_local_models() {
+        assert_eq!(
+            preflight_verdict(OcrEngine::Local, true, true),
+            FlowInput::ModelsReady
+        );
+        assert_eq!(
+            preflight_verdict(OcrEngine::Local, true, false),
+            FlowInput::ModelsMissing
+        );
+        assert_eq!(
+            preflight_verdict(OcrEngine::Local, false, true),
+            FlowInput::ModelsReady
+        );
+    }
+
+    /// Manga-OCR 本版本尚未接入：一律未就绪，交由设置页承接。
+    #[test]
+    fn preflight_manga_engine_is_never_ready() {
+        assert_eq!(
+            preflight_verdict(OcrEngine::Manga, true, true),
+            FlowInput::ModelsMissing
+        );
     }
 
     #[test]

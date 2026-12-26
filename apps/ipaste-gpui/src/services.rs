@@ -32,7 +32,9 @@ use ipaste_platform::permissions::{PermissionKind, PermissionSnapshot};
 use ipaste_platform::ports::PlatformPorts;
 
 use crate::events::EventBus;
-use crate::ocr_runtime::{capture_app_error, OcrShared, ScreenshotBegin, ScreenshotCrop};
+use crate::ocr_runtime::{
+    capture_app_error, recognize_with_cloud, OcrShared, ScreenshotBegin, ScreenshotCrop,
+};
 
 /// 原生入口身份与版本配置（构造自 Phase 0 兼容矩阵）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -736,21 +738,21 @@ impl AppCommands {
         engine: OcrEngineId,
         language: OcrLanguage,
     ) -> UiTask<OcrResult> {
-        let ocr = Arc::clone(&self.ocr);
-        UiTask::spawn_blocking(move || {
-            Ok(ocr.recognize(
-                generation,
-                png,
-                mode,
-                engine,
-                language,
-                Arc::new(AtomicBool::new(false)),
-            ))
-        })
+        self.recognize_ocr_cancellable(
+            generation,
+            png,
+            mode,
+            engine,
+            language,
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 
     /// [`Self::recognize_ocr`] 的可取消形式：`cancel` 原样交给引擎，结果窗在关闭、
     /// 切换引擎或语言、显式取消时置位，使在途识别尽快以 `Cancelled` 结束。
+    ///
+    /// OpenAI 兼容引擎走后台工作线程：在那里读取各接口的明文密钥并直接发起请求，
+    /// 密钥不会离开后台线程。其余引擎在 `OcrShared` 的专用线程上识别。
     pub fn recognize_ocr_cancellable(
         &self,
         generation: u64,
@@ -760,6 +762,14 @@ impl AppCommands {
         language: OcrLanguage,
         cancel: Arc<AtomicBool>,
     ) -> UiTask<OcrResult> {
+        if engine == OcrEngineId::Openai {
+            return self.dispatch(move |store, _ports, _events| {
+                let config = store.cloud_ocr_unmasked()?;
+                Ok(recognize_with_cloud(
+                    generation, &png, language, &config, &cancel,
+                ))
+            });
+        }
         let ocr = Arc::clone(&self.ocr);
         UiTask::spawn_blocking(move || {
             Ok(ocr.recognize(generation, png, mode, engine, language, cancel))

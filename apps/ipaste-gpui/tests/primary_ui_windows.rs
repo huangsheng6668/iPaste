@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{point, px, size, Modifiers, MouseButton, TestAppContext};
+use ipaste_core::model::OcrEngine;
 use ipaste_core::model::{ClipItem, ClipPage, CollectionKind, PanelLayout};
 use ipaste_gpui::main_panel_state::PanelEvent;
 use ipaste_gpui::ocr_state::OcrUiEvent;
@@ -1763,6 +1764,7 @@ fn unwired_engine_reports_not_available(cx: &mut TestAppContext) {
         w.update(cx, |w, cx| {
             w.start_for_screenshot(vec![1, 2, 3], cx);
             let before = w.state.generation;
+            // Manga-OCR 本版本尚未接入：不开始识别，给出明确提示
             w.handle_action(
                 ipaste_gpui::windows::ocr_result::OcrResultAction::SelectEngine(OcrEngineId::Manga),
                 window,
@@ -1775,9 +1777,7 @@ fn unwired_engine_reports_not_available(cx: &mut TestAppContext) {
                 .as_deref()
                 .is_some_and(|e| e.contains("暂未接入")));
             w.handle_action(
-                ipaste_gpui::windows::ocr_result::OcrResultAction::SelectEngine(
-                    OcrEngineId::Openai,
-                ),
+                ipaste_gpui::windows::ocr_result::OcrResultAction::SelectEngine(OcrEngineId::Manga),
                 window,
                 cx,
             );
@@ -1883,6 +1883,34 @@ fn escape_closes_result_window_and_cancels(cx: &mut TestAppContext) {
         "Esc 应置位取消标志"
     );
     assert!(!wcx.read(|app| w.read(app).state.window_open));
+}
+
+/// 结果窗沿用设置里选中的默认引擎：选了 OpenAI 兼容接口时，识别必须用云端引擎发起，
+/// 不能落回本地引擎（否则本地模型未装时报错，云端配置形同虚设）。
+#[gpui::test]
+fn result_window_uses_the_engine_selected_in_settings(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app_ctx =
+        ipaste_gpui::app::start_preview_context(dir.path().to_path_buf()).expect("preview ctx");
+    let commands = app_ctx.commands();
+    let mut settings = ipaste_gpui::windows::settings::default_masked_settings();
+    settings.ocr_engine = OcrEngine::Openai;
+    settings.cloud_ocr.configured = true;
+    let (w, wcx) = cx.add_window_view(|window, cx| {
+        OcrResultWindow::new_with_runtime(commands, settings, None, window, cx)
+    });
+
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| w.start_for_screenshot(vec![1, 2, 3], cx));
+    });
+
+    let state = wcx.read(|app| w.read(app).state.clone());
+    assert_eq!(
+        state.selected_engine,
+        OcrEngineId::Openai,
+        "结果窗应采用设置里选中的引擎"
+    );
+    assert!(state.error.is_none(), "OpenAI 兼容引擎已接线，不应报未接入");
 }
 
 /// 状态在上一帧之后变化时强制重画一帧（`debug_bounds` 只读取已渲染帧）。
@@ -2101,7 +2129,8 @@ fn ocr_result_controls_are_reachable_by_tab(cx: &mut TestAppContext) {
     assert_eq!(focused_id(wcx), Some("root"), "初始焦点在根视图");
 
     let mut visited = Vec::new();
-    for _ in 0..16 {
+    // 每圈 9 个停靠点，走满两圈需要 18 次 Tab
+    for _ in 0..18 {
         wcx.simulate_keystrokes("tab");
         let Some(id) = focused_id(wcx) else {
             break;
@@ -2111,6 +2140,7 @@ fn ocr_result_controls_are_reachable_by_tab(cx: &mut TestAppContext) {
     // 标题行（引擎、语言从左到右）→ 操作栏（从左到右）；非缺模型状态没有「打开设置」
     let expected = [
         "engine-Local",
+        "engine-Openai",
         "language-auto",
         "language-zh-Hans",
         "language-zh-Hant",
@@ -2120,13 +2150,11 @@ fn ocr_result_controls_are_reachable_by_tab(cx: &mut TestAppContext) {
         "close",
     ];
     // 走满两圈：第二圈应完全重复，证明末尾回到第一个控件而不是停住
-    assert_eq!(&visited[..8], expected, "Tab 顺序应与视觉顺序一致");
-    assert_eq!(&visited[8..], expected, "Tab 应从末尾回到第一个控件");
+    assert_eq!(&visited[..9], expected, "Tab 顺序应与视觉顺序一致");
+    assert_eq!(&visited[9..], expected, "Tab 应从末尾回到第一个控件");
     assert!(
-        !visited
-            .iter()
-            .any(|id| id.starts_with("engine-") && *id != "engine-Local"),
-        "未接线的引擎不应是 Tab 停靠点：{visited:?}"
+        !visited.iter().any(|id| id == &"engine-Manga".to_string()),
+        "未接线的引擎（Manga-OCR）不应是 Tab 停靠点：{visited:?}"
     );
 
     // Shift+Tab 从「复制」倒退到语言行的最后一项
@@ -2154,7 +2182,7 @@ fn ocr_result_missing_models_action_buttons_follow_visual_tab_order(cx: &mut Tes
     });
 
     let mut visited = Vec::new();
-    for _ in 0..9 {
+    for _ in 0..10 {
         wcx.simulate_keystrokes("tab");
         let id = wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx));
         visited.push(id);
@@ -2163,6 +2191,7 @@ fn ocr_result_missing_models_action_buttons_follow_visual_tab_order(cx: &mut Tes
         &visited[..],
         &[
             Some("engine-Local"),
+            Some("engine-Openai"),
             Some("language-auto"),
             Some("language-zh-Hans"),
             Some("language-zh-Hant"),
@@ -2222,12 +2251,13 @@ fn keyboard_activation_with_space_selects_language(cx: &mut TestAppContext) {
         .read(|app| w.read(app).in_flight_cancel())
         .expect("在途识别");
 
-    wcx.simulate_keystrokes("tab tab tab");
+    // 停靠点顺序：本地引擎 → OpenAI → 自动 → zh-Hans
+    wcx.simulate_keystrokes("tab tab tab tab");
     let focused = wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx));
     assert_eq!(
         focused,
         Some("language-zh-Hans"),
-        "第三个 Tab 停靠点是 zh-Hans"
+        "第四个 Tab 停靠点是 zh-Hans"
     );
     wcx.simulate_keystrokes("space");
     wcx.run_until_parked();

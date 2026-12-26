@@ -539,3 +539,93 @@ fn orphaned_session_is_reclaimed_and_flow_recovers(cx: &mut TestAppContext) {
         )
     });
 }
+
+// —— 预检按选中的引擎分流 ——
+
+/// 把默认识别引擎切到 OpenAI 兼容，并（可选）配置一个接口。
+fn select_cloud_engine(app_ctx: &AppContext, configure_profile: bool) {
+    use ipaste_core::model::{CloudOcrPromptMessage, OcrEngine, OpenaiOcrProfile};
+    let commands = app_ctx.commands();
+    commands
+        .update_settings(ipaste_core::model::SettingsPatch {
+            ocr_engine: Some(OcrEngine::Openai),
+            ..Default::default()
+        })
+        .recv()
+        .expect("切换默认引擎");
+    if configure_profile {
+        commands
+            .save_openai_ocr_profile(
+                OpenaiOcrProfile {
+                    id: String::new(),
+                    name: "Test".to_string(),
+                    base_url: "http://127.0.0.1:9".to_string(),
+                    model: "vision-test".to_string(),
+                    api_key: "sk-test".to_string(),
+                    has_api_key: true,
+                },
+                Some(vec![CloudOcrPromptMessage {
+                    role: "user".to_string(),
+                    content: "Read the image".to_string(),
+                }]),
+            )
+            .recv()
+            .expect("保存接口配置");
+    }
+}
+
+/// 选中 OpenAI 兼容引擎且接口已配置时，即使本地模型未安装也直接进入截图：
+/// 云端识别不需要本地模型，不得把用户带到设置页。
+#[gpui::test]
+fn cloud_engine_configured_skips_model_check_and_opens_overlay(cx: &mut TestAppContext) {
+    let f = start_fixture();
+    std::fs::remove_dir_all(f.app_ctx.paths().ocr_dir.join("paddle")).unwrap();
+    select_cloud_engine(&f.app_ctx, true);
+
+    let log = Rc::new(RefCell::new(HandoffLog::default()));
+    let flow = cx.update(|app| new_flow(app, &f.app_ctx, log.clone()));
+    cx.update(|app| ipaste_gpui::screenshot_ocr::start_screenshot_ocr(app, &flow));
+
+    let _ = wait_for_selecting(cx, &flow);
+    assert_eq!(log.borrow().hide_calls, 1, "进入截图前应隐藏主面板");
+    assert!(
+        cx.update(|app| {
+            !app.windows()
+                .iter()
+                .any(|handle| handle.downcast::<SettingsWindow>().is_some())
+        }),
+        "已配置云端接口时不得打开设置页"
+    );
+}
+
+/// 选中 OpenAI 兼容引擎但没有可用接口时，不抓屏，去设置页让用户配置接口。
+#[gpui::test]
+fn cloud_engine_unconfigured_opens_settings_without_freezing(cx: &mut TestAppContext) {
+    let f = start_fixture();
+    // 本地模型保持已安装：证明预检看的是选中的引擎，而不是本地模型
+    select_cloud_engine(&f.app_ctx, false);
+
+    let log = Rc::new(RefCell::new(HandoffLog::default()));
+    let flow = cx.update(|app| new_flow(app, &f.app_ctx, log.clone()));
+    cx.update(|app| ipaste_gpui::screenshot_ocr::start_screenshot_ocr(app, &flow));
+
+    wait_until(cx, |cx| {
+        flow_state(cx, &flow) == ScreenshotFlow::Idle
+            && cx.update(|app| {
+                app.windows()
+                    .iter()
+                    .filter_map(|handle| handle.downcast::<SettingsWindow>())
+                    .any(|handle| {
+                        handle
+                            .read(app)
+                            .map(|view| view.active_section == SettingsSection::Ocr)
+                            .unwrap_or(false)
+                    })
+            })
+    });
+    assert!(
+        cx.update(|app| overlay_windows(app).is_empty()),
+        "云端接口未配置时不得打开遮罩窗"
+    );
+    assert_eq!(log.borrow().hide_calls, 0);
+}

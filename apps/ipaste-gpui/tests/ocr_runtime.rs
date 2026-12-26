@@ -361,28 +361,24 @@ fn recognize_without_models_reports_model_not_installed() {
 }
 
 #[test]
-fn recognize_with_manga_or_cloud_reports_unsupported() {
+fn recognize_with_manga_reports_unsupported() {
     let f = start_fixture(Vec::new());
 
-    for (engine, label) in [
-        (OcrEngineId::Manga, "manga"),
-        (OcrEngineId::Openai, "openai"),
-    ] {
-        let result = f
-            .ctx
-            .commands()
-            .recognize_ocr(9, marker_png(), OcrMode::Fast, engine, OcrLanguage::Auto)
-            .recv()
-            .expect("识别永远返回 OcrResult，不返回 Err");
-        assert_eq!(
-            result.error,
-            Some(OcrError::UnsupportedEngine(label.to_string())),
-            "{label} 未接线应报不支持"
-        );
-        assert_eq!(result.generation, 9);
-        assert!(result.text.is_empty());
-        assert!(result.words.is_empty());
-    }
+    // OpenAI 兼容引擎已接线（见下方 cloud_engine_* 用例）；Manga-OCR 仍未接入。
+    let result = f
+        .ctx
+        .commands()
+        .recognize_ocr(9, marker_png(), OcrMode::Fast, OcrEngineId::Manga, OcrLanguage::Auto)
+        .recv()
+        .expect("识别永远返回 OcrResult，不返回 Err");
+    assert_eq!(
+        result.error,
+        Some(OcrError::UnsupportedEngine("manga".to_string())),
+        "Manga 未接线应报不支持"
+    );
+    assert_eq!(result.generation, 9);
+    assert!(result.text.is_empty());
+    assert!(result.words.is_empty());
 }
 
 #[test]
@@ -514,4 +510,212 @@ fn recognize_ocr_cancellable_passes_cancel_flag_to_engine() {
         "未取消的识别不应返回 Cancelled：{:?}",
         result.error
     );
+}
+
+// —— OpenAI 兼容引擎 ——
+
+/// 启动一个只响应一次的本地 HTTP 模拟服务器，返回它的地址与收到的请求数。
+/// 服务器等对端关闭后再释放套接字（Windows 回环上同时关闭会随机重置连接）。
+fn spawn_cloud_server(
+    status: u16,
+    body: &'static str,
+) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (hits_c, captured_c) = (Arc::clone(&hits), Arc::clone(&captured));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while let Ok(n) = stream.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
+                    let len: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once(':')
+                                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                .map(|(_, v)| v.trim().parse().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            captured_c
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf).to_string());
+            let resp = format!(
+                "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            // 等到客户端关闭后再释放连接：Windows 回环上若服务端在客户端关闭的同一瞬间
+            // 关闭套接字，连接会被随机重置，客户端收不到响应（详见 openai.rs 的模拟服务器）。
+            let mut sink = [0u8; 1024];
+            while let Ok(n) = stream.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+    });
+    (format!("http://{addr}"), hits, captured)
+}
+
+/// 在隔离凭据库里写入一个可用的 OpenAI 兼容接口配置。
+fn configure_cloud_profile(ctx: &AppContext, base_url: String) {
+    use ipaste_core::model::{CloudOcrPromptMessage, OpenaiOcrProfile};
+    ctx.commands()
+        .save_openai_ocr_profile(
+            OpenaiOcrProfile {
+                // id 留空表示新建接口；传不存在的 id 会被当作「更新失败」而拒绝
+                id: String::new(),
+                name: "Test".to_string(),
+                base_url,
+                model: "vision-test".to_string(),
+                api_key: "sk-test-secret".to_string(),
+                has_api_key: true,
+            },
+            Some(vec![CloudOcrPromptMessage {
+                role: "user".to_string(),
+                content: "Read the image".to_string(),
+            }]),
+        )
+        .recv()
+        .expect("保存接口配置");
+}
+
+#[test]
+fn cloud_engine_without_profiles_reports_unconfigured_not_unsupported() {
+    let f = start_fixture(Vec::new());
+    let result = f
+        .ctx
+        .commands()
+        .recognize_ocr(
+            5,
+            marker_png(),
+            OcrMode::Fast,
+            OcrEngineId::Openai,
+            OcrLanguage::Auto,
+        )
+        .recv()
+        .expect("识别永远返回 OcrResult");
+    assert_eq!(result.generation, 5);
+    let err = result.error.expect("未配置接口应报错");
+    assert!(
+        matches!(err, OcrError::UnsupportedEngine(_)),
+        "未配置应报不支持该引擎（未配置接口），实际：{err:?}"
+    );
+    assert_ne!(err, OcrError::UnsupportedEngine("openai".to_string()));
+}
+
+#[test]
+fn cloud_engine_sends_image_to_configured_endpoint_and_returns_text() {
+    let (base_url, hits, captured) = spawn_cloud_server(
+        200,
+        r#"{"choices":[{"message":{"content":"cloud text 42"}}]}"#,
+    );
+    let f = start_fixture(Vec::new());
+    configure_cloud_profile(&f.ctx, base_url);
+
+    let result = f
+        .ctx
+        .commands()
+        .recognize_ocr(
+            11,
+            marker_png(),
+            OcrMode::Fast,
+            OcrEngineId::Openai,
+            OcrLanguage::En,
+        )
+        .recv()
+        .expect("识别永远返回 OcrResult");
+
+    assert_eq!(result.generation, 11);
+    assert_eq!(result.engine_id, OcrEngineId::Openai);
+    assert!(
+        result.error.is_none(),
+        "已配置接口应识别成功，实际错误：{:?}",
+        result.error
+    );
+    assert_eq!(result.text.trim(), "cloud text 42");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "应恰好请求一次");
+    let captured = captured.lock().unwrap();
+    let request = captured.first().expect("应捕获到请求");
+    assert!(
+        request.contains("/chat/completions"),
+        "应调用 chat/completions"
+    );
+    assert!(
+        request.contains("data:image/png;base64,"),
+        "应内联发送选区图片"
+    );
+    assert!(
+        request.contains("Bearer sk-test-secret"),
+        "应携带已保存的密钥"
+    );
+    assert!(request.contains("vision-test"), "应使用已保存的模型名");
+}
+
+#[test]
+fn cloud_engine_reports_auth_failure_without_fallback() {
+    let (base_url, hits, _captured) = spawn_cloud_server(401, r#"{"error":"bad key"}"#);
+    let f = start_fixture(Vec::new());
+    configure_cloud_profile(&f.ctx, base_url);
+
+    let result = f
+        .ctx
+        .commands()
+        .recognize_ocr(
+            3,
+            marker_png(),
+            OcrMode::Fast,
+            OcrEngineId::Openai,
+            OcrLanguage::Auto,
+        )
+        .recv()
+        .expect("识别永远返回 OcrResult");
+
+    assert_eq!(result.error, Some(OcrError::AuthError(401)));
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "401 不得重试其他接口");
+}
+
+#[test]
+fn cloud_engine_cancelled_before_start_makes_no_request() {
+    let (base_url, hits, _captured) = spawn_cloud_server(200, "{}");
+    let f = start_fixture(Vec::new());
+    configure_cloud_profile(&f.ctx, base_url);
+
+    let result = f
+        .ctx
+        .commands()
+        .recognize_ocr_cancellable(
+            1,
+            marker_png(),
+            OcrMode::Fast,
+            OcrEngineId::Openai,
+            OcrLanguage::Auto,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+        .recv()
+        .expect("识别永远返回 OcrResult");
+
+    assert_eq!(result.error, Some(OcrError::Cancelled));
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "已取消的识别不得发出请求");
 }

@@ -13,8 +13,8 @@ use crate::views::ocr::result_panel::activatable;
 /// 引擎选择回调：由窗口层解释并决定是否发起识别。
 pub type EngineSelectCallback = Rc<dyn Fn(OcrEngineId, &mut Window, &mut App)>;
 
-/// 本切片已接线的引擎：仅本地引擎；Manga-OCR 与 OpenAI 兼容端点尚未接入。
-pub const WIRED_ENGINES: &[OcrEngineId] = &[OcrEngineId::Local];
+/// 已接线的引擎：本地引擎与 OpenAI 兼容端点；Manga-OCR 尚未接入。
+pub const WIRED_ENGINES: &[OcrEngineId] = &[OcrEngineId::Local, OcrEngineId::Openai];
 
 /// 选择器内引擎的固定顺序（也是 `focus` 句柄数组的顺序）。
 pub const ENGINE_ORDER: [OcrEngineId; 3] =
