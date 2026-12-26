@@ -17,17 +17,22 @@ use ipaste_core::error::AppError;
 use ipaste_core::events::AppEvent;
 use ipaste_core::model::{
     AppSettings, CapturedClipboardItem, Category, CategoryItem, ClipItem, ClipPage,
-    CloudOcrPromptMessage, CollectionKind, CoreSnapshot, OpenaiOcrProfile, PasteRequest,
+    CloudOcrPromptMessage, CollectionKind, CoreSnapshot, OcrMode, OpenaiOcrProfile, PasteRequest,
     PasteResult, SearchResult, SettingsPatch,
 };
 use ipaste_core::store::Store;
-use ipaste_core::util::{clean_shortcut_portable, hash_text, shortcuts_conflict};
+use ipaste_core::util::{clean_shortcut_portable, hash_bytes, hash_text, shortcuts_conflict};
+use ipaste_ocr::installer::source::OcrModelStatus;
+use ipaste_ocr::installer::InstalledModel;
+use ipaste_ocr::types::{OcrEngineId, OcrLanguage, OcrResult};
+use ipaste_platform::capture::LogicalSelection;
 use ipaste_platform::instance::SingleInstanceLock;
 use ipaste_platform::paths::{AppPaths, DataProfile};
 use ipaste_platform::permissions::{PermissionKind, PermissionSnapshot};
 use ipaste_platform::ports::PlatformPorts;
 
 use crate::events::EventBus;
+use crate::ocr_runtime::{OcrShared, ScreenshotBegin, ScreenshotCrop};
 
 /// 原生入口身份与版本配置（构造自 Phase 0 兼容矩阵）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +213,30 @@ impl<T> UiTask<T> {
         rx
     }
 
+    /// 在独立阻塞线程上执行一个同步任务，结果回填到任务句柄。供 OCR 相关命令使用：
+    /// 抓屏、PNG 编码、推理与模型下载既不能占用核心 worker，也不能在 GPUI 主线程运行；
+    /// 模型下载器使用阻塞 HTTP 客户端，更不能落在 tokio 运行时线程上。
+    pub(crate) fn spawn_blocking<F>(job: F) -> Self
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, String> + Send + 'static,
+    {
+        let (tx, rx) = Self::channel();
+        let spawned = thread::Builder::new()
+            .name("ipaste-ocr".to_string())
+            .spawn(move || {
+                let outcome = job().map_err(AppError::internal);
+                tx.send(outcome);
+            });
+        if let Err(error) = spawned {
+            // 线程未能启动：闭包（含发送端）已被丢弃，这里改为返回明确的失败任务
+            return UiTask::failed(AppError::internal(format!(
+                "启动 OCR 后台线程失败：{error}"
+            )));
+        }
+        rx
+    }
+
     /// 阻塞等待结果（供后台/测试消费；GPUI 视图应直接 `.await`）。
     pub fn recv(self) -> Result<T, AppError> {
         let (lock, cvar) = &*self.state;
@@ -262,6 +291,8 @@ pub struct AppCommands {
     latest_search_request_id: Arc<AtomicU64>,
     /// 设备同步句柄；同步启动后填入，预览模式下始终为空。
     sync: Arc<Mutex<Option<Arc<crate::sync::SyncShared>>>>,
+    /// OCR 运行时共享状态：截图会话、模型管理与本地引擎。
+    ocr: Arc<OcrShared>,
 }
 
 impl AppCommands {
@@ -575,6 +606,108 @@ impl AppCommands {
         })
     }
 
+    /// 把 OCR 识别文本复制到系统剪贴板（不模拟目标窗口粘贴）。
+    pub fn copy_text(&self, text: String) -> UiTask<PasteResult> {
+        self.copy_clip_only(PasteRequest {
+            history_id: String::new(),
+            clip_type: "text".to_string(),
+            text,
+        })
+    }
+
+    /// 查询本地 OCR 模型安装状态（逐文件哈希校验属阻塞 I/O，走独立线程）。
+    pub fn ocr_model_status(&self, mode: OcrMode) -> UiTask<OcrModelStatus> {
+        let ocr = Arc::clone(&self.ocr);
+        UiTask::spawn_blocking(move || Ok(ocr.model_status(mode)))
+    }
+
+    /// 下载并安装指定模式的本地 OCR 模型；进度回调入参为 `(已读字节, 清单声明大小)`。
+    pub fn install_ocr_models(
+        &self,
+        mode: OcrMode,
+        on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    ) -> UiTask<InstalledModel> {
+        let ocr = Arc::clone(&self.ocr);
+        UiTask::spawn_blocking(move || {
+            ocr.install_models(mode, on_progress)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    /// 删除指定模式的本地 OCR 模型（先丢弃引擎缓存，再删模型目录）。
+    pub fn remove_ocr_models(&self, mode: OcrMode) -> UiTask<()> {
+        let ocr = Arc::clone(&self.ocr);
+        UiTask::spawn_blocking(move || ocr.remove_models(mode).map_err(|error| error.to_string()))
+    }
+
+    /// 冻结全部显示器并开始一个截图会话。
+    pub fn begin_screenshot(&self) -> UiTask<ScreenshotBegin> {
+        let ocr = Arc::clone(&self.ocr);
+        UiTask::spawn_blocking(move || ocr.begin_screenshot().map_err(|error| error.to_string()))
+    }
+
+    /// 裁剪选区并编码为 PNG；成功后会话即被释放。
+    pub fn crop_screenshot(
+        &self,
+        session_id: u64,
+        selection: LogicalSelection,
+    ) -> UiTask<ScreenshotCrop> {
+        let ocr = Arc::clone(&self.ocr);
+        UiTask::spawn_blocking(move || {
+            ocr.crop_screenshot(session_id, &selection)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    /// 取消截图会话并释放冻结帧（同步且极短，供遮罩窗关闭时直接调用）。
+    pub fn cancel_screenshot(&self, session_id: u64) {
+        self.ocr.cancel_screenshot(session_id);
+    }
+
+    /// 把截图 PNG 作为图片片段写入历史，并像剪贴板轮询一样发布 `ClipboardCaptured`。
+    pub fn insert_image_clip(&self, png: Vec<u8>, width: u32, height: u32) -> UiTask<ClipItem> {
+        self.dispatch(move |store, _ports, events| {
+            let (clip, total_count, was_inserted) =
+                store.insert_captured_item(CapturedClipboardItem {
+                    clip_type: "image".to_string(),
+                    content_hash: hash_bytes(&png),
+                    preview_text: format!("{width} x {height}"),
+                    text: String::new(),
+                    image_bytes: Some(png),
+                    display_name: None,
+                })?;
+            if was_inserted {
+                events.publish(AppEvent::ClipboardCaptured {
+                    clip: clip.clone(),
+                    total_count,
+                });
+            }
+            Ok(clip)
+        })
+    }
+
+    /// 用指定引擎识别一张截图 PNG；结果永远返回 `OcrResult`，失败以 `error` 字段表示。
+    pub fn recognize_ocr(
+        &self,
+        generation: u64,
+        png: Vec<u8>,
+        mode: OcrMode,
+        engine: OcrEngineId,
+        language: OcrLanguage,
+    ) -> UiTask<OcrResult> {
+        let ocr = Arc::clone(&self.ocr);
+        UiTask::spawn_blocking(move || {
+            Ok(ocr.recognize(
+                generation,
+                png,
+                mode,
+                engine,
+                language,
+                Arc::new(AtomicBool::new(false)),
+            ))
+        })
+    }
+
     /// 在主面板显示前记录当前外部焦点窗口/应用，用于后续回贴恢复焦点。
     pub fn capture_frontmost_target(&self) {
         std::mem::drop(self.dispatch(move |_store, ports, _| {
@@ -714,6 +847,10 @@ impl AppContext {
             latest_history_request_id: Arc::new(AtomicU64::new(0)),
             latest_search_request_id: Arc::new(AtomicU64::new(0)),
             sync: Arc::new(Mutex::new(None)),
+            ocr: Arc::new(OcrShared::new(
+                paths.ocr_dir.clone(),
+                Arc::clone(&ports.screenshot),
+            )),
         };
 
         let clipboard_polling = Arc::new(AtomicBool::new(false));

@@ -13,6 +13,8 @@ use ipaste_core::model::PanelLayout;
 use ipaste_platform::credentials::SystemCredentialStore;
 use ipaste_platform::instance::DefaultLegacyProcessProbe;
 use ipaste_platform::native_capture::UnsupportedScreenshotPort;
+#[cfg(target_os = "windows")]
+use ipaste_platform::native_capture::XcapScreenshotPort;
 use ipaste_platform::native_clipboard::NativeClipboardPort;
 use ipaste_platform::native_hotkey::QueuedHotkeyPort;
 use ipaste_platform::native_paste::NativePastePort;
@@ -277,6 +279,17 @@ pub fn start_preview_context(
     AppBootstrap::start(config, preview_safe_ports())
 }
 
+/// 生产抓屏端口：Windows 经 xcap 真实冻结显示器，其余平台尚未接线（显式返回不支持）。
+#[cfg(target_os = "windows")]
+fn production_screenshot_port() -> Arc<dyn ipaste_platform::capture::ScreenshotCapturePort> {
+    Arc::new(XcapScreenshotPort)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn production_screenshot_port() -> Arc<dyn ipaste_platform::capture::ScreenshotCapturePort> {
+    Arc::new(UnsupportedScreenshotPort)
+}
+
 /// 构造生产运行时真实原生平台端口（系统凭据库、真实剪贴板、真实粘贴与热键命令队列）。
 pub fn production_ports() -> (PlatformPorts, Arc<QueuedHotkeyPort>) {
     let clipboard: Arc<dyn ipaste_platform::ports::ClipboardPort> =
@@ -290,7 +303,7 @@ pub fn production_ports() -> (PlatformPorts, Arc<QueuedHotkeyPort>) {
         paste,
         hotkeys: Arc::clone(&hotkeys) as Arc<dyn ipaste_platform::ports::HotkeyPort>,
         screen_capture: Arc::new(NoopScreenCapturePort),
-        screenshot: Arc::new(UnsupportedScreenshotPort),
+        screenshot: production_screenshot_port(),
         permissions: Arc::new(NativePermissionPort),
     };
     (ports, hotkeys)
