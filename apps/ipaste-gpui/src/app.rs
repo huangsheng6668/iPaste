@@ -9,7 +9,7 @@ use gpui::{
     WindowHandle, WindowKind, WindowOptions,
 };
 use ipaste_core::credentials::InMemoryCredentialStore;
-use ipaste_core::model::PanelLayout;
+use ipaste_core::model::{AppSettings, PanelLayout};
 use ipaste_platform::credentials::SystemCredentialStore;
 use ipaste_platform::instance::DefaultLegacyProcessProbe;
 use ipaste_platform::native_capture::UnsupportedScreenshotPort;
@@ -37,6 +37,9 @@ use crate::windows::clip_viewer::ClipViewerWindow;
 use crate::windows::lan_sync::LanSyncWindow;
 use crate::windows::main_panel::MainPanelWindow;
 use crate::windows::ocr_overlay::{OcrOverlayWindow, OverlayOutcomeSink};
+use crate::windows::ocr_result::{
+    OcrResultWindow, OCR_RESULT_DEFAULT_HEIGHT, OCR_RESULT_DEFAULT_WIDTH,
+};
 use crate::windows::settings::{SettingsSection, SettingsWindow};
 use crate::windows::update_dialog::{BeforeInstallHook, UpdateDialogWindow};
 
@@ -605,6 +608,51 @@ pub fn open_update_dialog_window_with_hook(
     let _ = cx.open_window(options, move |_window, cx| {
         cx.new(|_cx| UpdateDialogWindow::new_with_hook(before_install_hook.clone()))
     });
+}
+
+/// 打开截图 OCR 结果窗（640×520，可调整大小、可移动，标题栏 "iPaste OCR"）。
+///
+/// 本函数只负责开窗：不启动任何识别。调用方拿到句柄后调用
+/// `handle.update(cx, |view, _window, cx| view.start_for_screenshot(png, cx))`
+/// 开始识别。返回 `None` 表示窗口创建失败。
+pub fn open_ocr_result_window(
+    cx: &mut App,
+    commands: AppCommands,
+    settings: AppSettings,
+    before_install_hook: Option<BeforeInstallHook>,
+) -> Option<WindowHandle<OcrResultWindow>> {
+    let bounds = Bounds::centered(
+        None,
+        size(px(OCR_RESULT_DEFAULT_WIDTH), px(OCR_RESULT_DEFAULT_HEIGHT)),
+        cx,
+    );
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        kind: WindowKind::Normal,
+        titlebar: Some(TitlebarOptions {
+            title: Some("iPaste OCR".into()),
+            ..Default::default()
+        }),
+        focus: true,
+        show: true,
+        is_movable: true,
+        is_resizable: true,
+        ..Default::default()
+    };
+    let handle = cx
+        .open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                OcrResultWindow::new_with_runtime(
+                    commands,
+                    settings,
+                    before_install_hook,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .ok()?;
+    Some(handle)
 }
 
 /// 打开一扇全屏截图遮罩窗（每个显示器一扇，显示冻结帧并接收拖拽选区）。

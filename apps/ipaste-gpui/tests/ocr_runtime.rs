@@ -463,3 +463,55 @@ fn remove_models_clears_directory_and_status() {
         .recv()
         .expect("目录已不存在时删除应视为成功");
 }
+
+/// Task 9：`recognize_ocr_cancellable` 必须把取消标志原样交给引擎。
+/// 预置已安装的模型（否则引擎先报未安装），预置的取消标志应让结果为 `Cancelled`。
+#[test]
+fn recognize_ocr_cancellable_passes_cancel_flag_to_engine() {
+    use std::sync::atomic::AtomicBool;
+
+    let f = start_fixture(vec![marker_frame(PRIMARY_DISPLAY)]);
+    let commands = f.ctx.commands();
+    let ocr_root = f.ctx.paths().ocr_dir.clone();
+    seed_installed_models(&ocr_root, OcrMode::Fast);
+
+    let cancelled = Arc::new(AtomicBool::new(true));
+    let result = f
+        .ctx
+        .commands()
+        .recognize_ocr_cancellable(
+            7,
+            marker_png(),
+            OcrMode::Fast,
+            OcrEngineId::Local,
+            OcrLanguage::Auto,
+            Arc::clone(&cancelled),
+        )
+        .recv()
+        .expect("识别任务不应返回 Err");
+    assert_eq!(result.generation, 7);
+    assert!(
+        matches!(result.error, Some(OcrError::Cancelled)),
+        "预置取消标志应得到 Cancelled，实际：{:?}",
+        result.error
+    );
+
+    // 对照：未置位的标志不应被误判为取消（无模型时为未安装，有模型时为其他结果）
+    let result = commands
+        .recognize_ocr_cancellable(
+            8,
+            marker_png(),
+            OcrMode::Fast,
+            OcrEngineId::Local,
+            OcrLanguage::Auto,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .recv()
+        .expect("识别任务不应返回 Err");
+    assert_eq!(result.generation, 8);
+    assert!(
+        !matches!(result.error, Some(OcrError::Cancelled)),
+        "未取消的识别不应返回 Cancelled：{:?}",
+        result.error
+    );
+}

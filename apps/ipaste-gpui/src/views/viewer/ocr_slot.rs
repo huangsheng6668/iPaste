@@ -1,5 +1,7 @@
 //! 图片查看器内嵌 OCR 面板槽位：集成引擎选择、语言选择、词级覆盖与结果展示。
 
+use std::rc::Rc;
+
 use gpui::{div, prelude::*, px, IntoElement};
 
 use crate::ocr_state::OcrUiState;
@@ -32,6 +34,8 @@ pub fn render_ocr_slot(state: &OcrUiState, theme: ThemeTokens) -> impl IntoEleme
                     state.selected_engine,
                     state.cloud_configured,
                     theme,
+                    &[],
+                    Rc::new(|_, _, _| {}),
                 ))
                 .child(render_language_select(state.selected_language, theme)),
         )
@@ -40,5 +44,10 @@ pub fn render_ocr_slot(state: &OcrUiState, theme: ThemeTokens) -> impl IntoEleme
             state.token_geometry_valid,
             theme,
         ))
-        .child(render_result_panel(state, theme))
+        .child(render_result_panel(
+            state,
+            crate::views::ocr::result_panel::ocr_result_strings(true),
+            theme,
+            Rc::new(|_, _, _| {}),
+        ))
 }

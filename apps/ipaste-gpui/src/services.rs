@@ -749,6 +749,23 @@ impl AppCommands {
         })
     }
 
+    /// [`Self::recognize_ocr`] 的可取消形式：`cancel` 原样交给引擎，结果窗在关闭、
+    /// 切换引擎或语言、显式取消时置位，使在途识别尽快以 `Cancelled` 结束。
+    pub fn recognize_ocr_cancellable(
+        &self,
+        generation: u64,
+        png: Vec<u8>,
+        mode: OcrMode,
+        engine: OcrEngineId,
+        language: OcrLanguage,
+        cancel: Arc<AtomicBool>,
+    ) -> UiTask<OcrResult> {
+        let ocr = Arc::clone(&self.ocr);
+        UiTask::spawn_blocking(move || {
+            Ok(ocr.recognize(generation, png, mode, engine, language, cancel))
+        })
+    }
+
     /// 在主面板显示前记录当前外部焦点窗口/应用，用于后续回贴恢复焦点。
     pub fn capture_frontmost_target(&self) {
         std::mem::drop(self.dispatch(move |_store, ports, _| {
