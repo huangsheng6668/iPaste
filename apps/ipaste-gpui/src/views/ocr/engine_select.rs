@@ -20,9 +20,9 @@ pub const WIRED_ENGINES: &[OcrEngineId] = &[OcrEngineId::Local, OcrEngineId::Ope
 pub const ENGINE_ORDER: [OcrEngineId; 3] =
     [OcrEngineId::Local, OcrEngineId::Manga, OcrEngineId::Openai];
 
-/// 本切片已接线的引擎判定。
+/// 已接线的引擎判定：本地引擎与 OpenAI 兼容端点可用，Manga-OCR 尚未接入。
 pub fn engine_is_wired(engine: OcrEngineId) -> bool {
-    matches!(engine, OcrEngineId::Local)
+    WIRED_ENGINES.contains(&engine)
 }
 
 /// 引擎名称旁的「暂未接入」后缀。
@@ -176,10 +176,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_local_engine_is_wired() {
+    fn local_and_cloud_engines_are_wired() {
         assert!(engine_is_wired(OcrEngineId::Local));
+        assert!(engine_is_wired(OcrEngineId::Openai));
         assert!(!engine_is_wired(OcrEngineId::Manga));
-        assert!(!engine_is_wired(OcrEngineId::Openai));
     }
 
     #[test]

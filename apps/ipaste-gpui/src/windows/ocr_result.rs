@@ -548,8 +548,10 @@ mod tests {
 
     #[test]
     fn only_unwired_engines_report_not_available() {
+        // 本地引擎与 OpenAI 兼容引擎均已接线：交给 reducer 正常识别
         assert_eq!(unwired_engine_error(OcrEngineId::Local, true), None);
-        for engine in [OcrEngineId::Manga, OcrEngineId::Openai] {
+        assert_eq!(unwired_engine_error(OcrEngineId::Openai, false), None);
+        for engine in [OcrEngineId::Manga] {
             let zh = unwired_engine_error(engine, true).expect("应提示未接入");
             assert!(zh.contains("暂未接入"), "{zh}");
             let en = unwired_engine_error(engine, false).expect("应提示未接入");

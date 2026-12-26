@@ -169,12 +169,14 @@ fn new_flow(
             log.borrow_mut().restore_calls += 1;
         })
     };
-    let open_result = {
+    let open_result: ipaste_gpui::screenshot_ocr::OcrResultOpener = {
         let log = log.clone();
-        Rc::new(move |_cx: &mut gpui::App, clip: ClipItem, png: Vec<u8>| {
-            log.borrow_mut().clips.push(clip);
-            log.borrow_mut().pngs.push(png);
-        })
+        Rc::new(
+            move |_cx: &mut gpui::App, _settings, clip: ClipItem, png: Vec<u8>| {
+                log.borrow_mut().clips.push(clip);
+                log.borrow_mut().pngs.push(png);
+            },
+        )
     };
     cx.new(|_| {
         ScreenshotFlowView::new(
@@ -628,4 +630,55 @@ fn cloud_engine_unconfigured_opens_settings_without_freezing(cx: &mut TestAppCon
         "云端接口未配置时不得打开遮罩窗"
     );
     assert_eq!(log.borrow().hide_calls, 0);
+}
+
+/// 同一次运行中在设置页切换引擎后，下一次截图交给结果窗的必须是最新设置：
+/// 用户先以本地引擎启动、随后切到 OpenAI 兼容，结果窗不能仍拿着启动时的旧设置。
+#[gpui::test]
+fn result_window_receives_the_latest_settings_after_an_engine_change(cx: &mut TestAppContext) {
+    let f = start_fixture();
+    // 启动时的设置：默认本地引擎
+    let startup = f.app_ctx.commands().snapshot().recv().unwrap().settings;
+    assert_eq!(startup.ocr_engine, ipaste_core::model::OcrEngine::Local);
+
+    let received = Rc::new(RefCell::new(None::<ipaste_core::model::AppSettings>));
+    let hide = Rc::new(|_cx: &mut gpui::App| true);
+    let restore = Rc::new(|_cx: &mut gpui::App| {});
+    let open_result: ipaste_gpui::screenshot_ocr::OcrResultOpener = {
+        let received = Rc::clone(&received);
+        Rc::new(move |_cx: &mut gpui::App, settings, _clip, _png| {
+            *received.borrow_mut() = Some(settings.clone());
+        })
+    };
+    let flow = cx.new(|_| {
+        ScreenshotFlowView::new(
+            f.app_ctx.commands(),
+            startup,
+            None,
+            hide,
+            restore,
+            open_result,
+        )
+    });
+
+    // 运行中切换到 OpenAI 兼容并配置接口
+    select_cloud_engine(&f.app_ctx, true);
+    // 与生产接线一致：触发前用最新快照刷新流程设置
+    let latest = f.app_ctx.commands().snapshot().recv().unwrap().settings;
+    cx.update(|app| flow.update(app, |view, _cx| view.apply_settings(&latest)));
+    cx.update(|app| ipaste_gpui::screenshot_ocr::start_screenshot_ocr(app, &flow));
+
+    let _ = wait_for_selecting(cx, &flow);
+    let overlay: AnyWindowHandle = cx.update(|app| overlay_windows(app)[0].into());
+    let mut ocx = VisualTestContext::from_window(overlay, cx);
+    drag_select(&mut ocx);
+
+    wait_until(cx, |_| received.borrow().is_some());
+    let used = received.borrow().clone().expect("结果窗应收到设置");
+    assert_eq!(
+        used.ocr_engine,
+        ipaste_core::model::OcrEngine::Openai,
+        "结果窗必须拿到切换后的引擎，而不是启动时的设置"
+    );
+    assert!(used.cloud_ocr.configured);
 }

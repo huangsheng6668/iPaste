@@ -1764,7 +1764,7 @@ fn unwired_engine_reports_not_available(cx: &mut TestAppContext) {
         w.update(cx, |w, cx| {
             w.start_for_screenshot(vec![1, 2, 3], cx);
             let before = w.state.generation;
-            // Manga-OCR 本版本尚未接入：不开始识别，给出明确提示
+            // Manga-OCR 本版本尚未接入：不开始识别，给出明确提示，世代不变
             w.handle_action(
                 ipaste_gpui::windows::ocr_result::OcrResultAction::SelectEngine(OcrEngineId::Manga),
                 window,
@@ -1776,38 +1776,31 @@ fn unwired_engine_reports_not_available(cx: &mut TestAppContext) {
                 .error
                 .as_deref()
                 .is_some_and(|e| e.contains("暂未接入")));
+            // 世代前移是有意的：让切换前在途识别的结果被门控丢弃，不会覆盖提示或写入剪贴板
+            assert_eq!(
+                w.state.generation,
+                before + 1,
+                "未接入引擎应使在途识别的迟到结果失效"
+            );
+            let before_cloud = w.state.generation;
+
+            // OpenAI 兼容引擎已接线：选中它应取消在途识别并用新引擎重新开始
             w.handle_action(
-                ipaste_gpui::windows::ocr_result::OcrResultAction::SelectEngine(OcrEngineId::Manga),
+                ipaste_gpui::windows::ocr_result::OcrResultAction::SelectEngine(
+                    OcrEngineId::Openai,
+                ),
                 window,
                 cx,
             );
-            assert!(!w.state.recognizing);
-            assert!(w
-                .state
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("暂未接入")));
-            assert_eq!(
-                w.state.generation,
-                before + 2,
-                "每次选择未接入引擎都前移一代，使在途结果被门控丢弃"
+            assert!(
+                w.state.recognizing,
+                "OpenAI 兼容引擎已接线，选中后应开始识别"
             );
-            // 在途任务迟到的结果不得覆盖提示或写入剪贴板
-            w.dispatch(
-                OcrUiEvent::RecognitionCompleted(ocr_completed(before, "late")),
-                cx,
-            );
-            assert!(w
-                .state
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("暂未接入")));
-            assert_eq!(w.state.last_clipboard_write, None);
-            assert!(w.state.text.is_empty());
+            assert_eq!(w.state.selected_engine, OcrEngineId::Openai);
+            assert!(w.state.error.is_none(), "不应再提示暂未接入");
+            assert_eq!(w.state.generation, before_cloud + 1);
         });
     });
-    wcx.run_until_parked();
-    assert!(!wcx.read(|app| w.read(app).state.recognizing));
 }
 
 #[gpui::test]

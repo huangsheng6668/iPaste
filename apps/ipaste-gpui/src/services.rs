@@ -763,8 +763,12 @@ impl AppCommands {
         cancel: Arc<AtomicBool>,
     ) -> UiTask<OcrResult> {
         if engine == OcrEngineId::Openai {
-            return self.dispatch(move |store, _ports, _events| {
-                let config = store.cloud_ocr_unmasked()?;
+            // 两段式：核心 worker 只负责读取明文配置（很快），随后把配置按值移交给
+            // 专用线程发起网络请求。这样即使云端接口长时间无响应，也不会占住
+            // 唯一的 worker 线程而拖住其他命令。密钥全程只在后台线程之间按值传递。
+            let config = self.dispatch(move |store, _ports, _events| store.cloud_ocr_unmasked());
+            return UiTask::spawn_blocking(move || {
+                let config = config.recv().map_err(|err| err.to_string())?;
                 Ok(recognize_with_cloud(
                     generation, &png, language, &config, &cancel,
                 ))

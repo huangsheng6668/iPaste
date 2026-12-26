@@ -213,8 +213,11 @@ pub fn capture_error_message(reason: &str) -> String {
     .to_string()
 }
 
-/// 结果窗交接点：收到已写入历史的图片片段与 PNG 字节后打开结果窗并开始识别。
-pub type OcrResultOpener = Rc<dyn Fn(&mut App, ClipItem, Vec<u8>)>;
+/// 结果窗交接点：收到本次触发时的最新设置、已写入历史的图片片段与 PNG 字节后打开结果窗并开始识别。
+///
+/// 设置由流程在每次触发前刷新，所以同一次运行中在设置页切换引擎会立即生效；
+/// 这里传入的是脱敏设置，不含任何密钥（识别所需的密钥由后台线程自行读取）。
+pub type OcrResultOpener = Rc<dyn Fn(&mut App, &AppSettings, ClipItem, Vec<u8>)>;
 
 /// 错误展示交接点：截图/裁剪失败时打开结果窗并直接显示错误文案。
 pub type OcrErrorOpener = Rc<dyn Fn(&mut App, String)>;
@@ -290,6 +293,8 @@ pub struct ScreenshotFlowView {
     ocr_engine: OcrEngine,
     /// OpenAI 兼容接口是否已配置（每次触发前从设置刷新；不含任何密钥）。
     cloud_configured: bool,
+    /// 本次触发时的最新脱敏设置，打开结果窗时交给它使用。
+    latest_settings: AppSettings,
     before_install_hook: Option<BeforeInstallHook>,
     hide_main_panel: Rc<dyn Fn(&mut App) -> bool>,
     restore_main_panel: Rc<dyn Fn(&mut App)>,
@@ -338,6 +343,7 @@ impl ScreenshotFlowView {
             ocr_mode: settings.ocr_mode,
             ocr_engine: settings.ocr_engine,
             cloud_configured: settings.cloud_ocr.configured,
+            latest_settings: settings,
             before_install_hook,
             hide_main_panel,
             restore_main_panel,
@@ -367,6 +373,7 @@ impl ScreenshotFlowView {
         self.ocr_mode = settings.ocr_mode;
         self.ocr_engine = settings.ocr_engine;
         self.cloud_configured = settings.cloud_ocr.configured;
+        self.latest_settings = settings.clone();
     }
 
     /// 处理一个流程输入：先经状态机得到效果，再按顺序执行。
@@ -483,12 +490,13 @@ impl ScreenshotFlowView {
                     crop.rect.height,
                 );
                 let open_result = self.open_result.clone();
+                let settings = self.latest_settings.clone();
                 let png = crop.png;
                 cx.spawn(async move |this, cx| {
                     let inserted = task.await;
                     let _ = this.update(cx, |view, cx| match inserted {
                         Ok(clip) => {
-                            (open_result)(cx, clip, png);
+                            (open_result)(cx, &settings, clip, png);
                             view.dispatch(FlowInput::CropDone, cx);
                         }
                         Err(_) => view.dispatch_crop_failed(cx),

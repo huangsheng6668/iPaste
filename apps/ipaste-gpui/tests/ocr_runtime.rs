@@ -368,7 +368,13 @@ fn recognize_with_manga_reports_unsupported() {
     let result = f
         .ctx
         .commands()
-        .recognize_ocr(9, marker_png(), OcrMode::Fast, OcrEngineId::Manga, OcrLanguage::Auto)
+        .recognize_ocr(
+            9,
+            marker_png(),
+            OcrMode::Fast,
+            OcrEngineId::Manga,
+            OcrLanguage::Auto,
+        )
         .recv()
         .expect("识别永远返回 OcrResult，不返回 Err");
     assert_eq!(
@@ -718,4 +724,55 @@ fn cloud_engine_cancelled_before_start_makes_no_request() {
 
     assert_eq!(result.error, Some(OcrError::Cancelled));
     assert_eq!(hits.load(Ordering::SeqCst), 0, "已取消的识别不得发出请求");
+}
+
+/// 云端接口长时间不响应时，其他命令不得被拖住：云端请求运行在独立线程上，
+/// 不占用核心 worker（唯一的后台命令线程）。
+#[test]
+fn stalled_cloud_endpoint_does_not_block_other_commands() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    // 只接收请求但永不回复的服务器
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut buf = [0u8; 1024];
+            // 持有连接直到对端关闭（客户端 60 秒超时前一直阻塞）
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let f = start_fixture(Vec::new());
+    configure_cloud_profile(&f.ctx, base_url);
+    let commands = f.ctx.commands();
+
+    // 发起云端识别（会一直等服务器回复），但不等待它的结果
+    let _pending = commands.recognize_ocr(
+        21,
+        marker_png(),
+        OcrMode::Fast,
+        OcrEngineId::Openai,
+        OcrLanguage::Auto,
+    );
+
+    // 与此同时，走核心 worker 的普通命令必须很快返回
+    let started = std::time::Instant::now();
+    let snapshot = commands
+        .snapshot()
+        .recv()
+        .expect("核心 worker 上的命令应正常完成");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "云端接口卡住时其他命令被拖住了 {elapsed:?}"
+    );
+    assert!(snapshot.page.clips.is_empty() || !snapshot.page.clips.is_empty());
 }

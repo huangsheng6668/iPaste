@@ -230,14 +230,13 @@ fn run_production(opts: LaunchOptions) {
                     restore_toggle(app);
                 });
                 let open_commands = commands.clone();
-                let open_settings = settings.clone();
                 let open_hook = Arc::clone(&hook);
                 let open_result: ipaste_gpui::screenshot_ocr::OcrResultOpener =
-                    Rc::new(move |app: &mut App, clip, png| {
+                    Rc::new(move |app: &mut App, settings, clip, png| {
                         if let Some(handle) = open_ocr_result_window(
                             app,
                             open_commands.clone(),
-                            open_settings.clone(),
+                            settings.clone(),
                             Some(Arc::clone(&open_hook)),
                         ) {
                             let item_id = clip.id.clone();
