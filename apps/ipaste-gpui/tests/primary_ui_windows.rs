@@ -2240,3 +2240,114 @@ fn keyboard_activation_with_space_selects_language(cx: &mut TestAppContext) {
         OcrLanguage::ZhHans
     );
 }
+
+/// 注入的模型卡片状态在 `debug_bounds` 中可见；删除按钮点击一次只进入确认态，
+/// 第二次点击才派发删除效果；Escape 取消确认。
+#[gpui::test]
+fn settings_ocr_section_shows_model_card(cx: &mut TestAppContext) {
+    use ipaste_gpui::views::settings::ocr::{ModelInstallState, OcrAction};
+    use ipaste_ocr::installer::source::OcrModelStatus;
+
+    let status = |installed: bool| OcrModelStatus {
+        mode: ipaste_core::model::OcrMode::Fast,
+        installed,
+        engine_version: if installed {
+            Some("2.1.0".into())
+        } else {
+            None
+        },
+        downloaded_bytes: if installed { 100 } else { 0 },
+        total_bytes: if installed { 100 } else { 0 },
+        missing_files: Vec::new(),
+    };
+
+    let (settings, scx) = cx.add_window_view(SettingsWindow::new);
+    scx.update(|_window, cx| {
+        settings.update(cx, |win, cx| {
+            win.select_section(SettingsSection::Ocr, cx);
+            win.set_model_install_state(ModelInstallState::Ready(status(false)), cx);
+        });
+    });
+    scx.run_until_parked();
+    scx.simulate_resize(size(px(900.), px(720.)));
+    scx.run_until_parked();
+
+    assert!(
+        scx.debug_bounds("ocr-model-install").is_some(),
+        "未安装状态也要渲染模型卡片"
+    );
+    assert!(scx.debug_bounds("ocr-model-install-download").is_some());
+
+    // 点击「下载」：Ready{installed:false} + InstallRequested → 进入 Installing
+    let dl = scx
+        .debug_bounds("ocr-model-install-download")
+        .expect("下载按钮");
+    let center = point(
+        dl.origin.x + dl.size.width / 2.0,
+        dl.origin.y + dl.size.height / 2.0,
+    );
+    scx.simulate_click(center, Modifiers::default());
+    scx.run_until_parked();
+    assert!(
+        matches!(
+            scx.read(|app| settings.read(app).model_install_state.clone()),
+            ModelInstallState::Installing { .. }
+        ),
+        "未安装时点击应开始安装（无命令层时停留在安装中，不影响渲染契约）"
+    );
+
+    // 已安装态：删除一次进入确认，二次点击不直接生效，Escape 取消
+    scx.update(|_window, cx| {
+        settings.update(cx, |win, cx| {
+            win.set_model_install_state(ModelInstallState::Ready(status(true)), cx);
+        });
+    });
+    scx.run_until_parked();
+    scx.simulate_resize(size(px(900.), px(721.)));
+    scx.run_until_parked();
+    let del = scx
+        .debug_bounds("ocr-model-install-delete")
+        .expect("删除按钮");
+    let del_center = point(
+        del.origin.x + del.size.width / 2.0,
+        del.origin.y + del.size.height / 2.0,
+    );
+    scx.simulate_click(del_center, Modifiers::default());
+    scx.run_until_parked();
+    assert_eq!(
+        scx.read(|app| settings.read(app).model_install_state.clone()),
+        ModelInstallState::ConfirmRemove,
+        "第一次删除只进入确认态"
+    );
+    let esc_ev = gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke {
+            modifiers: Modifiers::default(),
+            key: "escape".into(),
+            key_char: None,
+        },
+        is_held: false,
+    };
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.handle_key_down(&esc_ev, window, cx);
+        });
+    });
+    scx.run_until_parked();
+    assert_eq!(
+        scx.read(|app| settings.read(app).model_install_state.clone()),
+        ModelInstallState::Ready(status(true)),
+        "Escape 应取消删除确认"
+    );
+
+    // 直接经动作入口验证二次确认链路（不依赖后台任务）
+    scx.update(|window, cx| {
+        settings.update(cx, |win, cx| {
+            win.handle_ocr_action(OcrAction::RemoveModels, window, cx);
+            assert_eq!(win.model_install_state, ModelInstallState::ConfirmRemove);
+            win.handle_ocr_action(OcrAction::RemoveModels, window, cx);
+            // 无命令层：StartRemove 无法派发 Removed，确认态保持
+            assert_eq!(win.model_install_state, ModelInstallState::ConfirmRemove);
+            win.set_model_install_state(ModelInstallState::Ready(status(true)), cx);
+        });
+    });
+}
