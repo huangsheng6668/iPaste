@@ -652,6 +652,8 @@ pub fn open_ocr_result_window(
             })
         })
         .ok()?;
+    // 按键只送达已聚焦元素：聚焦根视图，Esc 与 Tab 才能到达结果窗
+    let _ = handle.update(cx, |view, window, _cx| view.focus_root(window));
     Some(handle)
 }
 

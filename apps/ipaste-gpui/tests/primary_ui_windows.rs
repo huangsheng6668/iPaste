@@ -1928,10 +1928,10 @@ fn missing_models_error_offers_settings(cx: &mut TestAppContext) {
     wcx.run_until_parked();
     let state = wcx.read(|app| w.read(app).state.clone());
     assert!(!state.recognizing, "识别应已结束");
-    let error = state.error.expect("未安装模型应报错");
+    assert!(state.error.is_some(), "未安装模型应报错");
     assert!(
-        ipaste_gpui::views::ocr::result_panel::is_missing_models_error(&error),
-        "应是未安装模型错误：{error}"
+        wcx.read(|app| w.read(app).missing_models),
+        "类型化错误应标记缺模型"
     );
     assert!(state.text.is_empty());
     assert_eq!(state.last_clipboard_write, None);
@@ -1993,13 +1993,32 @@ fn ocr_result_layout_stacks_without_overlap_in_every_state(cx: &mut TestAppConte
     redraw(wcx);
     check(wcx, "识别中");
 
+    // 截图抓屏/裁剪失败：即使文案提到「模型未安装」，也不是缺模型，不提供「打开设置」
     wcx.update(|_window, cx| {
         w.update(cx, |w, cx| {
-            w.show_error("本地 OCR 模型未安装，请先在设置中下载".to_string(), cx)
+            w.show_error("截图失败：本地 OCR 模型未安装".to_string(), cx)
+        })
+    });
+    redraw(wcx);
+    check(wcx, "截图失败");
+    assert!(
+        !wcx.read(|app| w.read(app).missing_models),
+        "截图失败即使文案提到模型也不应标记缺模型"
+    );
+
+    // 真正的缺模型：类型化 `ModelNotInstalled` 经 reducer 到达，操作栏有三个按钮
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| {
+            w.start_for_screenshot(vec![1, 2, 3], cx);
+            let generation = w.state.generation;
+            let mut result = ocr_completed(generation, "");
+            result.error = Some(ipaste_ocr::types::OcrError::ModelNotInstalled);
+            w.dispatch(OcrUiEvent::RecognitionCompleted(result), cx)
         })
     });
     redraw(wcx);
     check(wcx, "缺模型错误");
+    assert!(wcx.read(|app| w.read(app).missing_models));
     assert!(wcx.debug_bounds("ocr-result-open-settings").is_some());
 
     wcx.update(|_window, cx| {
@@ -2015,11 +2034,163 @@ fn ocr_result_layout_stacks_without_overlap_in_every_state(cx: &mut TestAppConte
     check(wcx, "未接入引擎");
     // 非缺模型错误不显示「打开设置」。gpui 0.2.2 的 `debug_bounds` 不会在帧间清理
     // 已消失的元素，无法用它断言「不存在」，因此用视图层的同一判定。
-    let error = wcx
-        .read(|app| w.read(app).state.error.clone())
-        .expect("应有错误");
     assert!(
-        !ipaste_gpui::views::ocr::result_panel::is_missing_models_error(&error),
-        "未接入引擎的错误不应提供「打开设置」：{error}"
+        !wcx.read(|app| w.read(app).missing_models),
+        "未接入引擎的错误不应标记缺模型"
+    );
+}
+
+/// Task 9 修复 2：缺模型状态来自类型化错误，而不是错误文案。
+#[gpui::test]
+fn missing_models_state_is_typed_not_text_matched(cx: &mut TestAppContext) {
+    use ipaste_ocr::types::OcrError;
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.update(|_window, cx| {
+        w.update(cx, |w, cx| {
+            // 类型化的 ModelNotInstalled ⇒ 提供「打开设置」
+            w.start_for_screenshot(vec![1, 2, 3], cx);
+            let generation = w.state.generation;
+            let mut result = ocr_completed(generation, "");
+            result.error = Some(OcrError::ModelNotInstalled);
+            w.dispatch(OcrUiEvent::RecognitionCompleted(result), cx);
+            assert!(w.missing_models);
+
+            // 新识别开始时清除
+            w.start_for_screenshot(vec![1, 2, 3], cx);
+            assert!(!w.missing_models);
+
+            // 其他类型化错误不是缺模型
+            let generation = w.state.generation;
+            let mut result = ocr_completed(generation, "");
+            result.error = Some(OcrError::EngineFailed("model not installed".into()));
+            w.dispatch(OcrUiEvent::RecognitionCompleted(result), cx);
+            assert!(!w.missing_models, "EngineFailed 不是缺模型");
+
+            // 文案相同但来自截图失败的 show_error ⇒ 不是缺模型
+            w.dispatch(
+                OcrUiEvent::RecognitionCompleted({
+                    let mut r = ocr_completed(w.state.generation, "");
+                    r.error = Some(OcrError::ModelNotInstalled);
+                    r
+                }),
+                cx,
+            );
+            assert!(w.missing_models);
+            w.show_error("本地 OCR 模型未安装，请先在设置中下载".to_string(), cx);
+            assert!(
+                !w.missing_models,
+                "截图失败即使文案含「模型未安装」也不是缺模型错误"
+            );
+        });
+    });
+}
+
+/// Task 9 修复 3：Tab 按视觉顺序依次到达各控件（引擎 → 语言 → 复制 → 关闭），
+/// 未接线的引擎不是 Tab 停靠点，到末尾后回到根视图。
+#[gpui::test]
+fn ocr_result_controls_are_reachable_by_tab(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.simulate_resize(size(px(640.), px(520.)));
+    wcx.run_until_parked();
+    // 测试用构造函数不自动聚焦；与 `open_ocr_result_window` 一致先聚焦根视图
+    wcx.update(|window, cx| w.update(cx, |w, _cx| w.focus_root(window)));
+
+    let focused_id = |wcx: &mut gpui::VisualTestContext| {
+        wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx))
+    };
+    assert_eq!(focused_id(wcx), Some("root"), "初始焦点在根视图");
+
+    let mut visited = Vec::new();
+    for _ in 0..16 {
+        wcx.simulate_keystrokes("tab");
+        let Some(id) = focused_id(wcx) else {
+            break;
+        };
+        visited.push(id);
+    }
+    // 标题行（引擎、语言从左到右）→ 操作栏（从左到右）；非缺模型状态没有「打开设置」
+    let expected = [
+        "engine-Local",
+        "language-auto",
+        "language-zh-Hans",
+        "language-zh-Hant",
+        "language-en",
+        "language-ja",
+        "copy",
+        "close",
+    ];
+    // 走满两圈：第二圈应完全重复，证明末尾回到第一个控件而不是停住
+    assert_eq!(&visited[..8], expected, "Tab 顺序应与视觉顺序一致");
+    assert_eq!(&visited[8..], expected, "Tab 应从末尾回到第一个控件");
+    assert!(
+        !visited
+            .iter()
+            .any(|id| id.starts_with("engine-") && *id != "engine-Local"),
+        "未接线的引擎不应是 Tab 停靠点：{visited:?}"
+    );
+
+    // Shift+Tab 从「复制」倒退到语言行的最后一项
+    wcx.update(|window, cx| window.focus(&w.read(cx).focus.action[1].clone()));
+    wcx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused_id(wcx), Some("language-ja"), "Shift+Tab 应倒退");
+}
+
+/// Task 9 修复 3：键盘激活已聚焦的「关闭」等同点击——关闭窗口并置位在途取消标志。
+#[gpui::test]
+fn keyboard_activation_of_focused_close_cancels_recognition(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.simulate_resize(size(px(640.), px(520.)));
+    wcx.update(|window, cx| w.update(cx, |w, _cx| w.focus_root(window)));
+    wcx.update(|_window, cx| w.update(cx, |w, cx| w.start_for_screenshot(vec![1, 2, 3], cx)));
+    let flag = wcx
+        .read(|app| w.read(app).in_flight_cancel())
+        .expect("在途识别");
+    // 只用 Tab 走到「关闭」（不直接设置焦点），证明键盘可达
+    for _ in 0..12 {
+        wcx.simulate_keystrokes("tab");
+        let focused = wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx));
+        if focused == Some("close") {
+            break;
+        }
+    }
+    let focused = wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx));
+    assert_eq!(focused, Some("close"));
+    wcx.simulate_keystrokes("enter");
+    wcx.run_until_parked();
+    assert!(
+        flag.load(std::sync::atomic::Ordering::SeqCst),
+        "回车应触发关闭"
+    );
+    assert!(!wcx.read(|app| w.read(app).state.window_open));
+}
+
+/// Task 9 修复 3：空格同样激活已聚焦的控件；聚焦的语言选项触发切换并取消在途识别。
+#[gpui::test]
+fn keyboard_activation_with_space_selects_language(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.simulate_resize(size(px(640.), px(520.)));
+    wcx.run_until_parked();
+    wcx.update(|window, cx| w.update(cx, |w, _cx| w.focus_root(window)));
+    wcx.update(|_window, cx| w.update(cx, |w, cx| w.start_for_screenshot(vec![1, 2, 3], cx)));
+    let flag = wcx
+        .read(|app| w.read(app).in_flight_cancel())
+        .expect("在途识别");
+
+    wcx.simulate_keystrokes("tab tab tab");
+    let focused = wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx));
+    assert_eq!(
+        focused,
+        Some("language-zh-Hans"),
+        "第三个 Tab 停靠点是 zh-Hans"
+    );
+    wcx.simulate_keystrokes("space");
+    wcx.run_until_parked();
+    assert!(
+        flag.load(std::sync::atomic::Ordering::SeqCst),
+        "切换语言应先取消在途识别"
+    );
+    assert_eq!(
+        wcx.read(|app| w.read(app).state.selected_language),
+        OcrLanguage::ZhHans
     );
 }

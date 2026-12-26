@@ -1,21 +1,26 @@
 //! OCR 引擎选择器：展示三类引擎与云端配置状态（用户显式选择前不发起任何云端传输）。
 //!
-//! 未接线的引擎置灰并标注「暂未接入」，且不响应点击。
+//! 未接线的引擎置灰并标注「暂未接入」，不响应点击也不参与 Tab。
 
 use std::rc::Rc;
 
-use gpui::{div, prelude::*, px, App, MouseButton, SharedString, Window};
+use gpui::{div, prelude::*, px, App, Window};
 use ipaste_ocr::types::OcrEngineId;
 
 use crate::theme::{ThemeTokens, CONTROL_RADIUS};
+use crate::views::ocr::result_panel::{activatable, chip_border_color};
 
 /// 引擎选择回调：由窗口层解释并决定是否发起识别。
 pub type EngineSelectCallback = Rc<dyn Fn(OcrEngineId, &mut Window, &mut App)>;
 
 /// 本切片已接线的引擎：仅本地引擎；Manga-OCR 与 OpenAI 兼容端点尚未接入。
-/// 作为 `render_engine_select` 的 `enabled` 参数传入。
 pub const WIRED_ENGINES: &[OcrEngineId] = &[OcrEngineId::Local];
 
+/// 选择器内引擎的固定顺序（也是 `focus` 句柄数组的顺序）。
+pub const ENGINE_ORDER: [OcrEngineId; 3] =
+    [OcrEngineId::Local, OcrEngineId::Manga, OcrEngineId::Openai];
+
+/// 本切片已接线的引擎判定。
 pub fn engine_is_wired(engine: OcrEngineId) -> bool {
     matches!(engine, OcrEngineId::Local)
 }
@@ -30,15 +35,43 @@ pub fn engine_not_available_message(zh: bool) -> String {
     }
 }
 
+/// 只做展示的形式（查看器内嵌面板：没有窗口状态与焦点句柄，点击暂不接线）。
+/// `enabled` 列出已接线的引擎，其余置灰并显示「暂未接入」。
+pub fn render_engine_select_display_only(
+    selected: OcrEngineId,
+    cloud_configured: bool,
+    theme: ThemeTokens,
+    enabled: &[OcrEngineId],
+) -> impl IntoElement {
+    render_engine_select(
+        selected,
+        cloud_configured,
+        theme,
+        enabled,
+        // 不提供焦点句柄：选项保持可选外观，但不参与 Tab
+        &[],
+        None,
+        0,
+        Rc::new(|_, _, _| {}),
+    )
+}
+
 /// `enabled` 列出可选的引擎；不在其中的引擎置灰并显示「暂未接入」。
+///
+/// `focus` 与 [`ENGINE_ORDER`] 对应；可选引擎可聚焦（`first_tab_index` 起按视觉顺序），
+/// 聚焦时显示强调色边框，回车或空格触发选择。
+#[allow(clippy::too_many_arguments)]
 pub fn render_engine_select(
     selected: OcrEngineId,
     cloud_configured: bool,
     theme: ThemeTokens,
     enabled: &[OcrEngineId],
+    focus: &[gpui::FocusHandle],
+    focused: Option<gpui::FocusHandle>,
+    first_tab_index: usize,
     on_select: EngineSelectCallback,
 ) -> impl IntoElement {
-    let engines = [
+    let labels = [
         (OcrEngineId::Local, "Local"),
         (OcrEngineId::Manga, "Manga-OCR"),
         (
@@ -50,26 +83,22 @@ pub fn render_engine_select(
             },
         ),
     ];
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .children(engines.into_iter().map(|(id, label)| {
+    let mut tab_index = first_tab_index;
+    div().flex().flex_row().items_center().gap(px(6.)).children(
+        ENGINE_ORDER.into_iter().enumerate().map(|(index, id)| {
+            let label = labels
+                .iter()
+                .find(|(engine, _)| *engine == id)
+                .map(|(_, label)| *label)
+                .unwrap_or("OpenAI");
             let active = id == selected;
-            let enabled = enabled.contains(&id);
+            let is_enabled = enabled.contains(&id);
             let on_select = Rc::clone(&on_select);
-            div()
-                .id(SharedString::from(format!("ocr-engine-{id:?}")))
+            let chip = div()
                 .px(px(8.))
                 .py(px(4.))
                 .rounded(px(CONTROL_RADIUS))
                 .border_1()
-                .border_color(if active {
-                    theme.accent
-                } else {
-                    theme.border_hairline
-                })
                 .bg(if active {
                     theme.row_selected
                 } else {
@@ -78,25 +107,60 @@ pub fn render_engine_select(
                 .text_size(px(12.))
                 .text_color(if active {
                     theme.accent_strong
-                } else if enabled {
+                } else if is_enabled {
                     theme.text_2
                 } else {
                     theme.text_3
                 })
-                .when(enabled, |el| {
-                    el.cursor_pointer()
-                        .hover(|s| s.bg(theme.surface_hover))
-                        .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
-                            cx.stop_propagation();
-                            on_select(id, window, cx);
-                        })
-                })
-                .child(if enabled {
+                .child(if is_enabled {
                     label.to_string()
                 } else {
                     format!("{label} · 暂未接入")
-                })
-        }))
+                });
+            if !is_enabled {
+                return div()
+                    .border_color(if active {
+                        theme.accent
+                    } else {
+                        theme.border_hairline
+                    })
+                    .child(chip)
+                    .into_any_element();
+            }
+            if focus.get(index).is_none() {
+                // 未提供焦点句柄：保持可选外观，仅不可聚焦
+                return div()
+                    .border_color(if active {
+                        theme.accent
+                    } else {
+                        theme.border_hairline
+                    })
+                    .child(chip.cursor_pointer())
+                    .into_any_element();
+            };
+            let this_tab = tab_index;
+            tab_index += 1;
+            activatable(
+                chip.border_color(chip_border_color(
+                    focused.as_ref() == Some(&focus[index]),
+                    active,
+                    &theme,
+                ))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.surface_hover)),
+                focus[index].clone(),
+                this_tab,
+                focused.as_ref() == Some(&focus[index]),
+                theme,
+                {
+                    let on_select = Rc::clone(&on_select);
+                    move |window, cx| on_select(id, window, cx)
+                },
+                move |window, cx| on_select(id, window, cx),
+            )
+            .into_any_element()
+        }),
+    )
 }
 
 #[cfg(test)]

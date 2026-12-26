@@ -31,7 +31,8 @@ use crate::views::ocr::engine_select::{
 };
 use crate::views::ocr::language_select::{render_language_select_with, LanguageSelectCallback};
 use crate::views::ocr::result_panel::{
-    ocr_result_strings, render_result_panel, OcrResultPanelAction, OcrResultStrings,
+    ocr_result_strings, render_result_panel, OcrResultFocusHandles, OcrResultPanelAction,
+    OcrResultStrings,
 };
 use crate::views::ocr::token_layer::render_token_layer;
 use crate::windows::update_dialog::BeforeInstallHook;
@@ -70,7 +71,10 @@ pub struct OcrResultWindow {
     png: Option<Vec<u8>>,
     /// 在途识别的取消标志：识别开始时创建，任何取消或关闭路径都置位。
     in_flight: Option<Arc<AtomicBool>>,
-    focus_handle: FocusHandle,
+    /// 缺模型错误：只由类型化的 `OcrError::ModelNotInstalled` 置位（不从文案推断）。
+    pub missing_models: bool,
+    /// 根视图与各控件的焦点句柄（Tab 顺序见 `OcrResultFocusHandles`）。
+    pub focus: OcrResultFocusHandles,
 }
 
 fn fresh_id() -> String {
@@ -123,9 +127,9 @@ impl OcrResultWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let focus_handle = cx.focus_handle();
-        // 按键只送达已聚焦元素：创建时聚焦根视图，Esc 才能到达结果窗。
-        window.focus(&focus_handle);
+        let focus = OcrResultFocusHandles::new(cx);
+        // 按键只送达已聚焦元素：创建时聚焦根视图，Esc 与 Tab 才能到达结果窗。
+        window.focus(&focus.root);
         // 标题栏关闭：置位在途取消标志后放行关闭（回调直接拿到本视图，无需再借 App）。
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -143,7 +147,8 @@ impl OcrResultWindow {
             before_install_hook,
             png: None,
             in_flight: None,
-            focus_handle,
+            missing_models: false,
+            focus,
         }
     }
 
@@ -229,7 +234,28 @@ impl OcrResultWindow {
 
     /// 把一个事件交给 reducer 并运行其副作用。
     pub fn dispatch(&mut self, event: OcrUiEvent, cx: &mut Context<Self>) -> Vec<OcrUiEffect> {
+        match &event {
+            // 在错误被格式化成文案之前，按类型记录「缺模型」
+            OcrUiEvent::RecognitionCompleted(result) => {
+                self.missing_models = matches!(result.error, Some(OcrError::ModelNotInstalled));
+            }
+            // 新一轮识别开始：错误随之清除
+            OcrUiEvent::OpenForImage { .. }
+            | OcrUiEvent::SelectEngine(_)
+            | OcrUiEvent::SelectLanguage(_) => self.missing_models = false,
+            _ => {}
+        }
         self.apply(event, cx)
+    }
+
+    /// 当前聚焦控件的名称（`engine-Local` / `language-en` / `copy` / `close` / `root` …）。
+    pub fn focused_control_id(&self, window: &Window, cx: &App) -> Option<&'static str> {
+        self.focus.focused_id(window.focused(cx).as_ref())
+    }
+
+    /// 让根视图获得键盘焦点（Esc 与 Tab 从这里开始）。开窗后由调用方调用。
+    pub fn focus_root(&mut self, window: &mut Window) {
+        window.focus(&self.focus.root);
     }
 
     /// 截图流程交接：保存选区 PNG 并开始识别（`settings.ocr_mode` + 当前所选引擎/语言）。
@@ -248,12 +274,14 @@ impl OcrResultWindow {
         cx: &mut Context<Self>,
     ) {
         self.png = Some(png);
-        self.apply(OcrUiEvent::OpenForImage { item_id }, cx);
+        self.dispatch(OcrUiEvent::OpenForImage { item_id }, cx);
     }
 
     /// 截图流程在抓屏/裁剪失败时调用：取消在途识别并在结果窗内直接显示错误。
     pub fn show_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.cancel_in_flight();
+        // 截图/裁剪失败永远不是缺模型错误
+        self.missing_models = false;
         // 世代前移：此前在途任务即使忽略取消标志，其结果也会被门控丢弃
         self.state.generation = self.state.generation.saturating_add(1);
         self.state.recognizing = false;
@@ -300,6 +328,7 @@ impl OcrResultWindow {
                     // 与显式取消相同：置位取消标志并前移世代，在途任务迟到的结果
                     // 会被 reducer 的世代门控丢弃，不会覆盖提示或写入剪贴板。
                     self.cancel_in_flight();
+                    self.missing_models = false;
                     self.state.recognizing = false;
                     self.state.generation = self.state.generation.saturating_add(1);
                     self.state.error = Some(message);
@@ -325,14 +354,19 @@ impl OcrResultWindow {
 
 impl Focusable for OcrResultWindow {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+        self.focus.root.clone()
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_title_row(
     state: &OcrUiState,
     strings: OcrResultStrings,
     theme: ThemeTokens,
+    enabled: &[OcrEngineId],
+    focus: &OcrResultFocusHandles,
+    focused: Option<FocusHandle>,
+    first_tab_index: usize,
     on_engine: EngineSelectCallback,
     on_language: LanguageSelectCallback,
 ) -> impl IntoElement {
@@ -356,12 +390,19 @@ fn render_title_row(
             state.selected_engine,
             state.cloud_configured,
             theme,
-            WIRED_ENGINES,
+            enabled,
+            &focus.engine,
+            focused.clone(),
+            first_tab_index,
             on_engine,
         )))
         .child(render_language_select_with(
             state.selected_language,
             theme,
+            Some(&focus.language),
+            focused,
+            // 引擎句柄数组与 `enabled` 等长时，Tab 序号才连续
+            first_tab_index + enabled.len(),
             on_language,
         ))
 }
@@ -374,6 +415,8 @@ impl Render for OcrResultWindow {
         );
         let theme = self.theme_mode.resolve(system_dark);
         let strings = self.strings();
+        let focused = window.focused(cx);
+        let focus = self.focus.clone();
 
         let on_panel = Rc::new(cx.processor(|view: &mut Self, action, window, cx| {
             let action = match action {
@@ -389,15 +432,28 @@ impl Render for OcrResultWindow {
         let on_language = Rc::new(cx.processor(|view: &mut Self, language, window, cx| {
             view.handle_action(OcrResultAction::SelectLanguage(language), window, cx)
         }));
+        // Tab 顺序（根视图占 0）：引擎（已接线）→ 语言 → 操作栏
+        let first_action_tab = 1 + WIRED_ENGINES.len() + OcrLanguage::ALL.len();
 
         div()
             .id("ocr-result-root")
+            .debug_selector(|| "ocr-result-root".into())
             .size_full()
-            .track_focus(&self.focus_handle)
+            .track_focus(&focus.root)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
+                let key = event.keystroke.key.as_str();
+                if key == "escape" {
                     cx.stop_propagation();
                     view.handle_action(OcrResultAction::Close, window, cx);
+                } else if key == "tab" {
+                    // gpui 不自带 Tab 键分发：在根视图按渲染时的 Tab 焦点顺序移动焦点
+                    // （子控件的按键事件冒泡到这里，因此焦点在哪都能继续前进/后退）
+                    cx.stop_propagation();
+                    if event.keystroke.modifiers.shift {
+                        window.focus_prev();
+                    } else {
+                        window.focus_next();
+                    }
                 }
             }))
             .bg(theme.bg_app)
@@ -410,6 +466,10 @@ impl Render for OcrResultWindow {
                 &self.state,
                 strings,
                 theme,
+                WIRED_ENGINES,
+                &focus,
+                focused.clone(),
+                1,
                 on_engine,
                 on_language,
             ))
@@ -418,7 +478,16 @@ impl Render for OcrResultWindow {
                 self.state.token_geometry_valid,
                 theme,
             ))
-            .child(render_result_panel(&self.state, strings, theme, on_panel))
+            .child(render_result_panel(
+                &self.state,
+                strings,
+                theme,
+                self.missing_models,
+                &focus,
+                focused,
+                first_action_tab,
+                on_panel,
+            ))
     }
 }
 
