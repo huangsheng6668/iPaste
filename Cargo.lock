@@ -4542,6 +4542,7 @@ dependencies = [
  "tempfile",
  "tray-icon",
  "windows-sys 0.61.2",
+ "xcap",
 ]
 
 [[package]]

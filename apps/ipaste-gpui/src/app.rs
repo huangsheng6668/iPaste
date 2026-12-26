@@ -12,6 +12,7 @@ use ipaste_core::credentials::InMemoryCredentialStore;
 use ipaste_core::model::PanelLayout;
 use ipaste_platform::credentials::SystemCredentialStore;
 use ipaste_platform::instance::DefaultLegacyProcessProbe;
+use ipaste_platform::native_capture::UnsupportedScreenshotPort;
 use ipaste_platform::native_clipboard::NativeClipboardPort;
 use ipaste_platform::native_hotkey::QueuedHotkeyPort;
 use ipaste_platform::native_paste::NativePastePort;
@@ -263,6 +264,7 @@ pub fn preview_safe_ports() -> PlatformPorts {
         paste: Arc::new(NoopPastePort),
         hotkeys: Arc::new(NoopHotkeyPort),
         screen_capture: Arc::new(NoopScreenCapturePort),
+        screenshot: Arc::new(UnsupportedScreenshotPort),
         permissions: Arc::new(StaticPermissionPort::default()),
     }
 }
@@ -288,6 +290,7 @@ pub fn production_ports() -> (PlatformPorts, Arc<QueuedHotkeyPort>) {
         paste,
         hotkeys: Arc::clone(&hotkeys) as Arc<dyn ipaste_platform::ports::HotkeyPort>,
         screen_capture: Arc::new(NoopScreenCapturePort),
+        screenshot: Arc::new(UnsupportedScreenshotPort),
         permissions: Arc::new(NativePermissionPort),
     };
     (ports, hotkeys)

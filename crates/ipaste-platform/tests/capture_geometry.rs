@@ -1,10 +1,11 @@
 //! Phase 3 Task 4 & Task 7：多屏冻结帧选区几何、先冻结后遮罩不变式、100 次取消循环资源归零与权限降级测试。
+//! 原生截图 OCR Task 4：GPUI 逻辑原点与冻结帧坐标匹配、Windows 真实抓屏本地手跑验证。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ipaste_platform::capture::{
-    is_too_small, normalize_selection, to_physical_rect, CaptureError, DisplayFrame,
+    is_too_small, match_frame, normalize_selection, to_physical_rect, CaptureError, DisplayFrame,
     LogicalSelection, PhysicalRect, ScreenshotCapturePort, ScreenshotCoordinator,
     DEFAULT_MAX_SESSION_FRAME_BYTES,
 };
@@ -254,4 +255,86 @@ fn permission_denial_keeps_clipboard_history_usable() {
     assert!(snap2.clipboard_history_usable());
     assert!(!snap2.can_direct_paste());
     assert!(snap2.can_screenshot_ocr());
+}
+
+/// `match_frame` 只关心原点与缩放，像素缓冲用小尺寸占位以保持测试轻量。
+fn frame_at(display_id: &str, origin: (i32, i32), size: (u32, u32), scale: f64) -> DisplayFrame {
+    DisplayFrame {
+        display_id: display_id.to_string(),
+        physical_origin: origin,
+        physical_size: size,
+        scale_factor: scale,
+        immutable_pixels: solid_rgba(4, 4, [7, 8, 9, 255]),
+    }
+}
+
+#[test]
+fn single_display_scale_one() {
+    let frames = vec![frame_at("primary", (0, 0), (1920, 1080), 1.0)];
+    assert_eq!(match_frame(&frames, (0.0, 0.0), 1.0), Some(0));
+}
+
+#[test]
+fn negative_origin_display() {
+    let frames = vec![frame_at("left", (-1920, 0), (1920, 1080), 1.0)];
+    assert_eq!(match_frame(&frames, (-1920.0, 0.0), 1.0), Some(0));
+    // 原点差一整块屏宽，绝不能误命中
+    assert_eq!(match_frame(&frames, (0.0, 0.0), 1.0), None);
+}
+
+#[test]
+fn mixed_dpi_secondary_display() {
+    // 主屏 100%：逻辑原点 (0,0)；副屏 150%：物理原点 (2560, 0)，逻辑原点 2560 / 1.5 ≈ 1706.67
+    let frames = vec![
+        frame_at("primary", (0, 0), (2560, 1440), 1.0),
+        frame_at("secondary", (2560, 0), (2560, 1440), 1.5),
+    ];
+    assert_eq!(match_frame(&frames, (1706.67, 0.0), 1.5), Some(1));
+}
+
+#[test]
+fn unmatched_origin_returns_none() {
+    let frames = vec![frame_at("primary", (100, 100), (1280, 720), 1.0)];
+    // 容差上界：两轴各差 2 物理像素仍视为同一显示器
+    assert_eq!(match_frame(&frames, (102.0, 98.0), 1.0), Some(0));
+    // 任一轴差 3 物理像素即超出容差
+    assert_eq!(match_frame(&frames, (103.0, 100.0), 1.0), None);
+    assert_eq!(match_frame(&frames, (100.0, 97.0), 1.0), None);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore] // 真实抓屏：需要交互式桌面会话，仅本地手跑（不保存图像，只打印尺寸）
+fn freezes_every_display_with_non_empty_frames() {
+    use ipaste_platform::native_capture::XcapScreenshotPort;
+
+    let frames = XcapScreenshotPort
+        .freeze_displays()
+        .expect("真实抓屏应成功");
+    assert!(!frames.is_empty(), "至少应冻结一块显示器");
+
+    for frame in &frames {
+        let (width, height) = frame.physical_size;
+        assert!(
+            width > 0 && height > 0,
+            "显示器 {} 尺寸非法",
+            frame.display_id
+        );
+        assert_eq!(
+            frame.expected_byte_len(),
+            Some(frame.immutable_pixels.len()),
+            "显示器 {} 像素缓冲长度与尺寸不符",
+            frame.display_id
+        );
+        println!(
+            "display_id=\"{}\" physical_origin=({},{}) physical_size={}x{} scale_factor={} bytes={}",
+            frame.display_id,
+            frame.physical_origin.0,
+            frame.physical_origin.1,
+            width,
+            height,
+            frame.scale_factor,
+            frame.immutable_pixels.len()
+        );
+    }
 }

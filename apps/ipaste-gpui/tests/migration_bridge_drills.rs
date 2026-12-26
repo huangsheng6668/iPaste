@@ -20,6 +20,7 @@ use ipaste_core::store::{Store, StorePaths};
 use ipaste_core::util::hash_text;
 use ipaste_gpui::{AppBootstrap, NativeAppConfig};
 use ipaste_platform::instance::{LegacyProcessProbe, MigrationLease, SingleInstanceLock};
+use ipaste_platform::native_capture::UnsupportedScreenshotPort;
 use ipaste_platform::paths::{AppPaths, DataProfile, PRODUCTION_BUNDLE_ID};
 use ipaste_platform::permissions::StaticPermissionPort;
 use ipaste_platform::ports::{
@@ -52,6 +53,7 @@ fn make_ports(creds: Arc<InMemoryCredentialStore>, legacy_running: bool) -> Plat
         paste: Arc::new(NoopPastePort),
         hotkeys: Arc::new(NoopHotkeyPort),
         screen_capture: Arc::new(NoopScreenCapturePort),
+        screenshot: Arc::new(UnsupportedScreenshotPort),
         permissions: Arc::new(StaticPermissionPort::default()),
     }
 }
