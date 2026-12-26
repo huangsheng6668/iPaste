@@ -695,29 +695,24 @@ pub fn open_overlay_window(
     Some(handle)
 }
 
-/// 是否运行在 gpui 测试平台上（没有真实平台窗口，窗口句柄不可用）。
-///
-/// 与 gpui 自己识别测试平台的方式相同：查询执行器的测试分发器。用于避免在测试里
-/// 对没有原生句柄的窗口调用 `window_handle()`——那会直接 panic 而不是返回错误。
-#[cfg(target_os = "windows")]
-fn is_test_platform(cx: &App) -> bool {
-    cx.background_executor().dispatcher.as_test().is_some()
-}
-
 /// Windows：把刚创建的遮罩窗置顶（`HWND_TOPMOST`），其他平台暂不做额外处理。
 ///
-/// 测试平台上没有真实窗口句柄，直接跳过。
+/// gpui 的测试平台窗口没有原生句柄，`HasWindowHandle::window_handle` 在其上是
+/// `unimplemented!()`（会 panic）。用 `catch_unwind` 包住取句柄这一步：测试平台上
+/// panic 被捕获后安全跳过，真实平台上正常执行 `SetWindowPos`。这样生产构建与测试构建
+/// 都能编译，且不依赖只在 `test-support` 特性下存在的 `as_test()`。
 #[cfg(target_os = "windows")]
-fn make_overlay_topmost(window: &gpui::Window, cx: &App) {
+fn make_overlay_topmost(window: &gpui::Window, _cx: &App) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     };
 
-    if is_test_platform(cx) {
-        return;
-    }
-    let Ok(raw) = HasWindowHandle::window_handle(window) else {
+    // 测试平台的 `window_handle()` 会 panic；捕获它并跳过置顶。
+    let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        HasWindowHandle::window_handle(window)
+    }));
+    let Ok(Ok(raw)) = raw else {
         return;
     };
     let RawWindowHandle::Win32(handle) = raw.as_raw() else {
@@ -736,11 +731,9 @@ fn make_overlay_topmost(window: &gpui::Window, cx: &App) {
         )
     };
     if ok == 0 {
-        // 置顶失败不影响选区功能，遮罩仍为普通弹出窗（仅可能被其他窗口遮挡）。
         eprintln!("截图遮罩置顶失败");
     }
 }
 
-/// 非 Windows 平台：遮罩窗不额外置顶。
 #[cfg(not(target_os = "windows"))]
 fn make_overlay_topmost(_window: &gpui::Window, _cx: &App) {}
