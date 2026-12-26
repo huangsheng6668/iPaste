@@ -14,9 +14,11 @@ use std::time::Duration;
 
 use gpui::{App, AsyncApp, Context, Entity, Subscription, Task, WeakEntity, WindowHandle};
 use ipaste_core::error::AppError;
-use ipaste_core::model::{AppSettings, ClipItem, OcrMode};
+use ipaste_core::model::{AppSettings, ClipItem, Language, OcrMode};
 use ipaste_platform::capture::{DisplayFrame, LogicalSelection};
 
+#[cfg(not(target_os = "windows"))]
+use crate::app::open_ocr_result_window;
 use crate::app::{open_overlay_window, open_settings_window_at};
 use crate::image_util::frame_to_render_image;
 use crate::ocr_runtime::{capture_error_reason_of, ScreenshotBegin, ScreenshotCrop};
@@ -190,6 +192,9 @@ pub fn capture_error_message(reason: &str) -> String {
 /// 结果窗交接点：收到已写入历史的图片片段与 PNG 字节后打开结果窗并开始识别。
 pub type OcrResultOpener = Rc<dyn Fn(&mut App, ClipItem, Vec<u8>)>;
 
+/// 错误展示交接点：截图/裁剪失败时打开结果窗并直接显示错误文案。
+pub type OcrErrorOpener = Rc<dyn Fn(&mut App, String)>;
+
 /// 一块显示器在虚拟桌面上的逻辑矩形（逻辑像素）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisplayRect {
@@ -261,6 +266,8 @@ pub struct ScreenshotFlowView {
     hide_main_panel: Rc<dyn Fn(&mut App) -> bool>,
     restore_main_panel: Rc<dyn Fn(&mut App)>,
     open_result: OcrResultOpener,
+    /// 截图/裁剪失败时的错误展示入口；未设置时只记录 `last_error`（测试用）。
+    error_opener: Option<OcrErrorOpener>,
     /// 最近一次给用户显示的错误文案（测试与调试查看；不含任何图像或识别内容）。
     pub last_error: Option<String>,
     /// 主面板是否由本流程隐藏（`HideMainPanel` 的结果，冻结成功前暂存）。
@@ -305,6 +312,7 @@ impl ScreenshotFlowView {
             hide_main_panel,
             restore_main_panel,
             open_result,
+            error_opener: None,
             last_error: None,
             restore_panel: false,
             frames: None,
@@ -316,6 +324,16 @@ impl ScreenshotFlowView {
             deactivate_task: None,
             activated_once: false,
         }
+    }
+
+    /// 设置错误展示入口（生产接线使用；缺模型走设置窗，不经这里）。
+    pub fn set_error_opener(&mut self, opener: OcrErrorOpener) {
+        self.error_opener = Some(opener);
+    }
+
+    /// 更新流程使用的 OCR 模式（设置变更后由接线层在下一次触发前写入）。
+    pub fn set_ocr_mode(&mut self, mode: OcrMode) {
+        self.ocr_mode = mode;
     }
 
     /// 处理一个流程输入：先经状态机得到效果，再按顺序执行。
@@ -408,13 +426,17 @@ impl ScreenshotFlowView {
             }
             // 状态机不拼接文案：空占位由视图层用裁剪阶段记录的原因填充
             FlowEffect::ShowError(text) => {
-                self.last_error = Some(if text.is_empty() {
+                let message = if text.is_empty() {
                     self.crop_error
                         .take()
                         .unwrap_or_else(|| "截图失败，请重试".to_string())
                 } else {
                     text
-                })
+                };
+                self.last_error = Some(message.clone());
+                if let Some(opener) = &self.error_opener {
+                    opener(cx, message);
+                }
             }
         }
     }
@@ -470,9 +492,12 @@ impl ScreenshotFlowView {
 
     /// 冻结失败：孤儿会话（并发冲突）先异步收回，再经状态机恢复主面板（若由本流程隐藏）。
     fn on_freeze_failed(&mut self, err: AppError, cx: &mut Context<Self>) {
-        self.last_error = Some(capture_error_message(
-            capture_error_reason_of(&err).unwrap_or_default(),
-        ));
+        let message = capture_error_message(capture_error_reason_of(&err).unwrap_or_default());
+        self.last_error = Some(message.clone());
+        // 冻结失败的效果序列只有 RestoreMainPanel（没有 ShowError），错误在这里直接展示
+        if let Some(opener) = &self.error_opener {
+            opener(cx, message);
+        }
         let restore_panel = self.restore_panel;
         if capture_error_reason_of(&err) == Some("concurrent_session_active") {
             let commands = self.commands.clone();
@@ -685,6 +710,64 @@ impl ScreenshotFlowView {
 /// 流程进行中时重复触发会被状态机忽略，因此可以安全地连按快捷键。
 pub fn start_screenshot_ocr(cx: &mut App, flow: &Entity<ScreenshotFlowView>) {
     flow.update(cx, |view, cx| view.dispatch(FlowInput::StartRequested, cx));
+}
+
+/// 截图热键入口：按平台把一次 OCR 热键触发路由到对应效果。
+///
+/// Windows 上启动截图流程；其他平台截图捕获尚未实现，打开结果窗并显示不可用提示。
+#[cfg(target_os = "windows")]
+pub fn trigger_screenshot_ocr(
+    cx: &mut App,
+    flow: &Entity<ScreenshotFlowView>,
+    commands: &AppCommands,
+    settings: &AppSettings,
+    before_install_hook: Option<BeforeInstallHook>,
+) {
+    // Windows 平台走完整截图流程；`settings` 仅非 Windows 分支使用
+    let _ = (settings, before_install_hook);
+    // 每次触发前从存储刷新 OCR 模式，让设置里的模式变更在下一次触发即生效，
+    // 无需重建流程实体；读取失败则沿用流程当前模式。
+    let snapshot = commands.snapshot();
+    let flow = flow.clone();
+    cx.spawn(async move |cx| {
+        let mode = snapshot.await.ok().map(|snap| snap.settings.ocr_mode);
+        let _ = cx.update(|cx| {
+            flow.update(cx, |view, _cx| {
+                if let Some(mode) = mode {
+                    view.set_ocr_mode(mode);
+                }
+            });
+            start_screenshot_ocr(cx, &flow);
+        });
+    })
+    .detach();
+}
+
+/// 截图热键入口（非 Windows）：截图捕获尚未落地，打开结果窗提示不可用。
+#[cfg(not(target_os = "windows"))]
+pub fn trigger_screenshot_ocr(
+    cx: &mut App,
+    _flow: &Entity<ScreenshotFlowView>,
+    commands: &AppCommands,
+    settings: &AppSettings,
+    before_install_hook: Option<BeforeInstallHook>,
+) {
+    if let Some(handle) =
+        open_ocr_result_window(cx, commands.clone(), settings.clone(), before_install_hook)
+    {
+        let message = screenshot_unavailable_message(settings);
+        let _ = handle.update(cx, |view, _window, cx| view.show_error(message, cx));
+    }
+}
+
+/// 非 Windows 平台的「截图 OCR 不可用」提示，跟随应用语言。
+pub fn screenshot_unavailable_message(settings: &AppSettings) -> String {
+    let zh = matches!(settings.language, Language::System | Language::ZhCn);
+    if zh {
+        "macOS 截图 OCR 将在后续版本提供".to_string()
+    } else {
+        "Screenshot OCR on macOS will be available in a future release".to_string()
+    }
 }
 
 #[cfg(test)]
@@ -947,5 +1030,25 @@ mod tests {
             "没有屏幕录制权限，请在系统设置中允许后重试"
         );
         assert_eq!(capture_error_message("unknown-token"), "截图失败，请重试");
+    }
+
+    #[test]
+    fn unavailable_message_follows_language() {
+        let mut settings = crate::windows::settings::default_masked_settings();
+        settings.language = Language::ZhCn;
+        assert_eq!(
+            screenshot_unavailable_message(&settings),
+            "macOS 截图 OCR 将在后续版本提供"
+        );
+        settings.language = Language::System;
+        assert_eq!(
+            screenshot_unavailable_message(&settings),
+            "macOS 截图 OCR 将在后续版本提供"
+        );
+        settings.language = Language::En;
+        assert_eq!(
+            screenshot_unavailable_message(&settings),
+            "Screenshot OCR on macOS will be available in a future release"
+        );
     }
 }
