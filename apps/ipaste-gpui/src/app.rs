@@ -699,7 +699,7 @@ pub fn open_overlay_window(
 ///
 /// 与 gpui 自己识别测试平台的方式相同：查询执行器的测试分发器。用于避免在测试里
 /// 对没有原生句柄的窗口调用 `window_handle()`——那会直接 panic 而不是返回错误。
-#[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
+#[cfg(target_os = "windows")]
 fn is_test_platform(cx: &App) -> bool {
     cx.background_executor().dispatcher.as_test().is_some()
 }
@@ -714,14 +714,9 @@ fn make_overlay_topmost(window: &gpui::Window, cx: &App) {
         SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     };
 
-    #[cfg(any(test, feature = "test-support"))]
-    {
-        if is_test_platform(cx) {
-            return;
-        }
+    if is_test_platform(cx) {
+        return;
     }
-    #[cfg(not(any(test, feature = "test-support")))]
-    let _ = cx;
     let Ok(raw) = HasWindowHandle::window_handle(window) else {
         return;
     };
