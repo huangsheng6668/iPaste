@@ -1,0 +1,27 @@
+[package]
+name = "mocr-engine"
+version = "1.14.6"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Standalone Manga-OCR inference process for iPaste"
+
+[features]
+# Only the packaged sidecar links ONNX Runtime. Codec tests also run offline.
+onnx = ["dep:ort", "dep:serde_json"]
+
+[[bin]]
+name = "mocr_engine"
+path = "src/main.rs"
+required-features = ["onnx"]
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "ico"] }
+serde_json = { version = "1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+ort = { version = "=2.0.0-rc.13", optional = true }
+
+# The prebuilt Apple Silicon distribution includes CoreML.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+ort = { version = "=2.0.0-rc.13", features = ["coreml"], optional = true }

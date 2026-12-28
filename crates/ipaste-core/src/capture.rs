@@ -78,24 +78,34 @@ pub fn orchestrate_capture(
         return None;
     }
 
-    match sink.persist(item) {
-        Ok(outcome) => {
-            notifier.on_captured(&outcome);
-            if outcome.inserted && !is_append_session {
-                if let Some(pusher) = pusher {
-                    if let Err(err) = pusher.push_auto(&outcome.clip) {
-                        // 网络/对端推送失败仅上报非致命错误，不破坏本地历史。
-                        notifier.on_error(&err);
-                    }
-                }
-            }
-            Some(outcome)
-        }
+    match persist_and_notify(item, is_append_session, sink, notifier, pusher) {
+        Ok(outcome) => Some(outcome),
         Err(err) => {
             notifier.on_error(&err);
             None
         }
     }
+}
+
+/// Called after platform write suppression. Let the caller retry transient storage
+/// errors without notifying the UI for every attempt. A failed push is non-fatal.
+pub fn persist_and_notify(
+    item: CapturedClipboardItem,
+    is_append_session: bool,
+    sink: &dyn CaptureSink,
+    notifier: &dyn CaptureNotifier,
+    pusher: Option<&dyn PeerPusher>,
+) -> Result<PersistOutcome, AppError> {
+    let outcome = sink.persist(item)?;
+    notifier.on_captured(&outcome);
+    if outcome.inserted && !is_append_session {
+        if let Some(pusher) = pusher {
+            if let Err(err) = pusher.push_auto(&outcome.clip) {
+                notifier.on_error(&err);
+            }
+        }
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]

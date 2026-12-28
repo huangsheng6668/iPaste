@@ -13,15 +13,26 @@ use crate::theme::{mono_font_family, ThemeMode, ThemeTokens, CARD_RADIUS, CONTRO
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeneralAction {
+    LoginItem(Option<bool>),
     SetThemeMode(ThemeMode),
     SetLayout(PanelLayout),
     SetLanguage(Language),
     SetOpenBehavior(PanelOpenBehavior),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginItem {
+    Unavailable,
+    Updating,
+    Enabled(bool),
+    Failed,
+}
+
 pub fn render_general_section(
     settings: &AppSettings,
     theme_mode: ThemeMode,
+    login: LoginItem,
+    feedback: Option<&(bool, String)>,
     strings: PrimaryUiStrings,
     theme: ThemeTokens,
     on_action: impl Fn(GeneralAction, &mut Window, &mut App) + Clone + 'static,
@@ -37,7 +48,7 @@ pub fn render_general_section(
     let on_lang_en = on_action.clone();
     let on_lang_ja = on_action.clone();
     let on_beh_hist = on_action.clone();
-    let on_beh_last = on_action;
+    let on_beh_last = on_action.clone();
 
     div()
         .flex()
@@ -187,10 +198,81 @@ pub fn render_general_section(
                                 );
                             },
                         )),
-                    false,
+                    login != LoginItem::Unavailable,
                     theme,
-                )),
+                ))
+                .when(login != LoginItem::Unavailable, |card| {
+                    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+                    let (label, desc, action) = match login {
+                        LoginItem::Enabled(true) => (
+                            tr("关闭", "Disable"),
+                            tr("已开启，登录后在托盘运行", "Enabled. Starts in the tray."),
+                            Some(Some(false)),
+                        ),
+                        LoginItem::Enabled(false) => (
+                            tr("开启", "Enable"),
+                            tr(
+                                "已关闭，登录后不会自动启动",
+                                "Disabled. Start iPaste manually.",
+                            ),
+                            Some(Some(true)),
+                        ),
+                        LoginItem::Updating => (
+                            tr("请稍候…", "Working…"),
+                            tr("正在核对系统设置", "Checking system settings"),
+                            None,
+                        ),
+                        LoginItem::Failed => (
+                            tr("重试", "Retry"),
+                            tr(
+                                "系统未确认登录启动状态，请重试",
+                                "Could not verify this setting. Try again.",
+                            ),
+                            Some(None),
+                        ),
+                        LoginItem::Unavailable => unreachable!(),
+                    };
+                    let control = div()
+                        .id("login-item")
+                        .debug_selector(|| "settings-autostart".into())
+                        .rounded(px(6.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .border_1()
+                        .text_size(px(12.))
+                        .text_color(theme.accent_strong)
+                        .bg(theme.accent_soft)
+                        .border_color(theme.border_accent)
+                        .when_some(action, |button, requested| {
+                            let click = on_action.clone();
+                            button
+                                .tab_index(1)
+                                .cursor_pointer()
+                                .focus(|s| s.border_color(theme.accent))
+                                .hover(|s| s.bg(theme.accent_soft_2))
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    click(GeneralAction::LoginItem(requested), w, cx);
+                                })
+                                .on_key_down(move |ev, w, cx| {
+                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space" | " ")
+                                    {
+                                        cx.stop_propagation();
+                                        on_action(GeneralAction::LoginItem(requested), w, cx);
+                                    }
+                                })
+                        })
+                        .child(label);
+                    card.child(setting_row(
+                        tr("登录时启动", "Start at login"),
+                        desc,
+                        control,
+                        false,
+                        theme,
+                    ))
+                }),
         )
+        .child(feedback_banner(feedback, theme))
 }
 
 pub(super) fn section_header(title: &str, subtitle: &str, theme: ThemeTokens) -> impl IntoElement {

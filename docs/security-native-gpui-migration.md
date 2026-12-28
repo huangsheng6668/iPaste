@@ -1,5 +1,7 @@
 # iPaste 原生 GPUI 迁移安全、依赖与数据交接审计报告
 
+> 这是退役前的审计快照，表中路径和发布决策对应当时的源码。当前工作区已移除旧桌面工程，保留升级兼容。最新发布策略和未完成的三端验收见[退役记录](gpui-1.0-rollout-and-retirement.md)。
+>
 > 日期：2026-12-20 · 分支：`gpui-migration`（基线对照 `main` @ `4919dc5` / v1.12.1）
 >
 > **Gate 3 状态**：本机（Windows x64）可离线完成的架构、安全、密码学验签、故障恢复、隐私 Canary 审计与通道隔离验证已全部通过；**macOS Intel (`x86_64-apple-darwin`)、macOS Apple Silicon (`aarch64-apple-darwin`) 真机构建/公证、三平台签名安装实测及端到端 A/B/C 性能对比仍为 PENDING**，须在正式切流或移除 Vue/Tauri 前由真机补齐并获显式批准。

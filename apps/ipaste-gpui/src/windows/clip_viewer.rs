@@ -6,15 +6,14 @@ use gpui::{
     div, prelude::*, px, Context, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent,
     MouseButton, Render, RenderImage, Window,
 };
-use ipaste_core::model::{Language, PasteRequest};
+use ipaste_core::model::{Language, OcrEngine, PasteRequest};
 
 use crate::assets::icon;
 use crate::i18n::strings_for;
 use crate::image_util::{
     clamp_pan_offset, compute_stage_image_size, load_image_bgra, resolve_image_file_path,
-    to_render_image, DecodedImage,
+    rotate_viewer_image,
 };
-use crate::ocr_state::{reduce_ocr_ui, OcrUiEffect, OcrUiEvent, OcrUiState};
 use crate::services::AppCommands;
 use crate::theme::{ui_font_family, ThemeMode, CONTROL_RADIUS};
 use crate::viewer_state::{reduce_viewer, ViewerEffect, ViewerEvent, ViewerState};
@@ -23,10 +22,13 @@ use crate::views::viewer::image_stage::{render_image_stage, ImageStageAction, Im
 use crate::views::viewer::ocr_slot::render_ocr_slot;
 use crate::views::viewer::text_editor::render_text_editor;
 use crate::views::viewer::toolbar::{render_viewer_toolbar, ViewerToolbarAction};
+use crate::windows::ocr_result::OcrResultWindow;
+use crate::{TextInputEvent, TextInputWindow};
 
 pub struct ClipViewerWindow {
     pub state: ViewerState,
-    pub ocr_state: OcrUiState,
+    preparing_ocr: bool,
+    ocr_window: Option<gpui::WindowHandle<OcrResultWindow>>,
     pub language: Language,
     pub theme_mode: ThemeMode,
     pub render_image: Option<Arc<RenderImage>>,
@@ -35,8 +37,12 @@ pub struct ClipViewerWindow {
     pub image_error: Option<String>,
     pub pan_offset: (f32, f32),
     commands: Option<AppCommands>,
+    pub editor: gpui::Entity<TextInputWindow>,
+    _editor_subscription: gpui::Subscription,
     focus_handle: FocusHandle,
-    decoded_image: Option<Arc<DecodedImage>>,
+    // One load, rotation or OCR preparation owns the current frame at a time.
+    // Dropping the handle cancels pending work on replacement or close.
+    image_task: Option<gpui::Task<()>>,
     image_render_gen: u64,
     stage_size_px: (f32, f32),
     drag_origin: Option<(f32, f32, f32, f32)>,
@@ -53,11 +59,62 @@ impl ClipViewerWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.on_release(|view, cx| {
+            if let Some(image) = view.render_image.take() {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
+        let editor = cx.new(|cx| {
+            let mut input = TextInputWindow::new_embedded(window, cx);
+            input.set_multiline(true);
+            input.set_min_lines(6);
+            input
+        });
+        let subscription = cx.subscribe_in(
+            &editor,
+            window,
+            |view, _, event: &TextInputEvent, window, cx| match event {
+                TextInputEvent::Changed(text)
+                    if view
+                        .state
+                        .loaded_item
+                        .as_ref()
+                        .is_some_and(|i| i.clip_type != "image") =>
+                {
+                    view.dispatch(ViewerEvent::DraftEdited(text.clone()), cx);
+                }
+                TextInputEvent::EscapePressed if view.request_close(cx) => {
+                    window.remove_window();
+                }
+                _ => {}
+            },
+        );
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            view.upgrade()
+                .is_none_or(|view| view.update(cx, |v, cx| v.request_close(cx)))
+        });
+        if let Some(commands) = &commands {
+            let settings = commands.settings();
+            cx.spawn(async move |this, cx| {
+                if let Ok(settings) = settings.await {
+                    let _ = this.update(cx, |view, cx| {
+                        view.language = settings.language;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
         Self {
+            editor,
+            _editor_subscription: subscription,
             state: ViewerState::default(),
-            ocr_state: OcrUiState::default(),
+            preparing_ocr: false,
+            ocr_window: None,
             language: Language::ZhCn,
             theme_mode: ThemeMode::System,
             render_image: None,
@@ -67,7 +124,7 @@ impl ClipViewerWindow {
             pan_offset: (0.0, 0.0),
             commands,
             focus_handle,
-            decoded_image: None,
+            image_task: None,
             image_render_gen: 0,
             stage_size_px: (800.0, 460.0),
             drag_origin: None,
@@ -75,20 +132,32 @@ impl ClipViewerWindow {
         }
     }
 
+    fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
+        self.dispatch(ViewerEvent::RequestClose, cx)
+            .contains(&ViewerEffect::CloseWindow)
+    }
+
     pub fn dispatch(&mut self, event: ViewerEvent, cx: &mut Context<Self>) -> Vec<ViewerEffect> {
         let is_open = matches!(&event, ViewerEvent::Open(_));
         let loaded_req = match &event {
-            ViewerEvent::ItemLoaded { request_id, .. } => Some(*request_id),
+            ViewerEvent::ItemLoaded { request_id, .. }
+                if self.state.loading && self.state.window_open =>
+            {
+                Some(*request_id)
+            }
             _ => None,
         };
         let is_rotate = matches!(&event, ViewerEvent::RotateClockwise);
+        if is_rotate && (self.image_loading || self.render_image.is_none()) {
+            return Vec::new();
+        }
         let is_reset_zoom = matches!(&event, ViewerEvent::ResetZoom);
         let is_zoom_change = matches!(&event, ViewerEvent::ZoomIn | ViewerEvent::ZoomOut);
 
         let effects = reduce_viewer(&mut self.state, event);
 
-        if is_open {
-            self.reset_image_cache();
+        if is_open || effects.contains(&ViewerEffect::CloseWindow) {
+            self.reset_image_cache(cx);
             self.toast = None;
         }
         if let Some(req_id) = loaded_req {
@@ -102,7 +171,9 @@ impl ClipViewerWindow {
                 if let Some(path) = image_path {
                     self.start_load_image(req_id, path, cx);
                 } else {
-                    self.reset_image_cache();
+                    self.reset_image_cache(cx);
+                    self.editor
+                        .update(cx, |input, cx| input.set_text(&self.state.draft_text, cx));
                 }
             }
         }
@@ -120,10 +191,116 @@ impl ClipViewerWindow {
         effects
     }
 
-    pub fn dispatch_ocr(&mut self, event: OcrUiEvent, cx: &mut Context<Self>) -> Vec<OcrUiEffect> {
-        let effects = reduce_ocr_ui(&mut self.ocr_state, event);
+    fn can_recognize(&self) -> bool {
+        self.state.window_open
+            && !self.state.loading
+            && !self.preparing_ocr
+            && !self.image_loading
+            && self.image_error.is_none()
+            && self.commands.is_some()
+            && self.render_image.is_some()
+            && self
+                .state
+                .loaded_item
+                .as_ref()
+                .is_some_and(|item| item.clip_type == "image")
+    }
+
+    fn recognize_image(&mut self, engine: OcrEngine, cx: &mut Context<Self>) {
+        if !self.can_recognize() || (engine == OcrEngine::Local && !cfg!(windows)) {
+            return;
+        }
+        let (Some(commands), Some(frame), Some(item)) = (
+            self.commands.clone(),
+            self.render_image.clone(),
+            self.state.loaded_item.as_ref(),
+        ) else {
+            return;
+        };
+        self.state.error = None;
+        self.toast = None;
+        if let Some(handle) = self.ocr_window {
+            if handle
+                .update(cx, |view, window, cx| {
+                    if view.state.selected_engine
+                        != crate::windows::ocr_result::engine_id_of(engine)
+                    {
+                        return false;
+                    }
+                    if view.state.error.is_some() && !view.state.recognizing {
+                        view.dispatch(
+                            crate::ocr_state::OcrUiEvent::OpenForImage {
+                                item_id: item.id.clone(),
+                            },
+                            cx,
+                        );
+                    }
+                    window.activate_window();
+                    true
+                })
+                .unwrap_or(false)
+            {
+                cx.notify();
+                return;
+            }
+        }
+        let generation = self.image_render_gen;
+        let item_id = item.id.clone();
+        self.preparing_ocr = true;
+        let settings = commands.viewer_ocr_settings();
+        let prepare = cx.background_executor().spawn(async move {
+            let (settings, language) = settings.await.map_err(|e| e.to_string())?;
+            let zh = matches!(settings.language, Language::ZhCn | Language::System);
+            if engine == OcrEngine::Openai && !settings.cloud_ocr.configured {
+                return Err(if zh {
+                    "请先在设置中配置云端 OCR"
+                } else {
+                    "Configure cloud OCR in Settings first."
+                }
+                .to_string());
+            }
+            let png = crate::image_util::viewer_ocr_png(&frame)?;
+            Ok((settings, language, png, zh))
+        });
+        self.image_task = Some(cx.spawn(async move |this, cx| {
+            let prepared = prepare.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.image_render_gen != generation || !view.state.window_open {
+                    return;
+                }
+                view.preparing_ocr = false;
+                cx.notify();
+                let (mut settings, language, png, zh) = match prepared {
+                    Ok(result) => result,
+                    Err(e) => {
+                        view.state.error = Some(e);
+                        return;
+                    }
+                };
+                // This selection applies only to the requested image, never to global preferences.
+                settings.ocr_engine = engine;
+                let opened = crate::app::open_ocr_result_window(cx, commands, settings, None)
+                    .filter(|handle| {
+                        handle
+                            .update(cx, |result, _, cx| {
+                                result.start_for_viewer(png, item_id, language, cx);
+                            })
+                            .is_ok()
+                    });
+                if opened.is_none() {
+                    view.state.error = Some(
+                        if zh {
+                            "无法打开识别结果"
+                        } else {
+                            "Could not open OCR results."
+                        }
+                        .into(),
+                    );
+                }
+                view.ocr_window = opened;
+            });
+        }));
         cx.notify();
-        effects
     }
 
     pub fn copy_current_item(&mut self, cx: &mut Context<Self>) {
@@ -163,10 +340,13 @@ impl ClipViewerWindow {
     }
 
     fn save_current_draft(&mut self, cx: &mut Context<Self>) {
-        let effects = self.dispatch(ViewerEvent::SaveRequested, cx);
         let Some(cmds) = self.commands.clone() else {
             return;
         };
+        if self.editor.read(cx).is_composing() {
+            return;
+        }
+        let effects = self.dispatch(ViewerEvent::SaveRequested, cx);
         for effect in effects {
             if let ViewerEffect::SaveDraft {
                 item_id,
@@ -193,10 +373,19 @@ impl ClipViewerWindow {
         }
     }
 
-    fn reset_image_cache(&mut self) {
+    fn replace_render_image(&mut self, image: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        if let Some(previous) = std::mem::replace(&mut self.render_image, image) {
+            // 在窗口更新结束后释放，此时当前窗口也已经归还给 App。
+            cx.defer(move |cx| cx.drop_image(previous, None));
+        }
+    }
+
+    fn reset_image_cache(&mut self, cx: &mut Context<Self>) {
         self.image_render_gen = self.image_render_gen.wrapping_add(1);
-        self.decoded_image = None;
-        self.render_image = None;
+        self.preparing_ocr = false;
+        self.ocr_window = None;
+        self.image_task = None;
+        self.replace_render_image(None, cx);
         self.rendered_size = None;
         self.image_loading = false;
         self.image_error = None;
@@ -206,28 +395,26 @@ impl ClipViewerWindow {
 
     fn start_load_image(&mut self, req_id: u64, raw_path: String, cx: &mut Context<Self>) {
         let Some(path) = resolve_image_file_path(&raw_path) else {
-            self.reset_image_cache();
+            self.reset_image_cache(cx);
             self.image_error = Some("缺少图片文件路径".to_string());
             return;
         };
         self.image_render_gen = self.image_render_gen.wrapping_add(1);
         let render_gen = self.image_render_gen;
         let angle = self.state.rotation_degrees;
-        self.decoded_image = None;
-        self.render_image = None;
+        self.image_task = None;
+        self.replace_render_image(None, cx);
         self.rendered_size = None;
         self.image_loading = true;
         self.image_error = None;
         self.pan_offset = (0.0, 0.0);
         self.drag_origin = None;
 
-        let load_task = cx.background_executor().spawn(async move {
-            let decoded = Arc::new(load_image_bgra(&path)?);
-            let (w, h, render_img) = to_render_image(&decoded, angle)?;
-            Ok::<_, String>((decoded, w, h, render_img))
-        });
+        let load_task = cx
+            .background_executor()
+            .spawn(async move { load_image_bgra(&path)?.into_render_image(angle) });
 
-        cx.spawn(async move |this, cx| {
+        self.image_task = Some(cx.spawn(async move |this, cx| {
             let outcome = load_task.await;
             let _ = this.update(cx, |view, cx| {
                 if view.state.active_handoff.as_ref().map(|h| h.request_id) != Some(req_id)
@@ -237,57 +424,58 @@ impl ClipViewerWindow {
                 }
                 view.image_loading = false;
                 match outcome {
-                    Ok((decoded, w, h, render_img)) => {
-                        view.decoded_image = Some(decoded);
+                    Ok((w, h, render_img)) => {
                         view.rendered_size = Some((w, h));
-                        view.render_image = Some(render_img);
+                        view.replace_render_image(Some(render_img), cx);
                         view.image_error = None;
                         view.clamp_pan();
                     }
                     Err(err) => {
-                        view.decoded_image = None;
                         view.rendered_size = None;
-                        view.render_image = None;
+                        view.replace_render_image(None, cx);
                         view.image_error = Some(err);
                     }
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn rebuild_rotated_image(&mut self, cx: &mut Context<Self>) {
-        let Some(decoded) = self.decoded_image.clone() else {
+        let Some(frame) = self.render_image.clone() else {
             return;
         };
         self.image_render_gen = self.image_render_gen.wrapping_add(1);
         let render_gen = self.image_render_gen;
-        let angle = self.state.rotation_degrees;
+        let previous_angle = (self.state.rotation_degrees + 270) % 360;
+        self.preparing_ocr = false;
+        self.ocr_window = None;
+        self.image_loading = true;
         let task = cx
             .background_executor()
-            .spawn(async move { to_render_image(&decoded, angle) });
-        cx.spawn(async move |this, cx| {
+            .spawn(async move { rotate_viewer_image(&frame) });
+        self.image_task = Some(cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
                 if view.image_render_gen != render_gen {
                     return;
                 }
+                view.image_loading = false;
                 match outcome {
                     Ok((w, h, render_img)) => {
                         view.rendered_size = Some((w, h));
-                        view.render_image = Some(render_img);
+                        view.replace_render_image(Some(render_img), cx);
                         view.image_error = None;
                         view.clamp_pan();
                     }
                     Err(err) => {
+                        view.state.rotation_degrees = previous_angle;
                         view.image_error = Some(err);
                     }
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn clamp_pan(&mut self) {
@@ -359,6 +547,15 @@ impl ClipViewerWindow {
             .as_ref()
             .is_some_and(|i| i.clip_type == "image");
 
+        let input = self.editor.read(cx);
+        if input.focus_handle(cx).is_focused(window)
+            && (input.is_composing()
+                || key.eq_ignore_ascii_case("escape")
+                || key.eq_ignore_ascii_case("esc")
+                || (primary && key.eq_ignore_ascii_case("c") && input.has_selection()))
+        {
+            return;
+        }
         if key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc") {
             let effects = self.dispatch(ViewerEvent::RequestClose, cx);
             if effects.contains(&ViewerEffect::CloseWindow) {
@@ -372,7 +569,7 @@ impl ClipViewerWindow {
             cx.stop_propagation();
             return;
         }
-        if primary && !mods.alt && key.eq_ignore_ascii_case("s") && !is_image {
+        if primary && !mods.alt && key.eq_ignore_ascii_case("s") && self.state.can_save() {
             self.save_current_draft(cx);
             cx.stop_propagation();
             return;
@@ -389,6 +586,10 @@ impl ClipViewerWindow {
                 }
                 "0" => {
                     self.dispatch(ViewerEvent::ResetZoom, cx);
+                    cx.stop_propagation();
+                }
+                k if !primary && k.eq_ignore_ascii_case("o") => {
+                    self.recognize_image(OcrEngine::Local, cx);
                     cx.stop_propagation();
                 }
                 k if !primary && k.eq_ignore_ascii_case("r") => {
@@ -425,6 +626,8 @@ impl Render for ClipViewerWindow {
 
         let viewer_entity = cx.entity().downgrade();
         let stage_entity = cx.entity().downgrade();
+        let ocr_entity = cx.entity().downgrade();
+        let drawn_image = self.image_render_gen;
 
         div()
             .size_full()
@@ -581,10 +784,31 @@ impl Render for ClipViewerWindow {
                             });
                         },
                     ))
-                    .child(render_ocr_slot(&self.ocr_state, zh, theme))
+                    .child(render_ocr_slot(
+                        self.can_recognize(),
+                        self.preparing_ocr,
+                        zh,
+                        theme,
+                        move |engine, _, cx| {
+                            let _ = ocr_entity.update(cx, |view, cx| {
+                                if view.image_render_gen == drawn_image {
+                                    view.recognize_image(engine, cx);
+                                }
+                            });
+                        },
+                    ))
                     .into_any_element()
             } else {
-                render_text_editor(&self.state.draft_text, theme).into_any_element()
+                self.editor.update(cx, |editor, _| editor.sync_theme(theme));
+                let editable = self.commands.is_some() && self.state.loaded_item.is_some();
+                let focused = self.editor.read(cx).focus_handle(cx).is_focused(window);
+                render_text_editor(
+                    &self.state.draft_text,
+                    editable.then(|| self.editor.clone()),
+                    focused,
+                    theme,
+                )
+                .into_any_element()
             })
             .child(render_toast(self.toast.as_deref(), theme))
     }

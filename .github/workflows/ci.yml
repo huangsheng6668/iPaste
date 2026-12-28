@@ -31,20 +31,14 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
 
-      - name: Install frontend dependencies
+      - name: Install release and lint tools
         run: npm ci
 
       - name: Lint
         run: npm run lint
 
-      - name: Frontend tests
-        run: npm test
-
       - name: Release channel script tests
         run: npm run test:scripts
-
-      - name: Frontend build + typecheck
-        run: npm run build
 
       # 安装器脚本只能在 Windows 上编译验证：用与发布相同的参数跑一遍 makensis，
       # 只检查语法与宏展开，不需要真实构建产物。
@@ -58,14 +52,14 @@ jobs:
           $makensis = if (Get-Command makensis -ErrorAction SilentlyContinue) { (Get-Command makensis).Source } else { "C:\Program Files (x86)\NSIS\makensis.exe" }
           New-Item -ItemType Directory -Force -Path target/ci-nsis | Out-Null
           Set-Content -Path target/ci-nsis/app.exe -Value "placeholder"
-          & $makensis /INPUTCHARSET UTF8 /NOCD "/DVERSION=0.0.0" "/DGPUI_EXE=target/ci-nsis/app.exe" "/DICON_ICO=src-tauri/icons/icon.ico" "/DOUT_FILE=target/ci-nsis/setup.exe" scripts/nsis/ipaste-gpui.nsi
+          & $makensis /INPUTCHARSET UTF8 /NOCD "/DVERSION=0.0.0" "/DGPUI_EXE=target/ci-nsis/app.exe" "/DICON_ICO=assets/icons/icon.ico" "/DOUT_FILE=target/ci-nsis/setup.exe" scripts/nsis/ipaste-gpui.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
 
       - name: Install Linux system dependencies
         if: matrix.platform == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libclang-dev
+          sudo apt-get install -y libgtk-3-dev libxdo-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb-xkb-dev libfontconfig1-dev libayatana-appindicator3-dev librsvg2-dev libclang-dev
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -88,7 +82,7 @@ jobs:
           workspaces: ". -> target"
 
       # 预取 ort 的 aarch64 coreml 分发（原因见 release.yml 同名步骤注释）：
-      # export_bindings 会链接 mocr_engine 测试二进制，需要 ort 运行时库。
+      # 只有独立的 mocr-engine 链接检查使用 ONNX Runtime。
       - name: Pre-seed ort coreml dist for macOS runners
         if: runner.os == 'macOS' && runner.arch == 'ARM64'
         shell: bash
@@ -120,31 +114,18 @@ jobs:
           fi
           ls -la "$dest"
 
-      - name: Generate TS bindings
-        run: npm run gen:types
-
-      - name: Check generated bindings freshness
-        run: git diff --exit-code -- src/types/generated
-
       - name: Rust format check
         run: npm run fmt:rust:check
 
       - name: Rust clippy (deny warnings)
         run: npm run lint:rust
 
-      - name: Rust check (workspace crates)
-        run: |
-          cargo check --locked -p ipaste-core
-          cargo check --locked -p ipaste-platform
-          cargo check --locked -p ipaste-ocr
-          cargo check --locked -p ipaste-sync
-          cargo check --locked -p ipaste-updater
-
-      - name: Rust check (ipaste Tauri)
-        run: cargo check --locked -p ipaste
-
-      - name: Rust check (ipaste-gpui)
-        run: cargo check --locked -p ipaste-gpui
+      - name: Rust check (workspace)
+        run: cargo check --locked --workspace --all-targets
 
       - name: Rust tests (workspace)
         run: cargo test --locked --workspace
+
+      - name: Link Manga-OCR sidecar with the production ONNX backend
+        if: runner.os == 'Windows' || (runner.os == 'macOS' && runner.arch == 'ARM64')
+        run: cargo build --locked -p mocr-engine --features onnx --bin mocr_engine

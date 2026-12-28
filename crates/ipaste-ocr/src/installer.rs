@@ -1,4 +1,4 @@
-//! OCR 输入边界校验（防路径逃逸/解压炸弹/畸形文件头）与 staging-then-atomic-promote 模型安装器。
+//! OCR 输入边界校验（防路径逃逸/解压炸弹/畸形文件头）与支持暂存、失败回滚的模型安装器。
 
 pub mod manifest;
 pub mod paths;
@@ -140,6 +140,10 @@ pub fn validate_image_source(
 /// 可注入的模型文件获取端口（测试使用本地夹具，生产实现走 HTTPS 流式下载）。
 pub trait ModelArtifactFetcher {
     fn fetch_file(&self, file: &ModelManifestFile) -> Result<Vec<u8>, InstallError>;
+
+    fn check_cancelled(&self) -> Result<(), InstallError> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,82 +166,126 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// staging-then-atomic-promote 模型安装器：
-/// 先在独立 staging 目录完整落盘并校验 size + SHA-256，全部通过后再原子替换正式文件；
-/// 任一步骤失败均只清理 staging，原有已安装模型保持完整可用。
+/// 先校验所有文件，再依次替换；提交期间失败则逆序回滚。
 pub fn install_engine_models(
     install_root: &Path,
     expected_target: &str,
     manifest: &ModelManifest,
     fetcher: &dyn ModelArtifactFetcher,
 ) -> Result<InstalledModel, InstallError> {
+    install_with_cache(install_root, expected_target, manifest, fetcher, None)
+}
+
+/// 清单缓存与权重在同一次提交中更新，避免重装中途失败后出现新旧文件混用。
+fn install_with_cache(
+    install_root: &Path,
+    expected_target: &str,
+    manifest: &ModelManifest,
+    fetcher: &dyn ModelArtifactFetcher,
+    cache: Option<(PathBuf, Vec<u8>)>,
+) -> Result<InstalledModel, InstallError> {
     validate_model_manifest(manifest, expected_target)?;
-    fs::create_dir_all(install_root).map_err(|e| InstallError::Io(e.to_string()))?;
-
-    let staging_dir =
-        install_root.join(format!(".staging-{}-{}", manifest.engine, manifest.version));
-    if staging_dir.exists() {
-        let _ = fs::remove_dir_all(&staging_dir);
-    }
-    fs::create_dir_all(&staging_dir).map_err(|e| InstallError::Io(e.to_string()))?;
-
-    let stage_result: Result<Vec<(PathBuf, PathBuf)>, InstallError> = (|| {
-        let mut staged_pairs = Vec::with_capacity(manifest.files.len());
-        for file in &manifest.files {
-            validate_relative_path(&file.relative_path)?;
-            let data = fetcher.fetch_file(file)?;
-            if data.len() as u64 != file.size {
-                return Err(InstallError::SizeMismatch {
-                    expected: file.size,
-                    actual: data.len() as u64,
-                });
-            }
-            let actual_hash = sha256_hex(&data);
-            if !actual_hash.eq_ignore_ascii_case(&file.sha256) {
-                return Err(InstallError::Sha256Mismatch(file.name.clone()));
-            }
-            let staged_path =
-                ensure_target_within_root(&staging_dir, &staging_dir.join(&file.relative_path))?;
-            if let Some(parent) = staged_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| InstallError::Io(e.to_string()))?;
-            }
-            fs::write(&staged_path, &data).map_err(|e| InstallError::Io(e.to_string()))?;
-
-            let final_path =
-                ensure_target_within_root(install_root, &install_root.join(&file.relative_path))?;
-            staged_pairs.push((staged_path, final_path));
+    fetcher.check_cancelled()?;
+    fs::create_dir_all(install_root).map_err(install_io)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".staging-")
+        .tempdir_in(install_root)
+        .map_err(install_io)?;
+    let mut targets = Vec::with_capacity(manifest.files.len() + 1);
+    let mut stage = |path: PathBuf, data: &[u8]| -> Result<(), InstallError> {
+        let target = ensure_target_within_root(install_root, &path)?;
+        if targets.contains(&target) {
+            return Err(InstallError::UnsafePath(path.display().to_string()));
         }
-        Ok(staged_pairs)
-    })();
-
-    let staged_pairs = match stage_result {
-        Ok(pairs) => pairs,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(err);
-        }
+        fs::write(staging.path().join(targets.len().to_string()), data).map_err(install_io)?;
+        targets.push(target);
+        Ok(())
     };
-
-    let mut installed_files = Vec::with_capacity(staged_pairs.len());
-    for (staged_path, final_path) in staged_pairs {
-        if let Some(parent) = final_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| InstallError::Io(e.to_string()))?;
+    for file in &manifest.files {
+        fetcher.check_cancelled()?;
+        validate_relative_path(&file.relative_path)?;
+        let data = fetcher.fetch_file(file)?;
+        fetcher.check_cancelled()?;
+        if data.len() as u64 != file.size {
+            return Err(InstallError::SizeMismatch {
+                expected: file.size,
+                actual: data.len() as u64,
+            });
         }
-        // Windows 上 rename 覆盖已存在文件前需先移除旧目标（在校验全部通过之后）
-        if final_path.exists() {
-            fs::remove_file(&final_path).map_err(|e| InstallError::Io(e.to_string()))?;
+        if !sha256_hex(&data).eq_ignore_ascii_case(&file.sha256) {
+            return Err(InstallError::Sha256Mismatch(file.name.clone()));
         }
-        fs::rename(&staged_path, &final_path).map_err(|e| InstallError::Io(e.to_string()))?;
-        installed_files.push(final_path);
+        fetcher.check_cancelled()?;
+        stage(install_root.join(&file.relative_path), &data)?;
     }
-    let _ = fs::remove_dir_all(&staging_dir);
-
+    if let Some((path, content)) = cache {
+        stage(path, &content)?;
+    }
+    // 提交开始后必须完成或回滚，不能在替换一半时响应取消。
+    fetcher.check_cancelled()?;
+    publish_staged_files(staging, &targets)?;
+    targets.truncate(manifest.files.len());
+    let installed_files = targets;
     Ok(InstalledModel {
         engine: manifest.engine.clone(),
         version: manifest.version.clone(),
         target: manifest.target.clone(),
         installed_files,
     })
+}
+
+fn install_io(error: std::io::Error) -> InstallError {
+    InstallError::Io(error.to_string())
+}
+
+fn publish_staged_files(
+    staging: tempfile::TempDir,
+    targets: &[PathBuf],
+) -> Result<(), InstallError> {
+    let mut undo = Vec::with_capacity(targets.len());
+    let commit = (|| -> std::io::Result<()> {
+        for (i, target) in targets.iter().enumerate() {
+            let backup = if target.try_exists()? {
+                if !target.is_file() {
+                    return Err(std::io::Error::other("模型文件路径不是普通文件"));
+                }
+                let old = staging.path().join(format!("old-{i}"));
+                fs::rename(target, &old)?;
+                Some(old)
+            } else {
+                None
+            };
+            undo.push((target, backup));
+            fs::rename(staging.path().join(i.to_string()), target)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = commit {
+        let mut rollback_failed = false;
+        for (target, backup) in undo.into_iter().rev() {
+            // rename 可直接替换普通文件；新建项可能尚未落盘。
+            let result = match backup {
+                Some(old) => fs::rename(old, target),
+                None => fs::remove_file(target).or_else(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        Ok(())
+                    } else {
+                        Err(err)
+                    }
+                }),
+            };
+            rollback_failed |= result.is_err();
+        }
+        if rollback_failed {
+            let saved = staging.keep();
+            return Err(InstallError::Io(format!(
+                "{error}，回滚未完成，备份保留在 {}",
+                saved.display()
+            )));
+        }
+        return Err(install_io(error));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -546,7 +594,11 @@ mod tests {
         assert!(matches!(err, InstallError::DownloadFailed(_)));
         // 旧模型文件必须完好无损，staging 目录已清理
         assert_eq!(fs::read(&target_file).unwrap(), old_bytes);
-        assert!(!tmp.path().join(".staging-paddle-2.1.0").exists());
+        assert!(fs::read_dir(tmp.path()).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".staging-")));
     }
 
     #[test]

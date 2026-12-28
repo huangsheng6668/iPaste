@@ -11,7 +11,7 @@ use ipaste_updater::download::{
 use ipaste_updater::manifest::{evaluate_manifest, AvailableUpdate, MAX_MANIFEST_BYTES};
 use ipaste_updater::verify::{verify_staged_artifact, MinisignVerifier, VerifiedArtifact};
 
-/// 与旧 Tauri `src-tauri/tauri.conf.json` 完全一致的发布公钥，确保 v1.13.0 → v1.14.0+ 无缝续签。
+/// 沿用历史稳定通道的发布公钥，确保 v1.13.0 → v1.14.0+ 无缝续签。
 pub const PRODUCTION_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IERENTFGRUE2NUEyRjAxMDQKUldRRUFTOWFwdjVSM1NGTTZOaUl2UlJFQVZBUEx1a3ZGY0JGcThINzc4TnF5RHdvcVh1R256NWQK";
 
 /// 默认 GitHub Releases 最新更新清单地址。

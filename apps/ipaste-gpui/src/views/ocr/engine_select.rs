@@ -96,79 +96,81 @@ pub fn render_engine_select(
         ),
     ];
     let mut tab_index = first_tab_index;
-    div().flex().flex_row().items_center().gap(px(6.)).children(
-        ENGINE_ORDER.into_iter().enumerate().map(|(index, id)| {
-            let label = labels
-                .iter()
-                .find(|(engine, _)| *engine == id)
-                .map(|(_, label)| *label)
-                .unwrap_or("OpenAI");
-            let active = id == selected;
-            let is_enabled = enabled.contains(&id);
-            let on_select = Rc::clone(&on_select);
-            let chip = div()
-                .px(px(8.))
-                .py(px(4.))
-                .rounded(px(CONTROL_RADIUS))
-                .border_1()
-                .bg(if active {
-                    theme.row_selected
+    let row = div().flex().flex_wrap().items_center().gap(px(6.));
+    row.children(ENGINE_ORDER.into_iter().enumerate().map(|(index, id)| {
+        let label = labels
+            .iter()
+            .find(|(engine, _)| *engine == id)
+            .map(|(_, label)| *label)
+            .unwrap_or("OpenAI");
+        let active = id == selected;
+        let is_enabled = enabled.contains(&id);
+        let on_select = Rc::clone(&on_select);
+        let chip = div()
+            .debug_selector(move || format!("ocr-engine-{id:?}"))
+            .flex_none()
+            .whitespace_nowrap()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(CONTROL_RADIUS))
+            .border_1()
+            .bg(if active {
+                theme.row_selected
+            } else {
+                theme.surface
+            })
+            .text_size(px(12.))
+            .text_color(if active {
+                theme.accent_strong
+            } else if is_enabled {
+                theme.text_2
+            } else {
+                theme.text_3
+            })
+            .child(if is_enabled {
+                label.to_string()
+            } else {
+                format!("{label} · {}", engine_not_available_suffix(zh))
+            });
+        if !is_enabled {
+            return div()
+                .border_color(if active {
+                    theme.accent
                 } else {
-                    theme.surface
+                    theme.border_hairline
                 })
-                .text_size(px(12.))
-                .text_color(if active {
-                    theme.accent_strong
-                } else if is_enabled {
-                    theme.text_2
+                .child(chip)
+                .into_any_element();
+        }
+        if focus.get(index).is_none() {
+            // 未提供焦点句柄：保持可选外观，仅不可聚焦
+            return div()
+                .border_color(if active {
+                    theme.accent
                 } else {
-                    theme.text_3
+                    theme.border_hairline
                 })
-                .child(if is_enabled {
-                    label.to_string()
-                } else {
-                    format!("{label} · {}", engine_not_available_suffix(zh))
-                });
-            if !is_enabled {
-                return div()
-                    .border_color(if active {
-                        theme.accent
-                    } else {
-                        theme.border_hairline
-                    })
-                    .child(chip)
-                    .into_any_element();
-            }
-            if focus.get(index).is_none() {
-                // 未提供焦点句柄：保持可选外观，仅不可聚焦
-                return div()
-                    .border_color(if active {
-                        theme.accent
-                    } else {
-                        theme.border_hairline
-                    })
-                    .child(chip.cursor_pointer())
-                    .into_any_element();
-            };
-            let this_tab = tab_index;
-            tab_index += 1;
-            activatable(
-                chip.cursor_pointer().hover(|s| s.bg(theme.surface_hover)),
-                focus[index].clone(),
-                this_tab,
-                focused.as_ref() == Some(&focus[index]),
-                false,
-                active,
-                theme,
-                {
-                    let on_select = Rc::clone(&on_select);
-                    move |window, cx| on_select(id, window, cx)
-                },
-                move |window, cx| on_select(id, window, cx),
-            )
-            .into_any_element()
-        }),
-    )
+                .child(chip.cursor_pointer())
+                .into_any_element();
+        };
+        let this_tab = tab_index;
+        tab_index += 1;
+        activatable(
+            chip.cursor_pointer().hover(|s| s.bg(theme.surface_hover)),
+            focus[index].clone(),
+            this_tab,
+            focused.as_ref() == Some(&focus[index]),
+            false,
+            active,
+            theme,
+            {
+                let on_select = Rc::clone(&on_select);
+                move |window, cx| on_select(id, window, cx)
+            },
+            move |window, cx| on_select(id, window, cx),
+        )
+        .into_any_element()
+    }))
 }
 
 #[cfg(test)]

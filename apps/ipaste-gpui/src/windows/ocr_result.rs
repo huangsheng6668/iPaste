@@ -5,7 +5,7 @@
 //!
 //! - `StartRecognition` → 保存本次识别的取消标志并后台调用 `recognize_ocr_cancellable`；
 //! - `CancelJob` → 置位在途取消标志（关闭窗口、切换引擎/语言、显式取消）；
-//! - `WriteClipboard` → `copy_text`。
+//! - `WriteClipboard` → 在写入前再次检查任务状态与剪贴板序号。
 //!
 //! 关闭路径（「关闭」按钮、Esc、标题栏关闭）都先置位在途取消标志再派发 `CloseWindow`；
 //! reducer 的世代门控保证迟到的结果永远不会写剪贴板。
@@ -45,6 +45,8 @@ pub const OCR_RESULT_DEFAULT_HEIGHT: f32 = 520.;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OcrResultAction {
     Copy,
+    Cancel,
+    Retry,
     Close,
     OpenSettings,
     SelectEngine(OcrEngineId),
@@ -77,9 +79,12 @@ pub struct OcrResultWindow {
     settings: AppSettings,
     before_install_hook: Option<BeforeInstallHook>,
     /// 最近一次开始识别所用的选区 PNG（切换引擎/语言时用它重跑）。
-    png: Option<Vec<u8>>,
+    png: Option<Arc<Vec<u8>>>,
     /// 在途识别的取消标志：识别开始时创建，任何取消或关闭路径都置位。
     in_flight: Option<Arc<AtomicBool>>,
+    // 识别完成后，自动复制仍可能在命令队列中等待。
+    pending_auto_copy: Option<Arc<AtomicBool>>,
+    clipboard_revision: Option<u64>,
     /// 缺模型错误：只由类型化的 `OcrError::ModelNotInstalled` 置位（不从文案推断）。
     pub missing_models: bool,
     /// 根视图与各控件的焦点句柄（Tab 顺序见 `OcrResultFocusHandles`）。
@@ -103,6 +108,13 @@ fn failed_result(generation: u64, engine: OcrEngineId, message: String) -> OcrRe
         engine_id: engine,
         words: Vec::new(),
         error: Some(OcrError::EngineFailed(message)),
+    }
+}
+
+impl Drop for OcrResultWindow {
+    fn drop(&mut self) {
+        // 程序直接移除窗口时不会触发标题栏的关闭回调。
+        self.cancel_in_flight();
     }
 }
 
@@ -162,6 +174,8 @@ impl OcrResultWindow {
             before_install_hook,
             png: None,
             in_flight: None,
+            pending_auto_copy: None,
+            clipboard_revision: None,
             missing_models: false,
             focus,
         }
@@ -173,9 +187,13 @@ impl OcrResultWindow {
     }
 
     fn cancel_in_flight(&mut self) {
-        if let Some(flag) = self.in_flight.take() {
+        for flag in [self.in_flight.take(), self.pending_auto_copy.take()]
+            .into_iter()
+            .flatten()
+        {
             flag.store(true, Ordering::SeqCst);
         }
+        self.clipboard_revision = None;
     }
 
     fn spawn_copy(&self, text: String, cx: &mut Context<Self>) {
@@ -197,6 +215,7 @@ impl OcrResultWindow {
         cx: &mut Context<Self>,
     ) {
         self.cancel_in_flight();
+        self.missing_models = false;
         // 取消标志属于「识别作业」本身：无运行时句柄（测试/预览）时同样创建，
         // 这样所有关闭路径的行为与真实运行时一致。
         let cancel = Arc::new(AtomicBool::new(false));
@@ -204,6 +223,9 @@ impl OcrResultWindow {
         let (Some(commands), Some(png)) = (self.commands.clone(), self.png.clone()) else {
             return;
         };
+        if self.state.auto_copy_on_complete {
+            self.clipboard_revision = commands.clipboard_revision();
+        }
         let task = commands.recognize_ocr_cancellable(
             generation,
             png,
@@ -234,11 +256,47 @@ impl OcrResultWindow {
                 ..
             } => self.start_recognition(generation, engine, language, cx),
             OcrUiEffect::CancelJob { .. } => self.cancel_in_flight(),
-            OcrUiEffect::WriteClipboard(text) => self.spawn_copy(text, cx),
+            OcrUiEffect::WriteClipboard(text) => {
+                if let (Some(commands), Some(cancel)) = (&self.commands, &self.pending_auto_copy) {
+                    let task = commands.copy_ocr_result_if_current(
+                        text,
+                        self.clipboard_revision,
+                        cancel.clone(),
+                    );
+                    let generation = self.state.generation;
+                    cx.spawn(async move |this, cx| {
+                        let written = matches!(task.await, Ok(true));
+                        let _ = this.update(cx, |view, _| {
+                            if view.state.generation == generation {
+                                view.pending_auto_copy = None;
+                                if !written {
+                                    view.state.last_clipboard_write = None;
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
         }
     }
 
     fn apply(&mut self, event: OcrUiEvent, cx: &mut Context<Self>) -> Vec<OcrUiEffect> {
+        if matches!(
+            &event,
+            OcrUiEvent::CloseWindow | OcrUiEvent::CaptureFailed(_)
+        ) {
+            self.png = None;
+        }
+        if matches!(
+            event,
+            OcrUiEvent::CloseWindow
+                | OcrUiEvent::CaptureFailed(_)
+                | OcrUiEvent::EngineUnavailable(_)
+        ) {
+            self.cancel_in_flight();
+            self.missing_models = false;
+        }
         let effects = reduce_ocr_ui(&mut self.state, event);
         for effect in effects.clone() {
             self.run_effect(effect, cx);
@@ -247,33 +305,26 @@ impl OcrResultWindow {
         effects
     }
 
-    /// 该事件是否开启新一轮识别（缺模型提示随之清除）。
-    fn starts_new_recognition(event: &OcrUiEvent) -> bool {
-        matches!(
-            event,
-            OcrUiEvent::OpenForImage { .. }
-                | OcrUiEvent::SelectEngine(_)
-                | OcrUiEvent::SelectLanguage(_)
-        )
-    }
-
     /// 把一个事件交给 reducer 并运行其副作用。
     pub fn dispatch(&mut self, event: OcrUiEvent, cx: &mut Context<Self>) -> Vec<OcrUiEffect> {
-        match &event {
-            // 在错误被格式化成文案之前，按类型记录「缺模型」
-            OcrUiEvent::RecognitionCompleted(result) => {
-                self.missing_models = matches!(result.error, Some(OcrError::ModelNotInstalled));
+        if let OcrUiEvent::RecognitionCompleted(result) = &event {
+            if !self.state.accepts_result(result) {
+                return Vec::new();
             }
-            // 新一轮识别开始：错误随之清除
-            event if Self::starts_new_recognition(event) => self.missing_models = false,
-            _ => {}
+            self.pending_auto_copy = self.in_flight.take().filter(|_| {
+                self.state.auto_copy_on_complete
+                    && result.error.is_none()
+                    && !result.text.is_empty()
+            });
+            self.missing_models = matches!(result.error, Some(OcrError::ModelNotInstalled));
         }
         self.apply(event, cx)
     }
 
-    /// 当前聚焦控件的名称（`engine-Local` / `language-en` / `copy` / `close` / `root` …）。
+    /// 当前聚焦控件的名称，主操作会随识别状态变化。
     pub fn focused_control_id(&self, window: &Window, cx: &App) -> Option<&'static str> {
-        self.focus.focused_id(window.focused(cx).as_ref())
+        self.focus
+            .focused_id(window.focused(cx).as_ref(), &self.state)
     }
 
     /// 让根视图获得键盘焦点（Esc 与 Tab 从这里开始）。开窗后由调用方调用。
@@ -296,20 +347,28 @@ impl OcrResultWindow {
         item_id: String,
         cx: &mut Context<Self>,
     ) {
-        self.png = Some(png);
+        self.state.auto_copy_on_complete = true;
+        self.png = Some(Arc::new(png));
+        self.dispatch(OcrUiEvent::OpenForImage { item_id }, cx);
+    }
+
+    /// Viewer recognition is explicit. Only the Copy button writes its text.
+    pub fn start_for_viewer(
+        &mut self,
+        png: Vec<u8>,
+        item_id: String,
+        language: OcrLanguage,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.auto_copy_on_complete = false;
+        self.state.selected_language = language;
+        self.png = Some(Arc::new(png));
         self.dispatch(OcrUiEvent::OpenForImage { item_id }, cx);
     }
 
     /// 截图流程在抓屏/裁剪失败时调用：取消在途识别并在结果窗内直接显示错误。
     pub fn show_error(&mut self, message: String, cx: &mut Context<Self>) {
-        self.cancel_in_flight();
-        // 截图/裁剪失败永远不是缺模型错误
-        self.missing_models = false;
-        // 世代前移：此前在途任务即使忽略取消标志，其结果也会被门控丢弃
-        self.state.generation = self.state.generation.saturating_add(1);
-        self.state.recognizing = false;
-        self.state.error = Some(message);
-        cx.notify();
+        self.apply(OcrUiEvent::CaptureFailed(message), cx);
     }
 
     /// 所有关闭路径的共同前置：置位在途取消标志并让 reducer 记下窗口已关闭。
@@ -325,6 +384,12 @@ impl OcrResultWindow {
         cx: &mut Context<Self>,
     ) {
         match action {
+            OcrResultAction::Cancel => {
+                self.dispatch(OcrUiEvent::CancelRecognition, cx);
+            }
+            OcrResultAction::Retry => {
+                self.dispatch(OcrUiEvent::RetryRecognition, cx);
+            }
             OcrResultAction::Copy => {
                 let text = self.state.text.clone();
                 if !text.is_empty() {
@@ -346,26 +411,14 @@ impl OcrResultWindow {
                 );
             }
             OcrResultAction::SelectEngine(engine) => {
-                // 未接线引擎不进入 reducer：不发起识别，只提示
                 if let Some(message) = unwired_engine_error(engine, self.is_zh()) {
-                    // 与显式取消相同：置位取消标志并前移世代，在途任务迟到的结果
-                    // 会被 reducer 的世代门控丢弃，不会覆盖提示或写入剪贴板。
-                    self.cancel_in_flight();
-                    self.missing_models = false;
-                    self.state.recognizing = false;
-                    self.state.generation = self.state.generation.saturating_add(1);
-                    self.state.error = Some(message);
-                    cx.notify();
-                    return;
+                    self.dispatch(OcrUiEvent::EngineUnavailable(message), cx);
+                } else {
+                    self.dispatch(OcrUiEvent::SelectEngine(engine), cx);
                 }
-                // UI 路径与 `dispatch` 一致：选择已接线引擎即开始新一轮识别，
-                // 因此先清除缺模型标记
-                self.missing_models = false;
-                self.apply(OcrUiEvent::SelectEngine(engine), cx);
             }
             OcrResultAction::SelectLanguage(language) => {
-                self.missing_models = false;
-                self.apply(OcrUiEvent::SelectLanguage(language), cx);
+                self.dispatch(OcrUiEvent::SelectLanguage(language), cx);
             }
         }
     }
@@ -414,17 +467,22 @@ fn render_title_row(
                 .text_color(theme.text_1)
                 .child(strings.title),
         )
-        .child(div().flex_1().child(render_engine_select(
-            state.selected_engine,
-            state.cloud_configured,
-            theme,
-            enabled,
-            zh,
-            &focus.engine,
-            focused.clone(),
-            first_tab_index,
-            on_engine,
-        )))
+        .child(
+            div()
+                .flex_grow()
+                .min_w(px(230.))
+                .child(render_engine_select(
+                    state.selected_engine,
+                    state.cloud_configured,
+                    theme,
+                    enabled,
+                    zh,
+                    &focus.engine,
+                    focused.clone(),
+                    first_tab_index,
+                    on_engine,
+                )),
+        )
         .child(render_language_select_with(
             state.selected_language,
             theme,
@@ -449,6 +507,8 @@ impl Render for OcrResultWindow {
 
         let on_panel = Rc::new(cx.processor(|view: &mut Self, action, window, cx| {
             let action = match action {
+                OcrResultPanelAction::Cancel => OcrResultAction::Cancel,
+                OcrResultPanelAction::Retry => OcrResultAction::Retry,
                 OcrResultPanelAction::Copy => OcrResultAction::Copy,
                 OcrResultPanelAction::Close => OcrResultAction::Close,
                 OcrResultPanelAction::OpenSettings => OcrResultAction::OpenSettings,
@@ -525,25 +585,103 @@ impl Render for OcrResultWindow {
 mod tests {
     use super::*;
 
-    #[test]
-    fn ui_engine_and_language_changes_clear_missing_models() {
-        // UI 路径与 `dispatch` 使用同一判定：选择引擎/语言即开始新一轮识别。
-        let events = [
-            OcrUiEvent::SelectEngine(OcrEngineId::Local),
-            OcrUiEvent::SelectLanguage(OcrLanguage::En),
-            OcrUiEvent::OpenForImage {
-                item_id: "shot".into(),
-            },
-        ];
-        for event in events {
-            assert!(
-                OcrResultWindow::starts_new_recognition(&event),
-                "事件应开启新一轮识别：{event:?}"
-            );
-        }
-        assert!(!OcrResultWindow::starts_new_recognition(
-            &OcrUiEvent::CloseWindow
-        ));
+    #[gpui::test]
+    fn capture_failure_cannot_restart_ocr_on_the_previous_image(cx: &mut gpui::TestAppContext) {
+        let (result, win) = cx.add_window_view(OcrResultWindow::new);
+        win.update(|_, cx| {
+            result.update(cx, |view, cx| {
+                view.start_for_screenshot(vec![1; 1024 * 1024], cx);
+                let old = Arc::downgrade(view.png.as_ref().unwrap());
+                let pending = view.in_flight_cancel().unwrap();
+                let generation = view.state.generation;
+                view.show_error("capture failed".into(), cx);
+                assert!(pending.load(Ordering::SeqCst));
+                assert!(
+                    view.dispatch(OcrUiEvent::SelectLanguage(OcrLanguage::Ja), cx)
+                        .is_empty(),
+                    "language switch tried to recognize the previous capture"
+                );
+                assert!(old.upgrade().is_none());
+                assert!(view.state.item_id.is_none());
+                assert!(!view.state.recognizing);
+                assert_eq!(view.state.error.as_deref(), Some("capture failed"));
+                assert!(view
+                    .dispatch(
+                        OcrUiEvent::RecognitionCompleted(failed_result(
+                            generation,
+                            OcrEngineId::Local,
+                            "late".into()
+                        )),
+                        cx
+                    )
+                    .is_empty());
+                assert_eq!(view.state.error.as_deref(), Some("capture failed"));
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn close_drops_the_png_and_results_even_when_the_view_is_still_held(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (result, win) = cx.add_window_view(OcrResultWindow::new);
+        win.update(|_, cx| {
+            result.update(cx, |view, cx| {
+                view.start_for_screenshot(vec![1; 1024 * 1024], cx);
+                let old = Arc::downgrade(view.png.as_ref().unwrap());
+                let mut complete =
+                    failed_result(view.state.generation, OcrEngineId::Local, "unused".into());
+                complete.error = None;
+                complete.text = "内容".repeat(1000);
+                view.dispatch(OcrUiEvent::RecognitionCompleted(complete), cx);
+                assert!(!view.state.text.is_empty());
+                let pending = view.pending_auto_copy.clone().unwrap();
+                assert!(!pending.load(Ordering::Acquire));
+                view.dispatch(OcrUiEvent::SetSelection(Some((0, 1))), cx);
+                view.dispatch(OcrUiEvent::CloseWindow, cx);
+                assert!(
+                    old.upgrade().is_none(),
+                    "closed window still owns the screenshot"
+                );
+                assert!(pending.load(Ordering::Acquire));
+                assert!(view.state.text.is_empty() && view.state.words.is_empty());
+                assert!(view.state.selection_range.is_none());
+                assert!(view.state.last_clipboard_write.is_none());
+                assert!(view.state.item_id.is_none());
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn only_a_new_job_clears_missing_models(cx: &mut gpui::TestAppContext) {
+        let (result, win) = cx.add_window_view(OcrResultWindow::new);
+        win.update(|window, cx| {
+            result.update(cx, |view, cx| {
+                view.start_for_screenshot(vec![1], cx);
+                let generation = view.state.generation;
+                let mut complete = failed_result(generation, OcrEngineId::Openai, String::new());
+                complete.error = Some(OcrError::ModelNotInstalled);
+                view.dispatch(OcrUiEvent::RecognitionCompleted(complete.clone()), cx);
+                assert!(view.in_flight.is_some() && !view.missing_models);
+                complete.engine_id = OcrEngineId::Local;
+                view.dispatch(OcrUiEvent::RecognitionCompleted(complete), cx);
+                view.handle_action(
+                    OcrResultAction::SelectEngine(OcrEngineId::Local),
+                    window,
+                    cx,
+                );
+                view.handle_action(
+                    OcrResultAction::SelectLanguage(OcrLanguage::Auto),
+                    window,
+                    cx,
+                );
+                assert!(view.missing_models);
+                assert_eq!(view.state.generation, generation);
+                view.handle_action(OcrResultAction::SelectLanguage(OcrLanguage::En), window, cx);
+                assert!(!view.missing_models && view.state.recognizing);
+                assert_eq!(view.state.generation, generation + 1);
+            })
+        });
     }
 
     #[test]
@@ -551,11 +689,9 @@ mod tests {
         // 本地引擎与 OpenAI 兼容引擎均已接线：交给 reducer 正常识别
         assert_eq!(unwired_engine_error(OcrEngineId::Local, true), None);
         assert_eq!(unwired_engine_error(OcrEngineId::Openai, false), None);
-        for engine in [OcrEngineId::Manga] {
-            let zh = unwired_engine_error(engine, true).expect("应提示未接入");
-            assert!(zh.contains("暂未接入"), "{zh}");
-            let en = unwired_engine_error(engine, false).expect("应提示未接入");
-            assert!(en.contains("not available"), "{en}");
-        }
+        let zh = unwired_engine_error(OcrEngineId::Manga, true).expect("应提示未接入");
+        assert!(zh.contains("暂未接入"), "{zh}");
+        let en = unwired_engine_error(OcrEngineId::Manga, false).expect("应提示未接入");
+        assert!(en.contains("not available"), "{en}");
     }
 }

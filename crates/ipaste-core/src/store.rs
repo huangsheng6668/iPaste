@@ -9,6 +9,7 @@
 //! - `import_theme_preference_once` / `import_ocr_language_once` 仅在缺失时校验并写入一次。
 
 pub mod backup;
+pub mod categories;
 pub mod devices;
 
 pub use devices::ReceivedItem;
@@ -52,7 +53,7 @@ impl StorePaths {
     }
 }
 
-/// SQLITE_FCNTL_PERSIST_WAL（同旧 `src-tauri/src/store.rs`）。
+/// SQLITE_FCNTL_PERSIST_WAL。
 const SQLITE_FCNTL_PERSIST_WAL: std::os::raw::c_int = 10;
 
 extern "C" {
@@ -133,7 +134,123 @@ fn open_wal_connection(db_path: &Path) -> Result<Connection, AppError> {
 pub struct Store {
     paths: StorePaths,
     credentials: Arc<dyn CredentialStore>,
-    anchor: Arc<Mutex<Option<Connection>>>,
+    // Keep the WAL alive for the store lifetime and reuse its page cache on
+    // panel startup. Other operations open independent connections.
+    anchor: Arc<Mutex<Connection>>,
+}
+
+/// Only the fields needed to paint a panel. No cloud or OCR configuration
+/// (and therefore no credential-store access) is needed on this path.
+pub struct PanelSnapshot {
+    pub page: ClipPage,
+    pub categories: Vec<Category>,
+    pub language: Language,
+    pub panel_layout: PanelLayout,
+    pub panel_open_behavior: PanelOpenBehavior,
+}
+
+struct PanelPreferences {
+    retention_days: i64,
+    language: Language,
+    panel_layout: PanelLayout,
+    panel_open_behavior: PanelOpenBehavior,
+}
+
+/// A dedicated connection for a panel read. The progress callback is local
+/// to this reader and cannot interrupt captures, settings or other windows.
+pub struct PanelRead<'a> {
+    store: &'a Store,
+    conn: Connection,
+}
+
+impl PanelRead<'_> {
+    pub fn cancel_when(&self, obsolete: impl FnMut() -> bool + Send + 'static) {
+        self.conn.progress_handler(2048, Some(obsolete));
+    }
+
+    pub fn list_clips_page(
+        &self,
+        offset: usize,
+        limit: usize,
+        search: &str,
+        type_filter: &str,
+    ) -> Result<ClipPage, AppError> {
+        self.store
+            .list_clips_page_with_conn(&self.conn, offset, limit, search, type_filter)
+    }
+
+    pub fn search_with_fallback(
+        &self,
+        offset: usize,
+        limit: usize,
+        search: &str,
+        type_filter: &str,
+    ) -> Result<SearchResult, AppError> {
+        self.read_history_window(offset, search, type_filter, true, |_| limit.clamp(1, 100))
+    }
+
+    /// Re-read exactly the loaded history prefix in one SQLite snapshot. Normal
+    /// paging remains capped at 100 rows, independent of the size of this prefix.
+    pub fn refresh_history(
+        &self,
+        loaded: usize,
+        previous_total: usize,
+        search: &str,
+        type_filter: &str,
+    ) -> Result<SearchResult, AppError> {
+        self.read_history_window(0, search, type_filter, !search.trim().is_empty(), |total| {
+            // A batch can move the last visible item down. Allow one extra page at most,
+            // so a broadening search cannot materialize the whole database in a single read.
+            let added = if previous_total == 0 {
+                0
+            } else {
+                total.saturating_sub(previous_total).min(100)
+            };
+            loaded.saturating_add(added).min(total).max(1)
+        })
+    }
+
+    fn read_history_window(
+        &self,
+        offset: usize,
+        search: &str,
+        type_filter: &str,
+        fallback: bool,
+        window_size: impl Fn(usize) -> usize,
+    ) -> Result<SearchResult, AppError> {
+        let conn = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| AppError::store(e.to_string()))?;
+        let page =
+            self.store
+                .history_page_with_conn(&conn, offset, search, type_filter, window_size)?;
+        if page.total_count > 0 || !fallback {
+            Ok(SearchResult::History { page })
+        } else {
+            let groups =
+                self.store
+                    .search_all_category_items_with_conn(&conn, search, type_filter)?;
+            Ok(SearchResult::CategoryHits { groups })
+        }
+    }
+
+    pub fn list_category_items(&self, category_id: &str) -> Result<Vec<CategoryItem>, AppError> {
+        let mut stmt = self.conn
+            .prepare(
+                "SELECT id, category_id, clip_snapshot_id, clip_type, content_hash, display_name,
+                        preview_text, text, sort_order, created_at, updated_at, sync_state, is_pinned
+                 FROM category_items
+                 WHERE category_id = ?1
+                 ORDER BY is_pinned DESC, sort_order ASC, updated_at DESC",
+            )
+            .map_err(|e| AppError::store(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![category_id], map_category_item)
+            .map_err(|e| AppError::store(e.to_string()))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| AppError::store(e.to_string()))
+    }
 }
 
 impl Store {
@@ -178,7 +295,7 @@ impl Store {
         let store = Self {
             paths,
             credentials,
-            anchor: Arc::new(Mutex::new(Some(anchor))),
+            anchor: Arc::new(Mutex::new(anchor)),
         };
         let conn = store.connect()?;
         store.migrate(&conn)?;
@@ -190,15 +307,7 @@ impl Store {
     }
 
     pub fn connect(&self) -> Result<Connection, AppError> {
-        let conn = open_connection(&self.paths.db_path)?;
-        let mut anchor = self
-            .anchor
-            .lock()
-            .map_err(|e| AppError::store(e.to_string()))?;
-        if anchor.is_none() {
-            *anchor = Some(open_wal_connection(&self.paths.db_path)?);
-        }
-        Ok(conn)
+        open_connection(&self.paths.db_path)
     }
 
     fn migrate(&self, conn: &Connection) -> Result<(), AppError> {
@@ -220,6 +329,8 @@ impl Store {
             DROP INDEX IF EXISTS idx_clips_last_captured_at;
             CREATE INDEX IF NOT EXISTS idx_clips_last_captured_at_dt
                 ON clips(datetime(last_captured_at) DESC);
+            CREATE INDEX IF NOT EXISTS idx_clips_type
+                ON clips(clip_type);
 
             CREATE TABLE IF NOT EXISTS categories (
                 id TEXT PRIMARY KEY,
@@ -280,6 +391,12 @@ impl Store {
 
         add_column_if_missing(conn, "clips", "display_name", "TEXT")?;
         add_column_if_missing(conn, "clips", "is_pinned", "INTEGER NOT NULL DEFAULT 0")?;
+        // Old databases may not have is_pinned until the migration above.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_clips_pinned_history
+             ON clips(is_pinned DESC, last_captured_at DESC, id DESC);",
+        )
+        .map_err(|e| AppError::store(e.to_string()))?;
         add_column_if_missing(conn, "category_items", "display_name", "TEXT")?;
         add_column_if_missing(
             conn,
@@ -347,6 +464,36 @@ impl Store {
         self.cloud_ocr_settings_unmasked_private(&conn)
     }
 
+    fn panel_preferences(&self, conn: &Connection) -> Result<PanelPreferences, AppError> {
+        let retention_days = self
+            .setting_value_with_conn(conn, "retention_days")?
+            .and_then(|v| v.parse::<i64>().ok())
+            .and_then(|d| clean_retention_days(d).ok())
+            .unwrap_or(DEFAULT_RETENTION_DAYS);
+
+        let panel_open_behavior = self
+            .setting_value_with_conn(conn, "panel_open_behavior")?
+            .and_then(|v| PanelOpenBehavior::from_db_str(&v))
+            .unwrap_or_else(PanelOpenBehavior::default_value);
+
+        let panel_layout = self
+            .setting_value_with_conn(conn, "panel_layout")?
+            .and_then(|v| PanelLayout::from_db_str(&v))
+            .unwrap_or_else(PanelLayout::default_value);
+
+        let language = self
+            .setting_value_with_conn(conn, "language")?
+            .and_then(|v| Language::from_db_str(&v))
+            .unwrap_or_else(Language::default_value);
+
+        Ok(PanelPreferences {
+            retention_days,
+            language,
+            panel_layout,
+            panel_open_behavior,
+        })
+    }
+
     fn settings_masked_with_conn(&self, conn: &Connection) -> Result<AppSettings, AppError> {
         let mut settings = self.settings_unmasked_private(conn)?;
         mask_app_settings_secrets(&mut settings);
@@ -369,27 +516,18 @@ impl Store {
             stored_ocr
         };
 
-        let retention_days = self
-            .setting_value_with_conn(conn, "retention_days")?
-            .and_then(|v| v.parse::<i64>().ok())
-            .and_then(|d| clean_retention_days(d).ok())
-            .unwrap_or(DEFAULT_RETENTION_DAYS);
+        let PanelPreferences {
+            retention_days,
+            language,
+            panel_layout,
+            panel_open_behavior,
+        } = self.panel_preferences(conn)?;
 
         let append_copy_timeout_minutes = self
             .setting_value_with_conn(conn, "append_copy_timeout_minutes")?
             .and_then(|v| v.parse::<i64>().ok())
             .and_then(|m| clean_append_copy_timeout_minutes(m).ok())
             .unwrap_or(DEFAULT_APPEND_COPY_TIMEOUT_MINUTES);
-
-        let panel_open_behavior = self
-            .setting_value_with_conn(conn, "panel_open_behavior")?
-            .and_then(|v| PanelOpenBehavior::from_db_str(&v))
-            .unwrap_or_else(PanelOpenBehavior::default_value);
-
-        let panel_layout = self
-            .setting_value_with_conn(conn, "panel_layout")?
-            .and_then(|v| PanelLayout::from_db_str(&v))
-            .unwrap_or_else(PanelLayout::default_value);
 
         let ocr_mode = self
             .setting_value_with_conn(conn, "ocr_mode")?
@@ -400,11 +538,6 @@ impl Store {
             .setting_value_with_conn(conn, "ocr_engine")?
             .and_then(|v| OcrEngine::from_db_str(&v))
             .unwrap_or_else(OcrEngine::default_value);
-
-        let language = self
-            .setting_value_with_conn(conn, "language")?
-            .and_then(|v| Language::from_db_str(&v))
-            .unwrap_or_else(Language::default_value);
 
         let cloud = self.cloud_settings_unmasked_private(conn)?;
         let cloud_ocr = self.cloud_ocr_settings_unmasked_private(conn)?;
@@ -586,16 +719,23 @@ impl Store {
 
     pub fn update_shortcut(&self, shortcut: String) -> Result<AppSettings, AppError> {
         let cleaned = clean_shortcut_portable(shortcut).map_err(AppError::invalid_input)?;
-        let conn = self.connect()?;
-        self.upsert_setting_with_conn(&conn, "shortcut", &cleaned)?;
-        self.settings_masked_with_conn(&conn)
+        self.persist_shortcut("shortcut", &cleaned)
     }
 
     pub fn update_ocr_shortcut(&self, shortcut: String) -> Result<AppSettings, AppError> {
         let cleaned = clean_shortcut_portable(shortcut).map_err(AppError::invalid_input)?;
-        let conn = self.connect()?;
-        self.upsert_setting_with_conn(&conn, "ocr_shortcut", &cleaned)?;
-        self.settings_masked_with_conn(&conn)
+        self.persist_shortcut("ocr_shortcut", &cleaned)
+    }
+
+    fn persist_shortcut(&self, key: &str, shortcut: &str) -> Result<AppSettings, AppError> {
+        let mut conn = self.connect()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::store(e.to_string()))?;
+        self.upsert_setting_with_conn(&tx, key, shortcut)?;
+        let settings = self.settings_masked_with_conn(&tx)?;
+        tx.commit().map_err(|e| AppError::store(e.to_string()))?;
+        Ok(settings)
     }
 
     pub fn update_ocr_language_preference(&self, raw_lang: &str) -> Result<String, AppError> {
@@ -693,11 +833,10 @@ impl Store {
     ) -> Result<AppSettings, AppError> {
         let base_url = clean_openai_base_url(profile.base_url).map_err(AppError::invalid_input)?;
         let model = clean_openai_model(profile.model).map_err(AppError::invalid_input)?;
-        let raw_api_key = profile.api_key.trim().to_string();
         let requested_id = profile.id.trim().to_string();
 
         let conn = self.connect()?;
-        let mut current = self.cloud_ocr_settings_unmasked_private(&conn)?;
+        let current = self.cloud_ocr_settings_unmasked_private(&conn)?;
         let mut profiles = current.openai_profiles;
         let mut active_id = current.active_openai_profile_id;
 
@@ -713,20 +852,21 @@ impl Store {
         let slot = CredentialSlot::OpenAiOcrProfileKey {
             profile_id: profile_id.clone(),
         };
-        let resolved_key = match resolve_secret_input(&raw_api_key) {
+        // 保留已有密钥时不回写凭据库，读取失败不能变成一条删除命令。
+        let has_api_key = match resolve_secret_input(&profile.api_key) {
             ResolvedSecret::KeepExisting => {
-                if requested_id.is_empty() {
-                    String::new()
-                } else {
-                    self.credentials
-                        .read_api_key(&slot)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default()
-                }
+                profiles.iter().any(|p| p.id == profile_id && p.has_api_key)
             }
-            ResolvedSecret::Clear => String::new(),
-            ResolvedSecret::Replace(val) => val.to_string(),
+            ResolvedSecret::Clear => {
+                if !requested_id.is_empty() {
+                    self.credentials.delete_credential(&slot)?;
+                }
+                false
+            }
+            ResolvedSecret::Replace(value) => {
+                self.credentials.write_api_key(&slot, value)?;
+                true
+            }
         };
 
         let name_trimmed = profile.name.trim();
@@ -739,7 +879,7 @@ impl Store {
             },
             base_url,
             model,
-            has_api_key: !resolved_key.is_empty(),
+            has_api_key,
             api_key: String::new(),
         };
 
@@ -752,16 +892,8 @@ impl Store {
             active_id = profile_id.clone();
         }
 
-        if resolved_key.is_empty() {
-            self.credentials.delete_credential(&slot)?;
-        } else {
-            self.credentials.write_api_key(&slot, &resolved_key)?;
-        }
-
         self.save_openai_ocr_prompts_with_conn(&conn, prompts)?;
         self.write_openai_ocr_profiles_with_conn(&conn, &profiles, &active_id)?;
-        current.openai_profiles = profiles;
-        let _ = current;
         self.settings_masked_with_conn(&conn)
     }
 
@@ -879,12 +1011,42 @@ impl Store {
     // 剪贴板历史、搜索（历史优先 + 分类回退）、分类与快照
     // ------------------------------------------------------------------------
 
+    pub fn panel_snapshot(&self) -> Result<PanelSnapshot, AppError> {
+        // The mutex is exclusive to opening panels. Each call starts a fresh
+        // read transaction, so reuse never caches results or pins a WAL snapshot.
+        let conn = self
+            .anchor
+            .lock()
+            .map_err(|e| AppError::store(e.to_string()))?;
+        let prefs = self.panel_preferences(&conn)?;
+        let (page, categories) = self.initial_content(&conn, prefs.retention_days)?;
+        Ok(PanelSnapshot {
+            page,
+            categories,
+            language: prefs.language,
+            panel_layout: prefs.panel_layout,
+            panel_open_behavior: prefs.panel_open_behavior,
+        })
+    }
+
+    fn initial_content(
+        &self,
+        conn: &Connection,
+        retention_days: i64,
+    ) -> Result<(ClipPage, Vec<Category>), AppError> {
+        self.prune_expired_with_conn(conn, retention_days)?;
+        let read = conn
+            .unchecked_transaction()
+            .map_err(|e| AppError::store(e.to_string()))?;
+        let page = self.history_page_with_conn(&read, 0, "", "all", |_| CLIP_PAGE_SIZE)?;
+        let categories = self.list_categories_with_conn(&read)?;
+        Ok((page, categories))
+    }
+
     pub fn snapshot(&self) -> Result<CoreSnapshot, AppError> {
         let conn = self.connect()?;
         let settings = self.settings_masked_with_conn(&conn)?;
-        self.prune_expired_with_conn(&conn, settings.retention_days)?;
-        let page = self.list_clips_page_with_conn(&conn, 0, CLIP_PAGE_SIZE, "", "all")?;
-        let categories = self.list_categories_with_conn(&conn)?;
+        let (page, categories) = self.initial_content(&conn, settings.retention_days)?;
         let theme_preference = self.setting_value_with_conn(&conn, "theme_preference")?;
         let ocr_language_preference =
             self.setting_value_with_conn(&conn, "ocr_language_preference")?;
@@ -902,7 +1064,7 @@ impl Store {
         item: CapturedClipboardItem,
     ) -> Result<(ClipItem, usize, bool), AppError> {
         let conn = self.connect()?;
-        let captured_at = now();
+        let captured_at = clip_timestamp();
 
         let existing: Option<String> = conn
             .query_row(
@@ -969,6 +1131,43 @@ impl Store {
         Ok((clip, total, true))
     }
 
+    /// Keep append sessions distinct from normal content-hash deduplication. A session
+    /// can update only its own previous revision, never a snapshot or a later user edit.
+    pub fn append_text(
+        &self,
+        session: &str,
+        previous: Option<(&str, &str)>,
+        text: String,
+    ) -> Result<(ClipItem, usize, bool), AppError> {
+        let session_hash = |s: &str| hash_text(&format!("ipaste-append-copy:{session}:{s}"));
+        let content_hash = session_hash(&text);
+        let preview_text = preview(&text);
+        if let Some((id, before)) = previous {
+            let conn = self.connect()?;
+            let n = conn.execute(
+                "UPDATE clips SET text=?1, content_hash=?2, preview_text=?3, last_captured_at=?4
+                 WHERE id=?5 AND content_hash=?6 AND clip_type='text'",
+                params![text, content_hash, preview_text, clip_timestamp(), id, session_hash(before)],
+            ).map_err(|e| AppError::store(e.to_string()))?;
+            if n == 0 {
+                return Err(AppError::not_found("追加条目已删除或修改"));
+            }
+            return Ok((
+                self.get_clip_with_conn(&conn, id)?,
+                self.clip_total_count_with_conn(&conn)?,
+                false,
+            ));
+        }
+        self.insert_captured_item(CapturedClipboardItem {
+            clip_type: "text".into(),
+            content_hash,
+            text,
+            preview_text,
+            image_bytes: None,
+            display_name: Some("追加复制".into()),
+        })
+    }
+
     pub fn save_image_bytes(&self, content_hash: &str, bytes: &[u8]) -> Result<String, AppError> {
         fs::create_dir_all(&self.paths.image_dir)
             .map_err(|e| AppError::store(format!("创建图片目录失败：{e}")))?;
@@ -980,6 +1179,13 @@ impl Store {
         Ok(path.to_string_lossy().to_string())
     }
 
+    pub fn panel_read(&self) -> Result<PanelRead<'_>, AppError> {
+        Ok(PanelRead {
+            store: self,
+            conn: self.connect()?,
+        })
+    }
+
     pub fn list_clips_page(
         &self,
         offset: usize,
@@ -987,8 +1193,8 @@ impl Store {
         search: &str,
         type_filter: &str,
     ) -> Result<ClipPage, AppError> {
-        let conn = self.connect()?;
-        self.list_clips_page_with_conn(&conn, offset, limit, search, type_filter)
+        self.panel_read()?
+            .list_clips_page(offset, limit, search, type_filter)
     }
 
     pub fn search_with_fallback(
@@ -998,26 +1204,21 @@ impl Store {
         search: &str,
         type_filter: &str,
     ) -> Result<SearchResult, AppError> {
-        let conn = self.connect()?;
-        let counts = self.clip_page_counts_with_conn(&conn, search, type_filter)?;
-        if counts.0 > 0 {
-            let limit = limit.clamp(1, 100);
-            let (clips, has_more) =
-                self.query_clips_page_with_conn(&conn, offset, limit, search, type_filter)?;
-            Ok(SearchResult::History {
-                page: ClipPage {
-                    clips,
-                    has_more,
-                    total_count: counts.0,
-                    all_count: self.clip_total_count_with_conn(&conn)?,
-                    text_count: counts.1,
-                    image_count: counts.2,
-                },
-            })
-        } else {
-            let groups = self.search_all_category_items_with_conn(&conn, search, type_filter)?;
-            Ok(SearchResult::CategoryHits { groups })
-        }
+        self.panel_read()?
+            .search_with_fallback(offset, limit, search, type_filter)
+    }
+
+    /// Re-read exactly the loaded history prefix in one SQLite snapshot. Normal
+    /// paging remains capped at 100 rows, independent of the size of this prefix.
+    pub fn refresh_history(
+        &self,
+        loaded: usize,
+        previous_total: usize,
+        search: &str,
+        type_filter: &str,
+    ) -> Result<SearchResult, AppError> {
+        self.panel_read()?
+            .refresh_history(loaded, previous_total, search, type_filter)
     }
 
     pub fn get_item(
@@ -1057,13 +1258,12 @@ impl Store {
         let conn = self.connect()?;
         let new_hash = hash_text(&text);
         let new_preview = preview(&text);
-        let ts = now();
         match collection {
             CollectionKind::History => {
                 let updated = conn
                     .execute(
-                        "UPDATE clips SET content_hash = ?1, preview_text = ?2, text = ?3, last_captured_at = ?4 WHERE id = ?5",
-                        params![new_hash, new_preview, text, ts, id],
+                        "UPDATE clips SET content_hash = ?1, preview_text = ?2, text = ?3, last_captured_at = ?4 WHERE id = ?5 AND clip_type != 'image'",
+                        params![new_hash, new_preview, text, clip_timestamp(), id],
                     )
                     .map_err(|e| AppError::store(e.to_string()))?;
                 if updated == 0 {
@@ -1074,8 +1274,8 @@ impl Store {
             CollectionKind::Category => {
                 let updated = conn
                     .execute(
-                        "UPDATE category_items SET content_hash = ?1, preview_text = ?2, text = ?3, updated_at = ?4 WHERE id = ?5",
-                        params![new_hash, new_preview, text, ts, id],
+                        "UPDATE category_items SET content_hash = ?1, preview_text = ?2, text = ?3, updated_at = ?4 WHERE id = ?5 AND clip_type != 'image'",
+                        params![new_hash, new_preview, text, now(), id],
                     )
                     .map_err(|e| AppError::store(e.to_string()))?;
                 if updated == 0 {
@@ -1085,6 +1285,32 @@ impl Store {
                     .ok_or_else(|| AppError::not_found("未找到分类条目"))
             }
         }
+    }
+
+    pub fn set_history_pinned(&self, id: &str, pinned: bool) -> Result<bool, AppError> {
+        self.connect()?
+            .execute(
+                "UPDATE clips SET is_pinned = ?1 WHERE id = ?2",
+                params![pinned, id],
+            )
+            .map(|count| count == 1)
+            .map_err(|e| AppError::store(e.to_string()))
+    }
+
+    pub fn set_category_item_pinned(
+        &self,
+        category_id: &str,
+        id: &str,
+        pinned: bool,
+    ) -> Result<bool, AppError> {
+        self.connect()?
+            .execute(
+                "UPDATE category_items SET is_pinned = ?1, updated_at = ?2, sync_state = 'local'
+             WHERE id = ?3 AND category_id = ?4",
+                params![pinned, now(), id, category_id],
+            )
+            .map(|count| count == 1)
+            .map_err(|e| AppError::store(e.to_string()))
     }
 
     pub fn delete_clip(&self, id: &str) -> Result<bool, AppError> {
@@ -1114,29 +1340,37 @@ impl Store {
     }
 
     /// 删除指定分类中的已保存快照（并记录同步墓碑，仅当历史与其他分类均无引用时清理图片）。
-    pub fn delete_category_item(&self, id: &str) -> Result<bool, AppError> {
-        let conn = self.connect()?;
-        let row: Option<(String, String)> = conn
+    pub fn delete_category_item(&self, category_id: &str, id: &str) -> Result<bool, AppError> {
+        let mut conn = self.connect()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::store(e.to_string()))?;
+        let row: Option<(String, String, String)> = tx
             .query_row(
-                "SELECT clip_type, content_hash FROM category_items WHERE id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "DELETE FROM category_items WHERE id = ?1 AND category_id = ?2
+                 RETURNING clip_type, content_hash, clip_snapshot_id",
+                params![id, category_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|e| AppError::store(e.to_string()))?;
-        let Some((clip_type, hash)) = row else {
+        let Some((clip_type, hash, source_id)) = row else {
             return Ok(false);
         };
-        conn.execute("DELETE FROM category_items WHERE id = ?1", params![id])
-            .map_err(|e| AppError::store(e.to_string()))?;
+        tx.execute(
+            "UPDATE clips SET favorite_count = MAX(favorite_count - 1, 0) WHERE id = ?1",
+            params![source_id],
+        )
+        .map_err(|e| AppError::store(e.to_string()))?;
         let ts = now();
-        conn.execute(
+        tx.execute(
             "INSERT INTO sync_tombstones (entity, entity_id, created_at)
              VALUES ('category_item', ?1, ?2)
              ON CONFLICT(entity, entity_id) DO UPDATE SET created_at = excluded.created_at",
             params![id, ts],
         )
         .map_err(|e| AppError::store(e.to_string()))?;
+        tx.commit().map_err(|e| AppError::store(e.to_string()))?;
         if clip_type == "image" && !image_hash_referenced(&conn, &hash)? {
             let file = self
                 .paths
@@ -1148,8 +1382,17 @@ impl Store {
     }
 
     pub fn create_category(&self, name: String, color: String) -> Result<Category, AppError> {
+        self.category_transaction(|conn| self.insert_category(conn, name, color))
+    }
+
+    fn insert_category(
+        &self,
+        conn: &Connection,
+        name: String,
+        color: String,
+    ) -> Result<Category, AppError> {
         let name = clean_category_name(name).map_err(AppError::invalid_input)?;
-        let conn = self.connect()?;
+        let color = categories::clean_color(color);
         let next_order: i64 = conn
             .query_row(
                 "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM categories",
@@ -1188,21 +1431,7 @@ impl Store {
     }
 
     pub fn list_category_items(&self, category_id: &str) -> Result<Vec<CategoryItem>, AppError> {
-        let conn = self.connect()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, category_id, clip_snapshot_id, clip_type, content_hash, display_name,
-                        preview_text, text, sort_order, created_at, updated_at, sync_state, is_pinned
-                 FROM category_items
-                 WHERE category_id = ?1
-                 ORDER BY is_pinned DESC, sort_order ASC, updated_at DESC",
-            )
-            .map_err(|e| AppError::store(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![category_id], map_category_item)
-            .map_err(|e| AppError::store(e.to_string()))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| AppError::store(e.to_string()))
+        self.panel_read()?.list_category_items(category_id)
     }
 
     /// 将历史片段存为独立分类快照，确保后续删除/过期清理历史不会丢失分类条目。
@@ -1211,13 +1440,25 @@ impl Store {
         clip_id: &str,
         category_id: &str,
     ) -> Result<CategoryItem, AppError> {
-        let conn = self.connect()?;
-        let clip = self.get_clip_with_conn(&conn, clip_id)?;
+        self.category_transaction(|conn| self.insert_snapshot(conn, clip_id, None, category_id))
+    }
+
+    fn insert_snapshot(
+        &self,
+        conn: &Connection,
+        clip_id: &str,
+        expected_hash: Option<&str>,
+        category_id: &str,
+    ) -> Result<CategoryItem, AppError> {
+        let clip = self.get_clip_with_conn(conn, clip_id)?;
+        if expected_hash.is_some_and(|expected| expected != clip.content_hash) {
+            return Err(AppError::invalid_input("历史内容已改变，请重新选择片段"));
+        }
         let ts = now();
         let id = new_id();
         let sort_order: i64 = conn
             .query_row(
-                "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM category_items WHERE category_id = ?1",
+                "SELECT COALESCE(MIN(sort_order), 0) - 1 FROM category_items WHERE category_id = ?1",
                 params![category_id],
                 |row| row.get(0),
             )
@@ -1225,30 +1466,35 @@ impl Store {
         let display_name =
             clean_display_name(clip.display_name).map_err(AppError::invalid_input)?;
 
-        conn.execute(
-            "INSERT INTO category_items (
+        let inserted = conn
+            .execute(
+                "INSERT INTO category_items (
                 id, category_id, clip_snapshot_id, clip_type, content_hash, display_name,
                 preview_text, text, sort_order, created_at, updated_at, sync_state, is_pinned
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, 'local', 0)
-             ON CONFLICT(category_id, content_hash) DO UPDATE SET
-                preview_text = excluded.preview_text,
-                text = excluded.text,
-                updated_at = excluded.updated_at",
-            params![
-                id,
-                category_id,
-                clip.id,
-                clip.clip_type,
-                clip.content_hash,
-                display_name,
-                clip.preview_text,
-                clip.text,
-                sort_order,
-                ts,
-            ],
-        )
-        .map_err(|e| AppError::store(e.to_string()))?;
+             ON CONFLICT(category_id, content_hash) DO NOTHING",
+                params![
+                    id,
+                    category_id,
+                    clip.id,
+                    clip.clip_type,
+                    clip.content_hash,
+                    display_name,
+                    clip.preview_text,
+                    clip.text,
+                    sort_order,
+                    ts,
+                ],
+            )
+            .map_err(|e| AppError::store(e.to_string()))?;
 
+        if inserted == 1 {
+            conn.execute(
+                "UPDATE clips SET favorite_count = favorite_count + 1 WHERE id = ?1",
+                params![clip.id],
+            )
+            .map_err(|e| AppError::store(e.to_string()))?;
+        }
         conn.query_row(
             "SELECT id, category_id, clip_snapshot_id, clip_type, content_hash, display_name,
                     preview_text, text, sort_order, created_at, updated_at, sync_state, is_pinned
@@ -1336,6 +1582,18 @@ impl Store {
     ) -> Result<(), AppError> {
         let cutoff = (Utc::now() - ChronoDuration::days(retention_days))
             .to_rfc3339_opts(SecondsFormat::Secs, true);
+        // Even a zero-row DELETE takes the SQLite writer lock. The pinned
+        // history index can answer this probe without reading clip bodies.
+        let expired: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM clips WHERE is_pinned = 0 AND last_captured_at < ?1)",
+                params![cutoff],
+                |row| row.get(0),
+            )
+            .map_err(|e| AppError::store(e.to_string()))?;
+        if !expired {
+            return Ok(());
+        }
         let expired_hashes: Vec<String> = {
             let mut stmt = conn
                 .prepare(
@@ -1374,166 +1632,142 @@ impl Store {
         search: &str,
         type_filter: &str,
     ) -> Result<ClipPage, AppError> {
-        let limit = limit.clamp(1, 100);
-        let counts = self.clip_page_counts_with_conn(conn, search, type_filter)?;
-        let all_count = self.clip_total_count_with_conn(conn)?;
-        let (clips, has_more) =
-            self.query_clips_page_with_conn(conn, offset, limit, search, type_filter)?;
-        Ok(ClipPage {
-            clips,
-            has_more,
-            total_count: counts.0,
-            all_count,
-            text_count: counts.1,
-            image_count: counts.2,
+        // A clipboard write between the counts and the page must not change the result set.
+        let snapshot = conn
+            .unchecked_transaction()
+            .map_err(|e| AppError::store(e.to_string()))?;
+        self.history_page_with_conn(&snapshot, offset, search, type_filter, |_| {
+            limit.clamp(1, 100)
         })
     }
 
-    fn clip_page_counts_with_conn(
-        &self,
-        conn: &Connection,
-        search: &str,
-        type_filter: &str,
-    ) -> Result<(usize, usize, usize), AppError> {
-        let query = search.trim().to_lowercase();
-        let pattern = format!("%{query}%");
-        let type_filter = clean_clip_type_filter(type_filter);
-
-        if let Some(phrase) = fts_match_phrase(&query) {
-            let fts_counts = conn.query_row(
-                "SELECT COALESCE(SUM(CASE WHEN (?3 = 'all'
-                            OR (?3 = 'image' AND clip_type = 'image')
-                            OR (?3 = 'text' AND clip_type != 'image'))
-                        THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN clip_type != 'image' THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN clip_type = 'image' THEN 1 ELSE 0 END), 0)
-                 FROM clips
-                 WHERE (clips.rowid IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?1)
-                    OR lower(clip_type) LIKE ?2
-                    OR (clip_type = 'image' AND '图片 image' LIKE ?2))",
-                params![phrase, pattern, type_filter],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)? as usize,
-                        row.get::<_, i64>(1)? as usize,
-                        row.get::<_, i64>(2)? as usize,
-                    ))
-                },
-            );
-            if let Ok(counts) = fts_counts {
-                return Ok(counts);
-            }
-        }
-
-        conn.query_row(
-            "SELECT COALESCE(SUM(CASE WHEN (?3 = 'all'
-                        OR (?3 = 'image' AND clip_type = 'image')
-                        OR (?3 = 'text' AND clip_type != 'image'))
-                    THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN clip_type != 'image' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN clip_type = 'image' THEN 1 ELSE 0 END), 0)
-             FROM clips
-             WHERE (?1 = ''
-                OR lower(COALESCE(display_name, '')) LIKE ?2
-                OR lower(preview_text) LIKE ?2
-                OR lower(clip_type) LIKE ?2
-                OR (clip_type != 'image' AND lower(text) LIKE ?2)
-                OR (clip_type = 'image' AND '图片 image' LIKE ?2))",
-            params![query, pattern, type_filter],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)? as usize,
-                    row.get::<_, i64>(1)? as usize,
-                    row.get::<_, i64>(2)? as usize,
-                ))
-            },
-        )
-        .map_err(|e| AppError::store(e.to_string()))
-    }
-
-    fn query_clips_page_with_conn(
+    /// Counts and rows must use the same predicate, including substring fallbacks.
+    fn history_page_with_conn(
         &self,
         conn: &Connection,
         offset: usize,
-        limit: usize,
         search: &str,
         type_filter: &str,
-    ) -> Result<(Vec<ClipItem>, bool), AppError> {
+        window_size: impl Fn(usize) -> usize,
+    ) -> Result<ClipPage, AppError> {
         let query = search.trim().to_lowercase();
-        let pattern = format!("%{query}%");
-        let type_filter = clean_clip_type_filter(type_filter);
-
-        if let Some(phrase) = fts_match_phrase(&query) {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, clip_type, content_hash, display_name, preview_text, text, source_app, last_captured_at, favorite_count, is_pinned
-                     FROM clips
-                     WHERE (clips.rowid IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?1)
-                        OR lower(clip_type) LIKE ?2
-                        OR (clip_type = 'image' AND '图片 image' LIKE ?2))
-                       AND (?3 = 'all'
-                        OR (?3 = 'image' AND clip_type = 'image')
-                        OR (?3 = 'text' AND clip_type != 'image'))
-                     ORDER BY last_captured_at DESC, id DESC LIMIT ?4 OFFSET ?5",
-                )
-                .map_err(|e| AppError::store(e.to_string()))?;
-            if let Ok(rows) = stmt.query_map(
-                params![
-                    phrase,
-                    pattern,
-                    type_filter,
-                    (limit + 1) as i64,
-                    offset as i64
-                ],
-                map_clip,
-            ) {
-                if let Ok(mut clips) = rows.collect::<rusqlite::Result<Vec<_>>>() {
-                    let has_more = clips.len() > limit;
-                    if has_more {
-                        clips.truncate(limit);
-                    }
-                    return Ok((clips, has_more));
-                }
+        let pattern = substring_pattern(&query);
+        let filter = clean_clip_type_filter(type_filter);
+        // SQL fragments are fixed below. All user text stays bound.
+        let read = |predicate: &str, needle: &str, pattern: &str| -> rusqlite::Result<ClipPage> {
+            let all_count: usize =
+                conn.query_row("SELECT COUNT(*) FROM clips", [], |row| row.get(0))?;
+            let (matching, image_count): (usize, usize) = if query.is_empty() {
+                let images = conn.query_row(
+                    "SELECT COUNT(*) FROM clips WHERE clip_type='image'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                (all_count, images)
+            } else {
+                conn.query_row(
+                    &format!("SELECT COUNT(*), COUNT(*) FILTER (WHERE clip_type='image') FROM clips WHERE {predicate}"),
+                    params![needle, pattern],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?
             };
-        }
+            let text_count = matching - image_count;
+            let total_count = match filter.as_str() {
+                "text" => text_count,
+                "image" => image_count,
+                _ => matching,
+            };
+            let limit = window_size(total_count);
+            let clips = if offset >= total_count {
+                Vec::new()
+            } else {
+                // Seek from the nearer end of the pinned-history index. The count
+                // and the rows are in one snapshot, including on a partial last page.
+                let limit = limit.min(total_count - offset);
+                let after = total_count - offset - limit;
+                let reverse = after < offset;
+                let (skip, order) = if reverse {
+                    (after, "is_pinned ASC, last_captured_at ASC, id ASC")
+                } else {
+                    (offset, "is_pinned DESC, last_captured_at DESC, id DESC")
+                };
+                let type_clause = match filter.as_str() {
+                    "image" => " AND clip_type = 'image'",
+                    "text" => " AND clip_type != 'image'",
+                    _ => "",
+                };
+                // For broad matches, walking in display order lets LIMIT stop the
+                // scan early instead of sorting every matching row from FTS.
+                let source = if !query.is_empty() && total_count > all_count / 4 {
+                    "clips INDEXED BY idx_clips_pinned_history"
+                } else {
+                    "clips"
+                };
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT id, clip_type, content_hash, display_name, preview_text, text,
+                            source_app, last_captured_at, favorite_count, is_pinned
+                     FROM {source} WHERE ({predicate}){type_clause}
+                     ORDER BY {order} LIMIT ?3 OFFSET ?4"
+                ))?;
+                let rows = stmt.query_map(params![needle, pattern, limit, skip], map_clip)?;
+                let mut clips = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                if reverse {
+                    clips.reverse();
+                }
+                clips
+            };
+            let has_more = offset.saturating_add(clips.len()) < total_count;
+            Ok(ClipPage {
+                clips,
+                has_more,
+                total_count,
+                all_count,
+                text_count,
+                image_count,
+            })
+        };
 
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, clip_type, content_hash, display_name, preview_text, text, source_app, last_captured_at, favorite_count, is_pinned
-                 FROM clips
-                 WHERE (?3 = ''
-                    OR lower(COALESCE(display_name, '')) LIKE ?4
-                    OR lower(preview_text) LIKE ?4
-                    OR lower(clip_type) LIKE ?4
-                    OR (clip_type != 'image' AND lower(text) LIKE ?4)
-                    OR (clip_type = 'image' AND '图片 image' LIKE ?4))
-                   AND (?5 = 'all'
-                    OR (?5 = 'image' AND clip_type = 'image')
-                    OR (?5 = 'text' AND clip_type != 'image'))
-                 ORDER BY last_captured_at DESC, id DESC LIMIT ?1 OFFSET ?2",
-            )
-            .map_err(|e| AppError::store(e.to_string()))?;
-
-        let rows = stmt
-            .query_map(
-                params![
-                    (limit + 1) as i64,
-                    offset as i64,
-                    query,
-                    pattern,
-                    type_filter
-                ],
-                map_clip,
-            )
-            .map_err(|e| AppError::store(e.to_string()))?;
-        let mut clips = rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| AppError::store(e.to_string()))?;
-        let has_more = clips.len() > limit;
-        if has_more {
-            clips.truncate(limit);
+        if query.is_empty() {
+            return read("1", "", "").map_err(|e| AppError::store(e.to_string()));
         }
-        Ok((clips, has_more))
+        // There are very few distinct types. Seek to the next key in idx_clips_type
+        // instead of scanning the whole index twice for DISTINCT (count + rows).
+        const FTS: &str = "clips.rowid IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?1)
+            OR clip_type IN (
+                WITH RECURSIVE types(kind) AS (
+                    SELECT min(clip_type) FROM clips
+                    UNION ALL
+                    SELECT (SELECT min(clip_type) FROM clips WHERE clip_type > types.kind)
+                    FROM types WHERE kind IS NOT NULL
+                )
+                SELECT kind FROM types WHERE kind LIKE ?2 ESCAPE '!'
+                    OR (kind = 'image' AND '图片 image' LIKE ?2 ESCAPE '!')
+            )";
+        if let Some(phrase) = fts_match_phrase(&query) {
+            match read(FTS, &phrase, &pattern) {
+                Ok(page) => return Ok(page),
+                // Never retry an interrupted read with a full scan.
+                Err(e)
+                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) =>
+                {
+                    return Err(AppError::store(e.to_string()));
+                }
+                Err(_) => {}
+            }
+        }
+        // With no ASCII letters the LIKE case fold is a no-op. This also lets
+        // SQLite look for a short CJK substring without interpreting a pattern.
+        if !query.bytes().any(|b| b.is_ascii_alphabetic()) {
+            const LITERAL: &str = "instr(display_name, ?2) OR instr(preview_text, ?2)
+                OR instr(clip_type, ?2) OR (clip_type != 'image' AND instr(text, ?2))
+                OR (clip_type = 'image' AND instr('图片 image', ?2))";
+            return read(LITERAL, "", &query).map_err(|e| AppError::store(e.to_string()));
+        }
+        // SQLite LIKE already folds ASCII case. Avoid copying every body through lower().
+        const LIKE: &str = "display_name LIKE ?2 ESCAPE '!' OR preview_text LIKE ?2 ESCAPE '!'
+            OR clip_type LIKE ?2 ESCAPE '!' OR (clip_type != 'image' AND text LIKE ?2 ESCAPE '!')
+            OR (clip_type = 'image' AND '图片 image' LIKE ?2 ESCAPE '!')";
+        read(LIKE, "", &pattern).map_err(|e| AppError::store(e.to_string()))
     }
 
     fn search_all_category_items_with_conn(
@@ -1543,7 +1777,7 @@ impl Store {
         type_filter: &str,
     ) -> Result<Vec<CategoryHitGroup>, AppError> {
         let query = search.trim().to_lowercase();
-        let pattern = format!("%{query}%");
+        let pattern = substring_pattern(&query);
         let type_filter = clean_clip_type_filter(type_filter);
         let categories = self.list_categories_with_conn(conn)?;
 
@@ -1556,11 +1790,11 @@ impl Store {
                      FROM category_items
                      WHERE category_id = ?1
                        AND (?2 = ''
-                        OR lower(COALESCE(display_name, '')) LIKE ?3
-                        OR lower(preview_text) LIKE ?3
-                        OR lower(clip_type) LIKE ?3
-                        OR (clip_type != 'image' AND lower(text) LIKE ?3)
-                        OR (clip_type = 'image' AND '图片 image' LIKE ?3))
+                        OR display_name LIKE ?3 ESCAPE '!'
+                        OR preview_text LIKE ?3 ESCAPE '!'
+                        OR clip_type LIKE ?3 ESCAPE '!'
+                        OR (clip_type != 'image' AND text LIKE ?3 ESCAPE '!')
+                        OR (clip_type = 'image' AND '图片 image' LIKE ?3 ESCAPE '!'))
                        AND (?4 = 'all'
                         OR (?4 = 'image' AND clip_type = 'image')
                         OR (?4 = 'text' AND clip_type != 'image'))
@@ -1582,6 +1816,19 @@ impl Store {
         }
         Ok(groups)
     }
+}
+
+fn substring_pattern(query: &str) -> String {
+    let mut pattern = String::with_capacity(query.len() + 2);
+    pattern.push('%');
+    for ch in query.chars() {
+        if matches!(ch, '!' | '%' | '_') {
+            pattern.push('!');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
 }
 
 fn fts_match_phrase(query: &str) -> Option<String> {
@@ -1679,6 +1926,12 @@ fn materialize_auto_push_master_for_upgrades(conn: &Connection) -> Result<(), Ap
     Ok(())
 }
 
+// History can be reordered several times a second. Keep UTC RFC3339 and a
+// fixed fractional precision so the existing text sort remains chronological.
+fn clip_timestamp() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
 fn normalize_timestamp_columns(conn: &Connection) -> Result<(), AppError> {
     for (table, column) in [
         ("clips", "last_captured_at"),
@@ -1692,7 +1945,8 @@ fn normalize_timestamp_columns(conn: &Connection) -> Result<(), AppError> {
                 "UPDATE {table} SET {column} = strftime('%Y-%m-%dT%H:%M:%SZ', {column})
                  WHERE {column} IS NOT NULL
                    AND {column} != ''
-                   AND {column} NOT GLOB '____-__-__T__:__:__Z'
+                   AND {column} NOT GLOB '????-??-??T??:??:??Z'
+                   AND ('{table}' != 'clips' OR {column} NOT GLOB '????-??-??T??:??:??.??????Z')
                    AND strftime('%Y-%m-%dT%H:%M:%SZ', {column}) IS NOT NULL"
             ),
             [],
@@ -1888,6 +2142,230 @@ mod settings_and_category_tests {
     }
 
     #[test]
+    fn panel_snapshot_reads_fresh_rows_and_preferences_without_cloud_settings() {
+        let (_dir, store, _) = open_temp_store();
+        let conn = store.connect().unwrap();
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES
+             ('language','en'), ('panel_layout','side'), ('retention_days','14');",
+        )
+        .unwrap();
+        let expected = store.snapshot().unwrap();
+        // Invalid unrelated data must not prevent opening the clipboard.
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES ('cloud_api_address', x'ff')",
+            [],
+        )
+        .unwrap();
+        assert!(store.snapshot().is_err());
+        let panel = store.panel_snapshot().unwrap();
+        assert_eq!(panel.language, expected.settings.language);
+        assert_eq!(panel.panel_layout, expected.settings.panel_layout);
+        assert_eq!(
+            panel.panel_open_behavior,
+            expected.settings.panel_open_behavior
+        );
+        assert_eq!(panel.categories, expected.categories);
+        assert_eq!(panel.page, expected.page);
+        store
+            .insert_captured_item(CapturedClipboardItem {
+                clip_type: "text".into(),
+                content_hash: hash_text("new"),
+                preview_text: "new".into(),
+                text: "new".into(),
+                image_bytes: None,
+                display_name: None,
+            })
+            .unwrap();
+        assert_eq!(store.panel_snapshot().unwrap().page.clips[0].text, "new");
+    }
+
+    #[test]
+    fn panel_reuses_the_wal_connection_but_not_the_previous_snapshot() {
+        let (_dir, store, _) = open_temp_store();
+        let writer = store.connect().unwrap();
+        let _guard = with_connection_probe(|_| panic!("opened an extra connection for the panel"));
+        assert!(store.panel_snapshot().unwrap().categories.is_empty());
+        writer
+            .execute(
+                "INSERT INTO categories(id,name,color,sort_order,created_at,updated_at)
+             VALUES ('id','new','#123456',1,'t','t')",
+                [],
+            )
+            .unwrap();
+        let second = store.clone().panel_snapshot().unwrap();
+        assert_eq!(second.categories[0].name, "new");
+        writer
+            .execute("DELETE FROM categories WHERE id='id'", [])
+            .unwrap();
+        assert!(store.panel_snapshot().unwrap().categories.is_empty());
+        assert!(store.anchor.lock().unwrap().is_autocommit());
+    }
+
+    #[test]
+    fn opening_without_expired_rows_does_not_require_the_sqlite_writer() {
+        let (_dir, store, _) = open_temp_store();
+        let reader = store.connect().unwrap();
+        reader.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let writer = store.connect().unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let result = store.prune_expired_with_conn(&reader, 30);
+        writer.execute_batch("ROLLBACK").unwrap();
+        result.expect("opening a fresh history should not compete for a write lock");
+    }
+
+    #[test]
+    fn pinned_history_survives_expiry_and_sorts_first_without_pinning_copies() {
+        let (_dir, store, _) = open_temp_store();
+        let add = |body: &str| {
+            store
+                .insert_captured_item(CapturedClipboardItem {
+                    clip_type: "text".into(),
+                    content_hash: hash_text(body),
+                    preview_text: body.into(),
+                    text: body.into(),
+                    image_bytes: None,
+                    display_name: None,
+                })
+                .unwrap()
+                .0
+        };
+        let old = add("snippet to keep");
+        let category = store
+            .create_category("saved".into(), "#abc".into())
+            .unwrap();
+        let copy = store.save_clip_to_category(&old.id, &category.id).unwrap();
+        let other = add("snippet newer");
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "UPDATE clips SET last_captured_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+            params![old.id],
+        )
+        .unwrap();
+        assert!(store.set_history_pinned(&old.id, true).unwrap());
+        for query in ["", "snippet"] {
+            let page = store.list_clips_page(0, 1, query, "text").unwrap();
+            assert_eq!(page.clips[0].id, old.id);
+            assert!(page.has_more);
+            assert_eq!(
+                store.list_clips_page(1, 1, query, "text").unwrap().clips[0].id,
+                other.id
+            );
+        }
+        assert!(!store
+            .set_category_item_pinned("wrong", &copy.id, true)
+            .unwrap());
+        assert!(!store.list_category_items(&category.id).unwrap()[0].is_pinned);
+        store.prune_expired_with_conn(&conn, 1).unwrap();
+        assert!(store.get_clip_with_conn(&conn, &old.id).unwrap().is_pinned);
+        assert!(store.set_history_pinned(&old.id, false).unwrap());
+        store.prune_expired_with_conn(&conn, 1).unwrap();
+        assert!(store.get_clip_with_conn(&conn, &old.id).is_err());
+        assert_eq!(store.list_category_items(&category.id).unwrap(), vec![copy]);
+    }
+
+    #[test]
+    fn create_and_save_requires_the_original_clip_version_and_rolls_back_on_error() {
+        use super::categories::{CategoryChange, ClipVersion};
+        let (_dir, store, _) = open_temp_store();
+        let body = "保存的原文";
+        let (clip, _, _) = store
+            .insert_captured_item(CapturedClipboardItem {
+                clip_type: "text".into(),
+                content_hash: hash_text(body),
+                preview_text: body.into(),
+                text: body.into(),
+                image_bytes: None,
+                display_name: None,
+            })
+            .unwrap();
+        let source = ClipVersion {
+            id: clip.id.clone(),
+            content_hash: clip.content_hash.clone(),
+        };
+        let create = |source| CategoryChange::Create {
+            name: "  临时  ".into(),
+            color: "#123456".into(),
+            source: Some(source),
+        };
+        let mut changed = source.clone();
+        changed.content_hash = hash_text("不同内容");
+        assert!(store.change_category(create(changed)).is_err());
+        assert!(store.list_categories().unwrap().is_empty());
+        let cat = store
+            .change_category(create(source.clone()))
+            .unwrap()
+            .remove(0);
+        assert_eq!(cat.name, "临时");
+        let saved = store.list_category_items(&cat.id).unwrap();
+        assert_eq!(saved.len(), 1);
+        store
+            .change_category(CategoryChange::Save {
+                source: source.clone(),
+                category_id: cat.id.clone(),
+            })
+            .unwrap();
+        assert_eq!(store.list_category_items(&cat.id).unwrap(), saved);
+        assert_eq!(
+            store
+                .get_item(&clip.id, CollectionKind::History)
+                .unwrap()
+                .unwrap()
+                .favorite_count,
+            1
+        );
+        store.delete_clip(&clip.id).unwrap();
+        assert!(store.change_category(create(source)).is_err());
+        assert_eq!(store.list_category_items(&cat.id).unwrap(), saved);
+        assert_eq!(store.list_categories().unwrap(), vec![cat]);
+    }
+
+    #[test]
+    fn category_edits_and_order_reject_stale_or_partial_writes() {
+        use super::categories::CategoryChange;
+        let (_dir, store, _) = open_temp_store();
+        let a = store.create_category("A".into(), "#abc".into()).unwrap();
+        let b = store.create_category("B".into(), "#def".into()).unwrap();
+        let edit = |name: &str| CategoryChange::Edit {
+            original: a.clone(),
+            name: name.into(),
+            color: "#345678".into(),
+        };
+        assert!(store.change_category(edit("  ")).is_err());
+        assert!(store.change_category(edit(&"新".repeat(41))).is_err());
+        let before = store.change_category(edit("甲")).unwrap();
+        assert!(store.change_category(edit("旧版")).is_err());
+        let reorder = |order| CategoryChange::Reorder {
+            original: vec![a.id.clone(), b.id.clone()],
+            order,
+        };
+        for invalid in [
+            vec![b.id.clone()],
+            vec![a.id.clone(), a.id.clone()],
+            vec![a.id.clone(), "missing".to_string()],
+        ] {
+            assert!(store.change_category(reorder(invalid)).is_err());
+            assert_eq!(store.list_categories().unwrap(), before);
+        }
+        let swap = || reorder(vec![b.id.clone(), a.id.clone()]);
+        let conn = store.connect().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER abort_second BEFORE UPDATE ON categories
+            WHEN NEW.sort_order = 1 BEGIN SELECT RAISE(ABORT, 'second row failed'); END;",
+        )
+        .unwrap();
+        assert!(store.change_category(swap()).is_err());
+        assert_eq!(store.list_categories().unwrap(), before);
+        conn.execute_batch("DROP TRIGGER abort_second").unwrap();
+        let after = store.change_category(swap()).unwrap();
+        assert_eq!(after[0].id, b.id);
+        assert_eq!(after[1].name, "甲");
+        assert_eq!(after[1].color, "#345678");
+        assert!(store.change_category(swap()).is_err());
+        assert_eq!(store.list_categories().unwrap(), after);
+    }
+
+    #[test]
     fn delete_category_item_removes_row_and_writes_tombstone() {
         let (_dir, store, _creds) = open_temp_store();
         let body = "saved snippet body";
@@ -1906,8 +2384,31 @@ mod settings_and_category_tests {
             .unwrap();
         let saved = store.save_clip_to_category(&clip.id, &cat.id).unwrap();
 
-        assert!(store.delete_category_item(&saved.id).unwrap());
-        assert!(!store.delete_category_item(&saved.id).unwrap());
+        let favorites = || {
+            store
+                .get_item(&clip.id, CollectionKind::History)
+                .unwrap()
+                .unwrap()
+                .favorite_count
+        };
+        assert_eq!(favorites(), 1);
+        assert!(!store.delete_category_item("other", &saved.id).unwrap());
+        let conn = store.connect().unwrap();
+        let count: usize = conn
+            .query_row("SELECT COUNT(*) FROM sync_tombstones", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        conn.execute_batch("CREATE TRIGGER abort_tombstone BEFORE INSERT ON sync_tombstones BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+        assert!(store.delete_category_item(&cat.id, &saved.id).is_err());
+        assert_eq!(favorites(), 1);
+        assert_eq!(
+            store.list_category_items(&cat.id).unwrap(),
+            vec![saved.clone()]
+        );
+        conn.execute_batch("DROP TRIGGER abort_tombstone").unwrap();
+        assert!(store.delete_category_item(&cat.id, &saved.id).unwrap());
+        assert!(!store.delete_category_item(&cat.id, &saved.id).unwrap());
+        assert_eq!(favorites(), 0);
         assert!(store.list_category_items(&cat.id).unwrap().is_empty());
 
         let conn = store.connect().unwrap();
@@ -1919,6 +2420,33 @@ mod settings_and_category_tests {
             )
             .unwrap();
         assert_eq!(tombstone_count, 1);
+    }
+
+    #[test]
+    fn text_updates_cannot_overwrite_image_paths() {
+        let (_dir, store, _) = open_temp_store();
+        let (image, _, _) = store
+            .insert_captured_item(CapturedClipboardItem {
+                clip_type: "image".into(),
+                content_hash: hash_text("fixture"),
+                preview_text: "1x1".into(),
+                text: "fixture.png".into(),
+                image_bytes: None,
+                display_name: None,
+            })
+            .unwrap();
+        let cat = store
+            .create_category("Images".into(), "#008888".into())
+            .unwrap();
+        let saved = store.save_clip_to_category(&image.id, &cat.id).unwrap();
+        for (id, kind) in [
+            (&image.id, CollectionKind::History),
+            (&saved.id, CollectionKind::Category),
+        ] {
+            let before = store.get_item(id, kind).unwrap();
+            assert!(store.update_clip_content(id, kind, "bad".into()).is_err());
+            assert_eq!(store.get_item(id, kind).unwrap(), before);
+        }
     }
 
     #[test]
@@ -1956,6 +2484,38 @@ mod settings_and_category_tests {
                 ..Default::default()
             })
             .is_err());
+    }
+
+    #[test]
+    fn masked_rename_does_not_modify_credentials_during_an_outage() {
+        let (_dir, store, creds) = open_temp_store();
+        let settings = store
+            .save_openai_ocr_profile(
+                OpenaiOcrProfile {
+                    id: String::new(),
+                    name: "original".into(),
+                    base_url: "https://example.invalid/v1".into(),
+                    model: "vision-model".into(),
+                    api_key: "synthetic".into(),
+                    has_api_key: false,
+                },
+                None,
+            )
+            .unwrap();
+        let mut profile = settings.cloud_ocr.openai_profiles[0].clone();
+        let slot = CredentialSlot::OpenAiOcrProfileKey {
+            profile_id: profile.id.clone(),
+        };
+        assert_eq!(profile.api_key, MASKED_SECRET_SENTINEL);
+        profile.name = "renamed".into();
+        creds.set_forced_error(Some("temporarily unavailable".into()));
+        let renamed = store.save_openai_ocr_profile(profile, None).unwrap();
+        assert_eq!(renamed.cloud_ocr.openai_profiles[0].name, "renamed");
+        creds.set_forced_error(None);
+        assert_eq!(
+            creds.read_api_key(&slot).unwrap().as_deref(),
+            Some("synthetic")
+        );
     }
 
     #[test]
@@ -2157,6 +2717,62 @@ mod settings_and_category_tests {
             reloaded.cloud_ocr.custom_prompts,
             saved.cloud_ocr.custom_prompts
         );
+    }
+
+    #[test]
+    fn recaptured_text_keeps_subsecond_order_after_reopening() {
+        let (dir, store, creds) = open_temp_store();
+        let capture = |text: &str| {
+            store
+                .insert_captured_item(CapturedClipboardItem {
+                    clip_type: "text".into(),
+                    content_hash: hash_text(text),
+                    preview_text: text.into(),
+                    text: text.into(),
+                    image_bytes: None,
+                    display_name: None,
+                })
+                .unwrap()
+        };
+        let a = capture("A").0;
+        let b = capture("B").0;
+        let (again, count, inserted) = capture("A");
+        assert!(!inserted);
+        assert_eq!(count, 2);
+        assert_eq!(a.id, again.id);
+        assert_eq!(
+            again.last_captured_at.len(),
+            "2026-12-20T00:00:00.000000Z".len()
+        );
+        // Force both values into the same second, independent of the test clock.
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "UPDATE clips SET last_captured_at = '2026-12-20T00:00:00.100000Z' WHERE id = ?1",
+            [&b.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE clips SET last_captured_at = '2026-12-20T00:00:00.200000Z' WHERE id = ?1",
+            [&a.id],
+        )
+        .unwrap();
+        drop(conn);
+        drop(store);
+        let reopened = Store::open(
+            StorePaths::new(
+                dir.path().join("ipaste.sqlite3"),
+                dir.path().join("clip-images"),
+            ),
+            creds,
+        )
+        .unwrap();
+        let page = reopened.list_clips_page(0, 20, "", "all").unwrap();
+        assert_eq!(
+            page.clips[0].last_captured_at,
+            "2026-12-20T00:00:00.200000Z"
+        );
+        assert_eq!(page.clips[0].id, a.id);
+        assert_eq!(page.clips[1].id, b.id);
     }
 
     #[test]

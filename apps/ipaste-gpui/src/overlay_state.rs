@@ -1,8 +1,12 @@
-//! 截图遮罩的纯状态机：指针事件 → 选区/结果，不含任何 GPUI 或平台依赖。
+//! 截图遮罩的纯状态机：指针事件 → 选区/结果，复用裁剪几何函数，不访问 GPUI 或操作系统。
 //!
 //! 所有坐标均为「相对本遮罩窗左上角」的逻辑像素，进入 reducer 前先钳制到视口范围内。
 
-/// 小于该边长的选区视为误触，手势结束时取消而非确认。
+use ipaste_platform::capture::{
+    is_too_small, to_physical_rect, DisplayFrame, LogicalSelection, PhysicalRect,
+};
+
+/// 无冻结帧的预览手势下限。正式截图使用裁剪器的物理像素阈值。
 pub const MIN_SELECTION_LOGICAL: f32 = 4.0;
 
 /// 逻辑像素坐标（相对遮罩窗左上角）。
@@ -19,6 +23,56 @@ pub struct OverlayRect {
     pub top: f32,
     pub width: f32,
     pub height: f32,
+}
+
+/// 与冻结帧共用坐标系，不持有像素或平台窗口。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OverlayGeometry {
+    pub origin: (i32, i32),
+    pub size: (u32, u32),
+    pub scale: f64,
+}
+
+impl From<&DisplayFrame> for OverlayGeometry {
+    fn from(frame: &DisplayFrame) -> Self {
+        Self {
+            origin: frame.physical_origin,
+            size: frame.physical_size,
+            scale: frame.scale_factor,
+        }
+    }
+}
+
+impl OverlayGeometry {
+    pub fn matches_viewport(self, (width, height): (f32, f32)) -> bool {
+        let matches = |logical: f32, physical: u32| {
+            logical.is_finite()
+                && logical > 0.
+                && (f64::from(logical) * self.scale).round() == f64::from(physical)
+        };
+        matches(width, self.size.0) && matches(height, self.size.1)
+    }
+
+    pub fn physical_rect(self, rect: OverlayRect) -> PhysicalRect {
+        to_physical_rect(
+            &rect.selection(String::new()),
+            self.scale,
+            self.size.0,
+            self.size.1,
+        )
+    }
+}
+
+impl OverlayRect {
+    pub(crate) fn selection(self, display_id: String) -> LogicalSelection {
+        LogicalSelection {
+            display_id,
+            left: self.left.into(),
+            top: self.top.into(),
+            width: self.width.into(),
+            height: self.height.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,6 +97,7 @@ pub enum OverlayEffect {
 pub enum OverlayOutcome {
     Confirm(OverlayRect),
     Cancel,
+    DisplayChanged,
 }
 
 /// 遮罩窗的选区状态（空闲 / 拖拽中 / 已结束，已确认的选区保留用于绘制）。
@@ -56,6 +111,13 @@ pub struct OverlaySelection {
 }
 
 impl OverlaySelection {
+    pub(crate) fn cancel(&mut self) {
+        *self = Self {
+            finished: true,
+            ..Self::default()
+        };
+    }
+
     /// 手势是否已结束（Confirm 或 Cancel 已产生，后续事件惰性）。
     pub fn is_finished(&self) -> bool {
         self.finished
@@ -87,9 +149,26 @@ pub fn reduce_overlay(
     viewport: (f32, f32),
     event: OverlayEvent,
 ) -> OverlayEffect {
+    reduce_for_frame(state, viewport, event, None)
+}
+
+pub(crate) fn reduce_for_frame(
+    state: &mut OverlaySelection,
+    viewport: (f32, f32),
+    event: OverlayEvent,
+    geometry: Option<OverlayGeometry>,
+) -> OverlayEffect {
     if state.finished {
         return OverlayEffect::None;
     }
+    // A rotation or DPI transition can resize the image between down and up.
+    // Never apply the old coordinates to a newly stretched viewport.
+    let invalid = !viewport.0.is_finite()
+        || !viewport.1.is_finite()
+        || viewport.0 <= 0.
+        || viewport.1 <= 0.
+        || geometry.is_some_and(|g| !g.matches_viewport(viewport));
+    let event = if invalid { OverlayEvent::Escape } else { event };
     match event {
         OverlayEvent::PointerDown(p) => {
             if state.anchor.is_none() {
@@ -114,7 +193,11 @@ pub fn reduce_overlay(
             state.current = None;
             state.finished = true;
             let rect = normalized_rect(anchor, current);
-            if rect.width >= MIN_SELECTION_LOGICAL && rect.height >= MIN_SELECTION_LOGICAL {
+            let large_enough = match geometry {
+                Some(frame) => !is_too_small(frame.physical_rect(rect)),
+                None => rect.width >= MIN_SELECTION_LOGICAL && rect.height >= MIN_SELECTION_LOGICAL,
+            };
+            if large_enough {
                 state.confirmed = Some(rect);
                 OverlayEffect::Confirm(rect)
             } else {
@@ -122,9 +205,7 @@ pub fn reduce_overlay(
             }
         }
         OverlayEvent::Escape => {
-            state.anchor = None;
-            state.current = None;
-            state.finished = true;
+            state.cancel();
             OverlayEffect::Cancel
         }
     }
@@ -240,6 +321,45 @@ mod tests {
                 height: 90.0
             })
         );
+    }
+
+    #[test]
+    fn physical_minimum_is_shared_with_the_cropper_even_above_two_hundred_percent() {
+        for (scale, width, valid) in [
+            (1., 7., false),
+            (1.25, 6.4, true),
+            (1.5, 4., false),
+            (2.5, 3.2, true),
+        ] {
+            let mut state = OverlaySelection::default();
+            let geometry = OverlayGeometry {
+                origin: (-1920, 0),
+                size: (1920, 1080),
+                scale,
+            };
+            let viewport = (1920. / scale as f32, 1080. / scale as f32);
+            reduce_for_frame(
+                &mut state,
+                viewport,
+                OverlayEvent::PointerDown(p(0., 0.)),
+                Some(geometry),
+            );
+            let result = reduce_for_frame(
+                &mut state,
+                viewport,
+                OverlayEvent::PointerUp(p(width, width)),
+                Some(geometry),
+            );
+            if valid {
+                let OverlayEffect::Confirm(rect) = result else {
+                    panic!("scale {scale}")
+                };
+                let pixels = geometry.physical_rect(rect);
+                assert_eq!((pixels.width, pixels.height), (8, 8));
+            } else {
+                assert_eq!(result, OverlayEffect::Cancel);
+            }
+        }
     }
 
     #[test]

@@ -33,6 +33,17 @@ pub struct ViewerState {
     pub rotation_degrees: u16,
 }
 
+impl ViewerState {
+    pub fn can_save(&self) -> bool {
+        self.window_open
+            && self.is_dirty
+            && !self.loading
+            && !self.saving
+            && matches!((&self.active_handoff, &self.loaded_item), (Some(h), Some(item))
+                if item.id == h.item_id && item.clip_type != "image")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewerEvent {
     Open(ViewerHandoff),
@@ -98,15 +109,23 @@ pub fn reduce_viewer(state: &mut ViewerState, event: ViewerEvent) -> Vec<ViewerE
             if current_req != Some(request_id) || !state.window_open {
                 return Vec::new();
             }
+            if !state.loading {
+                return Vec::new();
+            }
             state.loading = false;
             match result {
-                Ok(Some(item)) => {
+                Ok(Some(item))
+                    if state
+                        .active_handoff
+                        .as_ref()
+                        .is_some_and(|h| h.item_id == item.id) =>
+                {
                     state.draft_text = item.text.clone();
                     state.loaded_item = Some(item);
                     state.is_dirty = false;
                     state.error = None;
                 }
-                Ok(None) => {
+                Ok(_) => {
                     state.loaded_item = None;
                     state.error = Some(AppError::not_found("条目已被删除或不存在").to_string());
                 }
@@ -118,6 +137,15 @@ pub fn reduce_viewer(state: &mut ViewerState, event: ViewerEvent) -> Vec<ViewerE
             Vec::new()
         }
         ViewerEvent::DraftEdited(next_text) => {
+            if state.loading
+                || !state.window_open
+                || state
+                    .loaded_item
+                    .as_ref()
+                    .is_none_or(|i| i.clip_type == "image")
+            {
+                return Vec::new();
+            }
             state.is_dirty = state
                 .loaded_item
                 .as_ref()
@@ -126,6 +154,9 @@ pub fn reduce_viewer(state: &mut ViewerState, event: ViewerEvent) -> Vec<ViewerE
             Vec::new()
         }
         ViewerEvent::SaveRequested => {
+            if !state.can_save() {
+                return Vec::new();
+            }
             let Some(ref handoff) = state.active_handoff else {
                 return Vec::new();
             };
@@ -140,15 +171,18 @@ pub fn reduce_viewer(state: &mut ViewerState, event: ViewerEvent) -> Vec<ViewerE
         }
         ViewerEvent::SaveCompleted { request_id, result } => {
             let current_req = state.active_handoff.as_ref().map(|h| h.request_id);
-            if current_req != Some(request_id) {
+            if current_req != Some(request_id) || !state.window_open || !state.saving {
                 return Vec::new();
             }
             state.saving = false;
             match result {
                 Ok(updated) => {
-                    state.draft_text = updated.text.clone();
+                    // A save acknowledgement never owns the live draft.
+                    state.is_dirty = state.draft_text != updated.text;
                     state.loaded_item = Some(updated);
-                    state.is_dirty = false;
+                    if !state.is_dirty {
+                        state.close_confirm_open = false;
+                    }
                     state.error = None;
                 }
                 Err(err) => {
@@ -286,6 +320,57 @@ mod tests {
         assert!(!state.close_confirm_open);
         assert!(state.window_open);
         assert_eq!(state.draft_text, "edited draft");
+    }
+
+    #[test]
+    fn save_only_accepts_loaded_dirty_text_and_preserves_later_edits() {
+        let mut state = ViewerState::default();
+        for mut item in [
+            mk_item("wrong", "body"),
+            mk_item("id", "photo"),
+            mk_item("id", "body"),
+        ] {
+            reduce_viewer(
+                &mut state,
+                ViewerEvent::Open(ViewerHandoff {
+                    item_id: "id".into(),
+                    collection: CollectionKind::History,
+                    original_history_id: None,
+                    request_id: 7,
+                }),
+            );
+            assert!(reduce_viewer(&mut state, ViewerEvent::SaveRequested).is_empty());
+            if item.text == "photo" {
+                item.clip_type = "image".into();
+            }
+            reduce_viewer(
+                &mut state,
+                ViewerEvent::ItemLoaded {
+                    request_id: 7,
+                    result: Ok(Some(item.clone())),
+                },
+            );
+            assert!(reduce_viewer(&mut state, ViewerEvent::SaveRequested).is_empty());
+            reduce_viewer(&mut state, ViewerEvent::DraftEdited("first".into()));
+            let result = reduce_viewer(&mut state, ViewerEvent::SaveRequested);
+            if item.id != "id" || item.clip_type == "image" {
+                assert!(result.is_empty());
+                continue;
+            }
+            assert_eq!(result.len(), 1);
+            assert!(reduce_viewer(&mut state, ViewerEvent::SaveRequested).is_empty());
+            reduce_viewer(&mut state, ViewerEvent::DraftEdited("second".into()));
+            reduce_viewer(
+                &mut state,
+                ViewerEvent::SaveCompleted {
+                    request_id: 7,
+                    result: Ok(mk_item("id", "first")),
+                },
+            );
+            assert!(state.is_dirty);
+            assert_eq!(state.draft_text, "second");
+            assert_eq!(state.loaded_item.as_ref().unwrap().text, "first");
+        }
     }
 
     #[test]

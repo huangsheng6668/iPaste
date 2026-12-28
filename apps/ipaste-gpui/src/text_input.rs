@@ -14,10 +14,10 @@ use gpui::{
     actions, canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size, App,
     AvailableSpace, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    FontWeight, GlobalElementId, Hsla, IntoElement, KeyBinding, LayoutId, MouseButton,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, Rgba, ShapedLine, SharedString,
-    Size, Style, Subscription, TextAlign, TextRun, TextStyle, UTF16Selection, UnderlineStyle,
-    Window, WrapBoundary, WrappedLine,
+    FontWeight, GlobalElementId, Hsla, IntoElement, KeyBinding, KeyDownEvent, LayoutId,
+    MouseButton, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, Rgba, ShapedLine,
+    SharedString, Size, Style, Subscription, TextAlign, TextRun, TextStyle, UTF16Selection,
+    UnderlineStyle, Window, WrapBoundary, WrappedLine,
 };
 use ipaste_core::util::MASKED_SECRET_SENTINEL;
 use unicode_segmentation::UnicodeSegmentation;
@@ -68,10 +68,7 @@ pub fn bind_keys(cx: &mut App) {
     ];
 
     cx.bind_keys([
-        KeyBinding::new("backspace", Backspace, Some("SpikeTextInput")),
-        KeyBinding::new("delete", Delete, Some("SpikeTextInput")),
-        KeyBinding::new("escape", Escape, Some("SpikeTextInput")),
-        KeyBinding::new("enter", Enter, Some("SpikeTextInput")),
+        // 退格、删除、回车和 Esc 需要原始 KeyDownEvent 的 is_held，见 on_edit_key。
         KeyBinding::new("left", MoveLeft, Some("SpikeTextInput")),
         KeyBinding::new("right", MoveRight, Some("SpikeTextInput")),
         KeyBinding::new("home", MoveHome, Some("SpikeTextInput")),
@@ -120,17 +117,22 @@ pub enum TextInputEvent {
 pub struct TextInputWindow {
     focus_handle: FocusHandle,
     content: SharedString,
+    text_revision: u64,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
+    // 组词替换选区时保留原文。SharedString 只共享底层文本，不为每次候选变化复制整份草稿。
+    before_composition: Option<(SharedString, Range<usize>, bool)>,
     last_layout: Option<ShapedLine>,
     last_wrapped_lines: Vec<WrappedLine>,
     last_line_height: Pixels,
     last_bounds: Option<Bounds<Pixels>>,
     scroll_x: Pixels,
     is_selecting: bool,
-    is_active: bool,
+    // None before the first activation (including isolated offscreen windows).
+    // A deactivated window can still have a logically focused field.
+    last_activation: Option<bool>,
     close_window_on_escape: bool,
     embedded: bool,
     multiline: bool,
@@ -138,7 +140,7 @@ pub struct TextInputWindow {
     masked: bool,
     clear_sentinel_on_focus: bool,
     theme: ThemeTokens,
-    _activation_subscription: Option<Subscription>,
+    focus_subscriptions: Option<[Subscription; 2]>,
 }
 
 impl EventEmitter<TextInputEvent> for TextInputWindow {}
@@ -146,72 +148,43 @@ impl EventEmitter<TextInputEvent> for TextInputWindow {}
 impl TextInputWindow {
     /// 创建视图并抢焦点，监听窗口激活状态，并注册 should-close 处理器。
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle);
+        let mut input = Self::new_embedded(window, cx);
+        window.focus(&input.focus_handle);
         window.on_window_should_close(cx, |_, _cx| true);
-
-        let is_active = window.is_window_active();
-        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
-            this.is_active = window.is_window_active();
-            cx.notify();
-        });
-
-        Self {
-            focus_handle,
-            content: SharedString::default(),
-            placeholder: SharedString::from("Type or compose IME text (CJK / emoji)..."),
-            selected_range: 0..0,
-            selection_reversed: false,
-            marked_range: None,
-            last_layout: None,
-            last_wrapped_lines: Vec::new(),
-            last_line_height: px(20.),
-            last_bounds: None,
-            scroll_x: px(0.),
-            is_selecting: false,
-            is_active,
-            close_window_on_escape: true,
-            embedded: false,
-            multiline: false,
-            min_lines: 1,
-            masked: false,
-            clear_sentinel_on_focus: false,
-            theme: ThemeTokens::light(),
-            _activation_subscription: Some(activation_subscription),
-        }
+        input.placeholder = "Type or compose IME text (CJK / emoji)...".into();
+        input.close_window_on_escape = true;
+        input.embedded = false;
+        input
     }
 
-    /// 创建用于表单/设置页的嵌入式输入框：不抢窗口焦点、不注册窗口关闭钩子、Escape 不关窗。
+    /// 嵌入式输入框不抢窗口焦点，不注册关闭钩子。
     pub fn new_embedded(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let focus_handle = cx.focus_handle();
-        let is_active = window.is_window_active();
-        let activation_subscription = cx.observe_window_activation(window, |this, window, cx| {
-            this.is_active = window.is_window_active();
-            cx.notify();
-        });
+        let mut input = Self::new_embedded_detached(cx);
+        input.observe_focus(window, cx);
+        input
+    }
 
-        Self {
-            focus_handle,
-            content: SharedString::default(),
-            placeholder: SharedString::default(),
-            selected_range: 0..0,
-            selection_reversed: false,
-            marked_range: None,
-            last_layout: None,
-            last_wrapped_lines: Vec::new(),
-            last_line_height: px(20.),
-            last_bounds: None,
-            scroll_x: px(0.),
-            is_selecting: false,
-            is_active,
-            close_window_on_escape: false,
-            embedded: true,
-            multiline: false,
-            min_lines: 1,
-            masked: false,
-            clear_sentinel_on_focus: false,
-            theme: ThemeTokens::light(),
-            _activation_subscription: Some(activation_subscription),
+    fn observe_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_activation = window.is_window_active().then_some(true);
+        self.focus_subscriptions = Some([
+            cx.observe_window_activation(window, |input, window, cx| {
+                input.last_activation = Some(window.is_window_active());
+                if !input.is_window_active() {
+                    input.end_edit_session(cx);
+                }
+                cx.notify();
+            }),
+            cx.on_blur(&self.focus_handle, window, |input, _, cx| {
+                input.end_edit_session(cx);
+            }),
+        ]);
+    }
+
+    fn end_edit_session(&mut self, cx: &mut Context<Self>) {
+        self.is_selecting = false;
+        // 已由输入法提交的文本没有标记。只撤回仍未确认的组词并恢复原选区。
+        if self.is_composing() {
+            self.cancel_composition(cx);
         }
     }
 
@@ -220,17 +193,19 @@ impl TextInputWindow {
         Self {
             focus_handle: cx.focus_handle(),
             content: SharedString::default(),
+            text_revision: 0,
             placeholder: SharedString::default(),
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
+            before_composition: None,
             last_layout: None,
             last_wrapped_lines: Vec::new(),
             last_line_height: px(20.),
             last_bounds: None,
             scroll_x: px(0.),
             is_selecting: false,
-            is_active: true,
+            last_activation: None,
             close_window_on_escape: false,
             embedded: true,
             multiline: false,
@@ -238,7 +213,7 @@ impl TextInputWindow {
             masked: false,
             clear_sentinel_on_focus: false,
             theme: ThemeTokens::light(),
-            _activation_subscription: None,
+            focus_subscriptions: None,
         }
     }
 
@@ -308,13 +283,28 @@ impl TextInputWindow {
     /// 编程式更新文本（不触发 `Changed` 事件，防止 Escape 清空时递归查询）。
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let len = text.len();
+        self.text_changed();
         self.content = text.to_string().into();
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.before_composition = None;
         self.scroll_x = px(0.);
         self.is_selecting = false;
         cx.notify();
+    }
+
+    // Hit testing uses byte indices from the last paint. During an IME
+    // replacement those may point into the middle of a new UTF-8 character.
+    fn text_changed(&mut self) {
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.last_layout = None;
+        self.last_wrapped_lines.clear();
+    }
+
+    /// 异步保存时用版本判断用户是否继续编辑，无需留存明文副本。
+    pub(crate) fn text_revision(&self) -> u64 {
+        self.text_revision
     }
 
     /// 输入框当前文本。
@@ -335,7 +325,27 @@ impl TextInputWindow {
 
     /// 当前窗口是否处于激活态。
     pub fn is_window_active(&self) -> bool {
-        self.is_active
+        self.last_activation == Some(true)
+    }
+
+    pub(crate) fn accepts_window_keys(&self, window: &Window) -> bool {
+        // An isolated offscreen window can run without a first activation.
+        window.is_window_active() || self.last_activation.is_none()
+    }
+
+    pub(crate) fn accepts_input(&self, window: &Window) -> bool {
+        // GPUI replaces the platform input handler at paint time. Focus can
+        // change earlier, while a callback for the previous field is in flight.
+        self.focus_handle.is_focused(window) && self.accepts_window_keys(window)
+    }
+
+    fn display_byte_offset(&self, offset: usize) -> usize {
+        let offset = offset.min(self.content.len());
+        if self.masked && !self.multiline {
+            self.content[..offset].chars().count() * '•'.len_utf8()
+        } else {
+            offset
+        }
     }
 
     /// 当前文本的 UTF-16 代码单元长度。
@@ -465,6 +475,7 @@ impl TextInputWindow {
 
     fn maybe_clear_sentinel(&mut self) -> bool {
         if self.clear_sentinel_on_focus && self.content.as_ref() == MASKED_SECRET_SENTINEL {
+            self.text_changed();
             self.content = SharedString::default();
             self.selected_range = 0..0;
             self.selection_reversed = false;
@@ -642,8 +653,93 @@ impl TextInputWindow {
         self.is_selecting = false;
     }
 
-    fn on_backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
-        if self.content.is_empty() && self.marked_range.is_none() {
+    fn replace_text(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.before_composition = None;
+        if self.clear_sentinel_on_focus
+            && self.content.as_ref() == MASKED_SECRET_SENTINEL
+            && !new_text.is_empty()
+        {
+            self.text_changed();
+            self.content = SharedString::default();
+            self.selected_range = 0..0;
+            self.marked_range = None;
+        }
+        let range = range_utf16
+            .as_ref()
+            .map(|r| self.range_from_utf16(r))
+            .or_else(|| self.marked_range.clone())
+            .unwrap_or_else(|| self.selected_range.clone());
+
+        let mut next = String::with_capacity(self.content.len() + new_text.len());
+        next.push_str(&self.content[..range.start]);
+        next.push_str(new_text);
+        next.push_str(&self.content[range.end..]);
+
+        let cursor = range.start + new_text.len();
+        self.text_changed();
+        self.content = next.into();
+        self.selected_range = cursor..cursor;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
+        cx.emit(TextInputEvent::Changed(self.content.to_string()));
+    }
+
+    fn cancel_composition(&mut self, cx: &mut Context<Self>) {
+        if let Some((content, selected, reversed)) = self.before_composition.take() {
+            self.text_changed();
+            self.content = content;
+            self.selected_range = selected;
+            self.selection_reversed = reversed;
+        }
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    fn edit_action<A: 'static>(
+        action: fn(&mut Self, &A, &mut Window, &mut Context<Self>),
+    ) -> impl Fn(&mut Self, &A, &mut Window, &mut Context<Self>) + 'static {
+        move |field, event, window, cx| {
+            if field.accepts_input(window) {
+                action(field, event, window, cx);
+            } else {
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn on_edit_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.accepts_input(window) {
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.modifiers != gpui::Modifiers::default() {
+            return;
+        }
+        // 按住退格可以连续删字，但删空后须松开再按才能触发宿主的删除动作。
+        let held = event.is_held;
+        match event.keystroke.key.as_str() {
+            "backspace" | "delete" if held && self.content.is_empty() => {}
+            "backspace" => self.on_backspace(&Backspace, window, cx),
+            "delete" => self.on_delete(&Delete, window, cx),
+            "escape" | "esc" if !held => self.on_escape(&Escape, window, cx),
+            "enter" | "return" if !held || self.multiline => self.on_enter(&Enter, window, cx),
+            "escape" | "esc" | "enter" | "return" => {}
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_backspace(&mut self, _: &Backspace, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
+        if self.content.is_empty() {
             cx.emit(TextInputEvent::BackspaceOnEmpty);
             return;
         }
@@ -652,16 +748,19 @@ impl TextInputWindow {
             cx.emit(TextInputEvent::Changed(String::new()));
             return;
         }
-        if self.selected_range.is_empty() && self.marked_range.is_none() {
+        if self.selected_range.is_empty() {
             let prev = self.previous_boundary(self.cursor_offset());
             self.selected_range = prev..self.cursor_offset();
             self.selection_reversed = false;
         }
-        self.replace_text_in_range(None, "", window, cx);
+        self.replace_text(None, "", cx);
     }
 
-    fn on_delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
-        if self.content.is_empty() && self.marked_range.is_none() {
+    fn on_delete(&mut self, _: &Delete, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
+        if self.content.is_empty() {
             cx.emit(TextInputEvent::BackspaceOnEmpty);
             return;
         }
@@ -670,7 +769,7 @@ impl TextInputWindow {
             cx.emit(TextInputEvent::Changed(String::new()));
             return;
         }
-        if self.selected_range.is_empty() && self.marked_range.is_none() {
+        if self.selected_range.is_empty() {
             let cur = self.cursor_offset();
             if cur >= self.content.len() {
                 return;
@@ -679,12 +778,12 @@ impl TextInputWindow {
             self.selected_range = cur..next;
             self.selection_reversed = false;
         }
-        self.replace_text_in_range(None, "", window, cx);
+        self.replace_text(None, "", cx);
     }
 
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_composing() {
-            self.replace_text_in_range(None, "", window, cx);
+            self.cancel_composition(cx);
         } else if self.close_window_on_escape {
             window.remove_window();
         } else {
@@ -704,12 +803,18 @@ impl TextInputWindow {
     }
 
     fn on_select_all(&mut self, _: &SelectAll, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
         cx.notify();
     }
 
     fn on_copy_text(&mut self, _: &CopyText, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
         if self.selected_range.is_empty() {
             // 无文本选区时放行给外层宿主（如主面板 Ctrl/Cmd+C 复制选中剪贴板条目）
             cx.propagate();
@@ -723,17 +828,23 @@ impl TextInputWindow {
         }
     }
 
-    fn on_cut_text(&mut self, _: &CutText, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_cut_text(&mut self, _: &CutText, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
         if self.selected_range.is_empty() || self.masked {
             return;
         }
         if let Some(slice) = self.content.get(self.selected_range.clone()) {
             cx.write_to_clipboard(ClipboardItem::new_string(slice.to_string()));
         }
-        self.replace_text_in_range(None, "", window, cx);
+        self.replace_text(None, "", cx);
     }
 
     fn on_paste_text(&mut self, _: &PasteText, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            return;
+        }
         let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
@@ -873,7 +984,11 @@ impl Focusable for TextInputWindow {
 }
 
 impl Render for TextInputWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 异步构建的提示词输入框在首次挂到窗口时才有 Window。
+        if self.focus_subscriptions.is_none() {
+            self.observe_focus(window, cx);
+        }
         let entity = cx.entity();
         let key_ctx = if self.multiline {
             "SpikeTextInput SpikeMultilineInput"
@@ -891,26 +1006,27 @@ impl Render for TextInputWindow {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_action(cx.listener(Self::on_backspace))
-            .on_action(cx.listener(Self::on_delete))
-            .on_action(cx.listener(Self::on_escape))
-            .on_action(cx.listener(Self::on_enter))
-            .on_action(cx.listener(Self::on_select_all))
-            .on_action(cx.listener(Self::on_copy_text))
-            .on_action(cx.listener(Self::on_cut_text))
-            .on_action(cx.listener(Self::on_paste_text))
-            .on_action(cx.listener(Self::on_move_left))
-            .on_action(cx.listener(Self::on_move_right))
-            .on_action(cx.listener(Self::on_move_up))
-            .on_action(cx.listener(Self::on_move_down))
-            .on_action(cx.listener(Self::on_move_home))
-            .on_action(cx.listener(Self::on_move_end))
-            .on_action(cx.listener(Self::on_select_left))
-            .on_action(cx.listener(Self::on_select_right))
-            .on_action(cx.listener(Self::on_select_up))
-            .on_action(cx.listener(Self::on_select_down))
-            .on_action(cx.listener(Self::on_select_home))
-            .on_action(cx.listener(Self::on_select_end));
+            .on_key_down(cx.listener(Self::on_edit_key))
+            .on_action(cx.listener(Self::edit_action(Self::on_backspace)))
+            .on_action(cx.listener(Self::edit_action(Self::on_delete)))
+            .on_action(cx.listener(Self::edit_action(Self::on_escape)))
+            .on_action(cx.listener(Self::edit_action(Self::on_enter)))
+            .on_action(cx.listener(Self::edit_action(Self::on_select_all)))
+            .on_action(cx.listener(Self::edit_action(Self::on_copy_text)))
+            .on_action(cx.listener(Self::edit_action(Self::on_cut_text)))
+            .on_action(cx.listener(Self::edit_action(Self::on_paste_text)))
+            .on_action(cx.listener(Self::edit_action(Self::on_move_left)))
+            .on_action(cx.listener(Self::edit_action(Self::on_move_right)))
+            .on_action(cx.listener(Self::edit_action(Self::on_move_up)))
+            .on_action(cx.listener(Self::edit_action(Self::on_move_down)))
+            .on_action(cx.listener(Self::edit_action(Self::on_move_home)))
+            .on_action(cx.listener(Self::edit_action(Self::on_move_end)))
+            .on_action(cx.listener(Self::edit_action(Self::on_select_left)))
+            .on_action(cx.listener(Self::edit_action(Self::on_select_right)))
+            .on_action(cx.listener(Self::edit_action(Self::on_select_up)))
+            .on_action(cx.listener(Self::edit_action(Self::on_select_down)))
+            .on_action(cx.listener(Self::edit_action(Self::on_select_home)))
+            .on_action(cx.listener(Self::edit_action(Self::on_select_end)));
 
         if self.embedded {
             return base
@@ -928,7 +1044,7 @@ impl Render for TextInputWindow {
 
         base.rounded(px(6.))
             .border_1()
-            .border_color(if self.is_active {
+            .border_color(if self.is_window_active() {
                 rgb(0x0f766e)
             } else {
                 rgb(0x94a3b8)
@@ -980,44 +1096,42 @@ impl EntityInputHandler for TextInputWindow {
             .map(|range| self.range_to_utf16(range))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.marked_range = None;
-        cx.notify();
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.accepts_input(window) {
+            return;
+        }
+        // Some IMEs commit the current marked string without sending a final replacement.
+        if self.marked_range.take().is_some() {
+            if self
+                .before_composition
+                .take()
+                .is_some_and(|(old, _, _)| old != self.content)
+            {
+                cx.emit(TextInputEvent::Changed(self.content.to_string()));
+            }
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
         new_text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.clear_sentinel_on_focus
-            && self.content.as_ref() == MASKED_SECRET_SENTINEL
-            && !new_text.is_empty()
-        {
-            self.content = SharedString::default();
-            self.selected_range = 0..0;
-            self.marked_range = None;
+        if !self.accepts_input(window) {
+            return;
         }
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or_else(|| self.marked_range.clone())
-            .unwrap_or_else(|| self.selected_range.clone());
-
-        let mut next = String::with_capacity(self.content.len() + new_text.len());
-        next.push_str(&self.content[..range.start]);
-        next.push_str(new_text);
-        next.push_str(&self.content[range.end..]);
-
-        let cursor = range.start + new_text.len();
-        self.content = next.into();
-        self.selected_range = cursor..cursor;
-        self.selection_reversed = false;
-        self.marked_range = None;
-        cx.notify();
-        cx.emit(TextInputEvent::Changed(self.content.to_string()));
+        // Windows can send a second empty IME cancellation after restoring a
+        // selection. Deliberate deletions use replace_text or an explicit range.
+        if new_text.is_empty() && range_utf16.is_none() {
+            if self.is_composing() {
+                self.cancel_composition(cx);
+            }
+            return;
+        }
+        self.replace_text(range_utf16, new_text, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -1025,9 +1139,23 @@ impl EntityInputHandler for TextInputWindow {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.accepts_input(window) {
+            return;
+        }
+        if new_text.is_empty() {
+            self.cancel_composition(cx);
+            return;
+        }
+        if self.before_composition.is_none() {
+            self.before_composition = Some((
+                self.content.clone(),
+                self.selected_range.clone(),
+                self.selection_reversed,
+            ));
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -1039,12 +1167,9 @@ impl EntityInputHandler for TextInputWindow {
         next.push_str(new_text);
         next.push_str(&self.content[range.end..]);
 
+        self.text_changed();
         self.content = next.into();
-        if !new_text.is_empty() {
-            self.marked_range = Some(range.start..range.start + new_text.len());
-        } else {
-            self.marked_range = None;
-        }
+        self.marked_range = Some(range.start..range.start + new_text.len());
 
         // 关键修复：new_selected_range_utf16 相对 new_text（而非旧 self.content）解释，
         // 再整体平移 range.start；避免旧文本长度不同导致越界或偏移错位。
@@ -1103,11 +1228,15 @@ impl EntityInputHandler for TextInputWindow {
         let last_layout = self.last_layout.as_ref()?;
         Some(Bounds::from_corners(
             point(
-                element_bounds.left() + last_layout.x_for_index(range.start) - self.scroll_x,
+                element_bounds.left()
+                    + last_layout.x_for_index(self.display_byte_offset(range.start))
+                    - self.scroll_x,
                 element_bounds.top(),
             ),
             point(
-                element_bounds.left() + last_layout.x_for_index(range.end) - self.scroll_x,
+                element_bounds.left()
+                    + last_layout.x_for_index(self.display_byte_offset(range.end))
+                    - self.scroll_x,
                 element_bounds.bottom(),
             ),
         ))
@@ -1184,15 +1313,6 @@ fn build_display_spec(input: &TextInputWindow, style: &TextStyle) -> DisplaySpec
     let embedded = input.embedded;
     let masked = input.masked && !input.multiline;
 
-    let display_byte_offset = |raw_byte_offset: usize| -> usize {
-        let clamped = raw_byte_offset.min(content.len());
-        if !masked {
-            clamped
-        } else {
-            content[..clamped].chars().count() * '•'.len_utf8()
-        }
-    };
-
     let placeholder_color: Hsla = if embedded {
         input.theme.text_3.into()
     } else {
@@ -1229,8 +1349,8 @@ fn build_display_spec(input: &TextInputWindow, style: &TextStyle) -> DisplaySpec
 
     let runs: Vec<TextRun> = if !content.is_empty() {
         if let Some(marked) = input.marked_range.as_ref() {
-            let marked_start = display_byte_offset(marked.start);
-            let marked_end = display_byte_offset(marked.end);
+            let marked_start = input.display_byte_offset(marked.start);
+            let marked_end = input.display_byte_offset(marked.end);
             vec![
                 TextRun {
                     len: marked_start,
@@ -1615,17 +1735,7 @@ impl Element for SpikeTextElement {
                 }
             }
             SpikeLayoutState::SingleLine => {
-                let masked = input.masked;
                 let prev_scroll_x = input.scroll_x;
-                let display_byte_offset = |raw_byte_offset: usize| -> usize {
-                    let clamped = raw_byte_offset.min(content.len());
-                    if !masked {
-                        clamped
-                    } else {
-                        content[..clamped].chars().count() * '•'.len_utf8()
-                    }
-                };
-
                 let line =
                     window
                         .text_system()
@@ -1634,7 +1744,7 @@ impl Element for SpikeTextElement {
                 let cursor_pos = if content.is_empty() {
                     px(0.)
                 } else {
-                    line.x_for_index(display_byte_offset(cursor))
+                    line.x_for_index(input.display_byte_offset(cursor))
                 };
 
                 // 单行内容超出可视宽度时自动水平滚动以保持光标始终可见
@@ -1674,11 +1784,11 @@ impl Element for SpikeTextElement {
                     )
                 } else {
                     let x1 = (bounds.left()
-                        + line.x_for_index(display_byte_offset(selected_range.start))
+                        + line.x_for_index(input.display_byte_offset(selected_range.start))
                         - scroll_x)
                         .clamp(bounds.left(), bounds.right());
                     let x2 = (bounds.left()
-                        + line.x_for_index(display_byte_offset(selected_range.end))
+                        + line.x_for_index(input.display_byte_offset(selected_range.end))
                         - scroll_x)
                         .clamp(bounds.left(), bounds.right());
                     let sel = (x2 > x1).then(|| {
@@ -1791,5 +1901,57 @@ impl Element for SpikeTextElement {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn replacing_ascii_with_ime_text_discards_previous_byte_offsets(cx: &mut TestAppContext) {
+        let (input, win) = cx.add_window_view(TextInputWindow::new);
+        win.simulate_input("abcdef");
+        win.run_until_parked();
+        win.update(|window, cx| {
+            input.update(cx, |field, cx| {
+                let x = field.last_layout.as_ref().unwrap().x_for_index(1);
+                assert_eq!(field.content_offset_for_display_x(x), 1);
+                field.replace_and_mark_text_in_range(Some(0..6), "中文", None, window, cx);
+                let offset = field.content_offset_for_display_x(x);
+                assert!(
+                    field.text().is_char_boundary(offset),
+                    "stale byte offset: {offset}"
+                );
+                field.replace_text_in_range(None, "😀中", window, cx);
+                assert!(field
+                    .text()
+                    .is_char_boundary(field.content_offset_for_display_x(x)));
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn multiline_ime_cancel_invalidates_wrapped_geometry_before_repaint(cx: &mut TestAppContext) {
+        let (input, win) = cx.add_window_view(|w, cx| {
+            let mut field = TextInputWindow::new(w, cx);
+            field.set_multiline(true);
+            field.set_text("中文\n第二行", cx);
+            field.replace_and_mark_text_in_range(Some(0..2), "abc", None, w, cx);
+            field
+        });
+        win.run_until_parked();
+        win.update(|window, cx| {
+            input.update(cx, |field, cx| {
+                assert!(!field.last_wrapped_lines.is_empty());
+                field.replace_text_in_range(None, "", window, cx);
+                assert_eq!(field.text(), "中文\n第二行");
+                assert!(field.last_wrapped_lines.is_empty());
+                assert!(field
+                    .bounds_for_range(0..1, window.bounds(), window, cx)
+                    .is_none());
+            });
+        });
     }
 }

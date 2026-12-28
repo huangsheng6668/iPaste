@@ -10,6 +10,8 @@ pub enum AppError {
     /// 兜底内部错误（兼容旧 String 错误）。
     #[error("{0}")]
     Internal(String),
+    #[error("剪贴板暂时被占用")]
+    ClipboardBusy,
     /// 数据目录/路径解析失败（fail closed，不得回落空库）。
     #[error("{0}")]
     PathResolution(String),
@@ -43,6 +45,7 @@ impl AppError {
     pub fn code(&self) -> &'static str {
         match self {
             AppError::Internal(_) => "internal",
+            AppError::ClipboardBusy => "clipboard_busy",
             AppError::PathResolution(_) => "path_resolution",
             AppError::LegacyProcessRunning(_) => "legacy_process_running",
             AppError::MigrationLeaseBusy(_) => "migration_lease_busy",

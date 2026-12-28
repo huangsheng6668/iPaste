@@ -1,17 +1,17 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import { assertWorkspaceVersionsAligned } from "./bump-version.mjs";
 import {
   buildChannelManifest,
-  readTrackVersion,
   resolveReleaseChannel,
 } from "./lib/release-channels.mjs";
 
 // 三平台矩阵并发构建时，由本脚本作为唯一写入者收齐并校验全部平台产物，
-// 再按显式通道（legacy-tauri / native-gpui-preview / native-gpui）生成清单并发布。
+// 再按显式通道（stable / native-gpui-preview / native-gpui）生成清单并发布。
 // 任何平台缺失或签名不带版本都会在此失败，release 保持草稿，用户不可见。
 
 const repo = process.env.GITHUB_REPOSITORY?.trim();
@@ -20,8 +20,8 @@ if (!repo) {
 }
 
 const channel = resolveReleaseChannel(process.env.RELEASE_CHANNEL);
-const trackVersion = await readTrackVersion(channel);
-const tag = process.env.RELEASE_TAG?.trim() || `${channel.tagPrefix}${trackVersion}`;
+const workspaceVersion = await assertWorkspaceVersionsAligned();
+const tag = process.env.RELEASE_TAG?.trim() || `${channel.tagPrefix}${workspaceVersion}`;
 const version =
   process.env.RELEASE_VERSION?.trim() ||
   tag.replace(new RegExp(`^${escapeRegex(channel.tagPrefix)}`), "").replace(/^v/, "");
@@ -47,7 +47,7 @@ const { manifestFileName, manifest } = buildChannelManifest({
 
 const manifestPath = path.join(assetDir, manifestFileName);
 await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-const targetSummary = channel.isNativeGpui
+const targetSummary = channel.usesTargetManifest
   ? Object.keys(manifest.targets).join(", ")
   : Object.keys(manifest.platforms).join(", ");
 console.log(`Built ${manifestPath} [${channel.id}] for ${version}: ${targetSummary}`);

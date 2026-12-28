@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use gpui::{div, img, prelude::*, px, ObjectFit, RenderImage, StyledImage};
+use gpui::{
+    anchored, div, img, point, prelude::*, px, Corner, ObjectFit, RenderImage, StyledImage,
+};
 
 use crate::overlay_state::OverlayRect;
 use crate::theme::ThemeTokens;
@@ -45,33 +47,51 @@ fn dim_outside(rect: OverlayRect, viewport: (f32, f32)) -> impl IntoElement {
     )
 }
 
-/// 选区描边（1px 强调色）与右下角的 `{width} x {height}` 标签。
-fn selection_outline(rect: OverlayRect, theme: ThemeTokens) -> impl IntoElement {
-    let label = format!(
-        "{} x {}",
-        rect.width.round() as i64,
-        rect.height.round() as i64
-    );
-    div()
-        .absolute()
-        .left(px(rect.left))
-        .top(px(rect.top))
-        .w(px(rect.width))
-        .h(px(rect.height))
-        .border_1()
-        .border_color(theme.accent)
+/// 选区只约束描边。尺寸标签按自身内容测量，避免很小的选区把文字挤出视口。
+fn selection_outline(
+    rect: OverlayRect,
+    (width, height): (u32, u32),
+    viewport: (f32, f32),
+    theme: ThemeTokens,
+) -> impl IntoElement {
+    let right = rect.left + rect.width;
+    let bottom = rect.top + rect.height;
+    let (corner, y) = if bottom + 32. <= viewport.1 {
+        (Corner::TopRight, bottom + 4.)
+    } else if rect.top >= 32. {
+        (Corner::BottomRight, rect.top - 4.)
+    } else {
+        (Corner::BottomRight, bottom - 4.)
+    };
+    let label = anchored()
+        .anchor(corner)
+        .position(point(px(right - 4.), px(y)))
+        .snap_to_window_with_margin(px(4.))
         .child(
             div()
-                .absolute()
-                .bottom(px(4.))
-                .right(px(4.))
                 .px(px(4.))
                 .py(px(2.))
                 .bg(theme.surface)
                 .text_xs()
                 .text_color(theme.text_1)
-                .child(label),
+                .whitespace_nowrap()
+                .debug_selector(|| "ocr-selection-size".into())
+                .child(format!("{width} x {height}")),
+        );
+    div()
+        .absolute()
+        .size_full()
+        .child(
+            div()
+                .absolute()
+                .left(px(rect.left))
+                .top(px(rect.top))
+                .w(px(rect.width))
+                .h(px(rect.height))
+                .border_1()
+                .border_color(theme.accent),
         )
+        .child(label)
 }
 
 /// 绘制选区层：`frame` 为冻结帧，`selection` 为当前拖拽中的规范化选区。
@@ -79,22 +99,29 @@ fn selection_outline(rect: OverlayRect, theme: ThemeTokens) -> impl IntoElement 
 /// 冻结帧拉伸铺满窗口；未拖拽时整体压暗，拖拽后仅压暗选区之外的区域。
 pub fn render_selection_layer(
     frame: Option<Arc<RenderImage>>,
-    selection: Option<OverlayRect>,
+    selection: Option<(OverlayRect, (u32, u32))>,
     viewport: (f32, f32),
     theme: ThemeTokens,
 ) -> impl IntoElement {
     let mut root = div().size_full().relative();
     if let Some(frame) = frame {
-        root = root.child(img(frame).size_full().object_fit(ObjectFit::Fill));
+        root = root.child(
+            img(frame)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .object_fit(ObjectFit::Fill),
+        );
     } else {
         root = root.bg(theme.bg_app);
     }
     let dimmer = match selection {
-        Some(rect) => div().size_full().child(dim_outside(rect, viewport)),
+        Some((rect, _)) => div().size_full().child(dim_outside(rect, viewport)),
         None => div().size_full().bg(selection_dim()),
     };
     root.child(dimmer)
-        .children(selection.map(|rect| selection_outline(rect, theme)))
+        .children(selection.map(|(rect, size)| selection_outline(rect, size, viewport, theme)))
 }
 
 #[cfg(test)]
@@ -102,6 +129,42 @@ mod tests {
     use super::*;
 
     const VIEWPORT: (f32, f32) = (800.0, 600.0);
+
+    #[gpui::test]
+    fn size_label_stays_visible_for_tiny_and_full_width_drags(cx: &mut gpui::TestAppContext) {
+        use crate::windows::ocr_overlay::OcrOverlayWindow;
+        use gpui::{point, size, Modifiers, MouseButton};
+        for (w, h) in [(320., 480.), (1920., 1080.)] {
+            let (_, win) =
+                cx.add_window_view(|window, cx| OcrOverlayWindow::new(None, None, window, cx));
+            win.simulate_resize(size(px(w), px(h)));
+            win.run_until_parked();
+            win.simulate_mouse_down(
+                point(px(1.), px(1.)),
+                MouseButton::Left,
+                Modifiers::default(),
+            );
+            for (x, y) in [(9., 9.), (w - 1., 9.), (w - 1., h - 1.)] {
+                win.simulate_mouse_move(
+                    point(px(x), px(y)),
+                    Some(MouseButton::Left),
+                    Modifiers::default(),
+                );
+                win.refresh().unwrap();
+                win.run_until_parked();
+                let label = win.debug_bounds("ocr-selection-size").unwrap();
+                assert!(label.left() >= px(0.) && label.top() >= px(0.), "{label:?}");
+                assert!(
+                    label.right() <= px(w) && label.bottom() <= px(h),
+                    "{label:?}"
+                );
+                assert!(
+                    label.size.height <= px(30.) && label.size.width > px(20.),
+                    "{label:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn dim_rects_cover_viewport_minus_selection() {

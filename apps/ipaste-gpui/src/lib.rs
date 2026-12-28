@@ -3,6 +3,7 @@
 pub mod app;
 pub mod assets;
 pub mod bootstrap;
+mod capture;
 pub mod events;
 pub mod format;
 pub mod i18n;

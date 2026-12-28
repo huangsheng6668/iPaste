@@ -13,8 +13,8 @@
 //     [--out ocr-spike/staging/manifests/ipaste-ocr-windows-x64-fast.json]
 //
 // Output: manifest JSON on stdout (or written to --out) matching the shape
-// validated by src-tauri/src/ocr/installer.rs::validate_ocr_manifest and the
-// camelCase serde structs in src-tauri/src/models.rs (OcrManifest*).
+// parsed by PublishedManifest in crates/ipaste-ocr/src/installer/source.rs
+// and checked by validate_model_manifest in installer/manifest.rs.
 //
 // Contract enforced here (fail fast before publishing):
 //   engine.id       = "paddle"                       (installer OCR_ENGINE_ID)

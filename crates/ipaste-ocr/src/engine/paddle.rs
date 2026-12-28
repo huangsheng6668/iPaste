@@ -107,10 +107,17 @@ impl OcrEnginePort for PaddleEngine {
         request: &OcrRequest,
         cancel_flag: &AtomicBool,
     ) -> Result<OcrResult, OcrError> {
-        if cancel_flag.load(Ordering::SeqCst) {
-            return Err(OcrError::Cancelled);
-        }
-        if !paddle_models_installed(&self.ocr_root, self.mode) {
+        let check_cancelled = || {
+            if cancel_flag.load(Ordering::Acquire) {
+                Err(OcrError::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        check_cancelled()?;
+        let installed = paddle_models_installed(&self.ocr_root, self.mode);
+        check_cancelled()?;
+        if !installed {
             return Err(OcrError::ModelNotInstalled);
         }
 
@@ -120,8 +127,10 @@ impl OcrEnginePort for PaddleEngine {
             1.0,
             ImageLimits::default(),
         )?;
+        check_cancelled()?;
         let decoded =
             image::load_from_memory(&validated.bytes).map_err(|_| OcrError::InvalidImageFormat)?;
+        check_cancelled()?;
         let (width, height) = (decoded.width(), decoded.height());
 
         // 超长边先等比缩到 PADDLE_MAX_SIDE 内推理，识别后按倒数系数把行框还原到原图坐标
@@ -134,10 +143,13 @@ impl OcrEnginePort for PaddleEngine {
         };
 
         // 输入全部校验并解码通过后才加载模型权重：非法输入不付 MNN 加载代价
+        check_cancelled()?;
         let engine = self.acquire_engine()?;
+        check_cancelled()?;
 
-        let items = engine
-            .recognize_with_options(&working_image, &self.recognize_options())
+        let items = engine.recognize_with_options(&working_image, &self.recognize_options());
+        check_cancelled()?;
+        let items = items
             .map_err(|error| OcrError::EngineFailed(format!("PaddleOCR 识别失败：{error}")))?;
 
         let mut lines: Vec<PaddleLine> = items
@@ -164,6 +176,7 @@ impl OcrEnginePort for PaddleEngine {
             .collect::<Vec<_>>()
             .join("\n");
 
+        check_cancelled()?;
         Ok(OcrResult {
             generation: request.generation,
             text,
@@ -208,5 +221,11 @@ mod tests {
             .recognize(&request, &AtomicBool::new(false))
             .unwrap_err();
         assert_eq!(error, OcrError::ModelNotInstalled);
+        assert_eq!(
+            engine
+                .recognize(&request, &AtomicBool::new(true))
+                .unwrap_err(),
+            OcrError::Cancelled
+        );
     }
 }

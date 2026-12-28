@@ -1,4 +1,4 @@
-//! 纯前端对照搜索与类型计数语义（对齐 `src/lib/clipSearch.ts` 与 `ipaste-core` SQL 查询）。
+//! 面板搜索与类型计数语义（对齐 `ipaste-core` SQL 查询）。
 
 use ipaste_core::model::{Category, CategoryItem, ClipItem};
 
@@ -69,30 +69,33 @@ pub fn matches_type(clip_type: &str, filter: TypeFilter) -> bool {
     }
 }
 
-/// 与 `src/lib/clipSearch.ts` & `store/clips.rs` 完全一致的子串匹配：
+/// 与 `store/clips.rs` 完全一致的子串匹配：
 /// - 图片行不匹配文件路径 `text`，改用 `"图片 image"` 标签与 `display_name`/`preview_text`；
 /// - 文本/链接/颜色行匹配 `display_name`、`preview_text`、`clip_type` 与 `text`。
 pub fn matches_item(item: &SearchItem<'_>, raw_query: &str) -> bool {
-    let query = normalize_query(raw_query);
+    matches_normalized(item, &normalize_query(raw_query))
+}
+
+pub(crate) fn matches_normalized(item: &SearchItem<'_>, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
     if item
         .display_name
-        .is_some_and(|name| name.to_lowercase().contains(&query))
+        .is_some_and(|name| name.to_lowercase().contains(query))
     {
         return true;
     }
-    if item.preview_text.to_lowercase().contains(&query) {
+    if item.preview_text.to_lowercase().contains(query) {
         return true;
     }
-    if item.clip_type.to_lowercase().contains(&query) {
+    if item.clip_type.to_lowercase().contains(query) {
         return true;
     }
     if item.clip_type == "image" {
-        "图片 image".contains(&query)
+        "图片 image".contains(query)
     } else {
-        item.text.to_lowercase().contains(&query)
+        item.text.to_lowercase().contains(query)
     }
 }
 
@@ -108,11 +111,12 @@ pub fn count_by_type<'a>(
     raw_query: &str,
     filter: TypeFilter,
 ) -> TypeCounts {
+    let query = normalize_query(raw_query);
     let mut total = 0usize;
     let mut text = 0usize;
     let mut image = 0usize;
     for item in items {
-        if !matches_item(&item, raw_query) {
+        if !matches_normalized(&item, &query) {
             continue;
         }
         if item.clip_type == "image" {
@@ -138,9 +142,10 @@ pub fn filter_history_or_fallback<'a>(
     Vec<&'a ClipItem>,
     Vec<(&'a Category, Vec<&'a CategoryItem>)>,
 ) {
+    let query = normalize_query(raw_query);
     let hist_hits: Vec<&ClipItem> = history
         .iter()
-        .filter(|c| matches_type(&c.clip_type, filter) && matches_item(&(*c).into(), raw_query))
+        .filter(|c| matches_type(&c.clip_type, filter) && matches_normalized(&(*c).into(), &query))
         .collect();
     if !hist_hits.is_empty() {
         return (hist_hits, Vec::new());
@@ -153,7 +158,7 @@ pub fn filter_history_or_fallback<'a>(
             .filter(|i| {
                 i.category_id == cat.id
                     && matches_type(&i.clip_type, filter)
-                    && matches_item(&(*i).into(), raw_query)
+                    && matches_normalized(&(*i).into(), &query)
             })
             .collect();
         if !hits.is_empty() {

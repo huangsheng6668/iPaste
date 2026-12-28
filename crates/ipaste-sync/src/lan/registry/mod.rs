@@ -51,8 +51,10 @@ use ipaste_core::store::Store;
 
 mod device_admin;
 mod link;
+mod manual;
 pub(super) mod pairing;
 mod sender;
+pub use manual::ManualClip;
 
 #[cfg(test)]
 mod tests;
@@ -662,6 +664,14 @@ pub(crate) fn max_sendable_image_bytes() -> u64 {
 ///   `data:image/png;base64,...`（对端机器上不存在该文件），接收侧
 ///   `captured_item_from_payload` 能解码。
 pub(crate) fn build_send_payload(clip_type: &str, text: &str) -> Result<Vec<u8>, String> {
+    checked_payload(clip_type, text, None)
+}
+
+fn checked_payload(
+    clip_type: &str,
+    text: &str,
+    expected_image_hash: Option<&str>,
+) -> Result<Vec<u8>, String> {
     if clip_type == "image" {
         // 读文件前先查大小：超限文件编码后必被对端拒收，整文件读入只浪费内存
         let file_len = std::fs::metadata(text)
@@ -671,6 +681,9 @@ pub(crate) fn build_send_payload(clip_type: &str, text: &str) -> Result<Vec<u8>,
             return Err(format!("图片文件过大（{file_len} 字节），超出同步单帧上限"));
         }
         let bytes = std::fs::read(text).map_err(|e| format!("读取图片文件失败：{e}"))?;
+        if expected_image_hash.is_some_and(|hash| ipaste_core::util::hash_bytes(&bytes) != hash) {
+            return Err("图片内容已改变，请重新选择".into());
+        }
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         Ok(format!("data:image/png;base64,{b64}").into_bytes())
     } else {

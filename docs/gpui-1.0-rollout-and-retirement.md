@@ -1,31 +1,20 @@
-# iPaste 原生 GPUI 1.0.0 灰度发布、实机冒烟与兼容期后旧目录退役手册
+# iPaste 原生桌面发布与旧工程退役记录
 
-> 范围：本手册对应 `gpui-migration` 分支的双轨阶段。在兼容窗口关闭前，**保留** `src/`、`src-tauri/`、Vue/Vite/Tauri 配置及 `.github/workflows/release.yml`，不得提前删除。
+2026-12-29 · v1.14.6 工作区 · Windows x64 本地回归
 
-## 1. 双轨版本策略（防 Semver 降级拒绝）
+## 1. 桌面入口与更新兼容
 
-| 轨道 | 包含包 | 当前版本 | 发布 Tag 前缀 | 更新清单路径 | GitHub `latest` |
-| --- | --- | --- | --- | --- | --- |
-| 原生 GPUI 轨 | `ipaste-gpui`, `ipaste-core`, `ipaste-platform`, `ipaste-ocr`, `ipaste-sync`, `ipaste-updater` | `1.0.0` | `iPaste-gpui-preview-v` / `iPaste-gpui-v` | `native/preview/manifest.json` / `native/latest.json` | 否 |
-| 旧 Tauri 桥接轨 | `ipaste` (`package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`) | `1.12.1` | `iPaste-v` | `latest.json` | 是 |
+[桌面端](../apps/ipaste-gpui/)是唯一应用入口。原 Vue 前端、Tauri 工程和 TypeScript 绑定生成流程已经移除。图标统一来自 [assets/icons](../assets/icons/)。[七个工作区成员](../Cargo.toml)共享根目录的 Cargo.lock 和构建目录。版本由 `npm run release` 统一核对和更新，该命令本身不推送标签。
 
-原因：已安装旧版 Tauri 用户处于 `1.12.1`，若将旧 Tauri 轨道强行改写为 `1.0.0`，`tauri-plugin-updater` 与 `ipaste-updater` 会按 Semver 规则将其判为降级（`1.0.0 < 1.12.1`）而拒装。兼容期内维持双轨，待兼容窗口关闭后统一收口到原生 GPUI `1.x` 轨道。
+| 通道 | GitHub Release 标签 | 镜像清单 | 用途 |
+| --- | --- | --- | --- |
+| `stable` | `iPaste-v<版本>` | `latest.json` | [稳定版流程](../.github/workflows/release.yml)由 `v<版本>` 标签触发，兼容旧客户端的六个平台键 |
+| `native-gpui-preview` | `iPaste-gpui-preview-v<版本>` | `native/preview/manifest.json` | 独立预览，按目标三元组提供安装包 |
+| `native-gpui` | `iPaste-gpui-v<版本>` | `native/latest.json` | [独立发布流程](../.github/workflows/release-native-gpui.yml)，使用 targets 清单 |
 
-版本维护命令：
-
-```powershell
-# 仅升原生 GPUI 轨道（例如 1.0.0 -> 1.0.1）
-node scripts/bump-version.mjs --track native
-
-# 仅升旧 Tauri 桥接轨道（例如 1.12.1 -> 1.12.2）
-node scripts/bump-version.mjs --track legacy
-```
-
-独立原生工作流：[.github/workflows/release-native-gpui.yml](../.github/workflows/release-native-gpui.yml)
-- 手动 `workflow_dispatch` 默认 `dry_run=true`（只构建并上传三平台 workflow artifacts，不创建 Release、不写 R2）。
-- 正式/预览发布使用独立 Secret `IPASTE_NATIVE_UPDATER_R2_ENDPOINT` 与 `IPASTE_NATIVE_SIGNING_PRIVATE_KEY`，由 `scripts/lib/release-channels.mjs` 强制阻止覆写根目录 `latest.json`。
-
----
+- 旧流水线参数 `legacy-tauri` 仍可解析为 `stable`。稳定版沿用既有更新公钥、版本签名和下载路径。签名使用 `@tauri-apps/cli` 的 signer 子命令。直接构建桌面应用只需要 Rust 和各平台原生依赖。
+- Windows 安装包沿用原安装目录和可执行文件名。用户数据目录沿用 `com.ipaste.desktop`，凭据服务沿用 `iPaste`。保留旧进程检查、迁移租约和备份恢复，禁止自动执行或清理旧快捷动作。
+- 升级故障时先保留数据库、附件和迁移备份，记录失败阶段。使用隔离副本验证恢复，禁止直接用旧程序打开已迁移的生产库。需要回查旧实现时使用退役前的 Git 历史。
 
 ## 2. Windows x64 与 macOS 实机隔离冒烟命令
 
@@ -50,8 +39,8 @@ node scripts/native-migration-bench.mjs --generate --size 5000 --out "$env:TEMP\
 ### 2.2 macOS（Intel `x86_64-apple-darwin` & Apple Silicon `aarch64-apple-darwin`）
 
 ```bash
-# 从 release-native-gpui.yml workflow artifact 下载对应架构的 .app.tar.gz 解压后：
-APP_BIN="./iPaste.app/Contents/MacOS/ipaste-gpui"
+# 稳定版使用 iPaste。独立通道产物使用 ipaste-gpui。
+APP_BIN="./iPaste.app/Contents/MacOS/iPaste"
 "$APP_BIN" --seed-demo --data-dir "/tmp/ipaste-gpui-smoke-demo"
 
 node scripts/native-migration-bench.mjs --generate --size 5000 --out "/tmp/ipaste-gpui-smoke-5k"
@@ -65,7 +54,7 @@ node scripts/native-migration-bench.mjs --generate --size 5000 --out "/tmp/ipast
 - [ ] **CJK 输入法**：拼音/假名组合期间按 `Escape` 仅取消组合，不清空查询或关窗；非组合态 `Escape` 先清空搜索词、再按才关闭面板。
 - [ ] **检索与分类**：中文/日文/英文/代码搜索走后台 worker，不阻塞输入；点击分类标签和类型筛选条计数准确。
 - [ ] **查看器**：按 `Space` 打开当前选中条目，确认正文/图片元数据加载正常。
-- [ ] **设置窗口**：`Ctrl/Cmd+,` 或底部 `Settings` 按钮打开；左侧 7 个导航项可点击切换，`About` 页显示版本 `1.0.0` 与 `native-gpui-preview` 通道。
+- [ ] **设置窗口**：`Ctrl/Cmd+,` 或底部 `Settings` 按钮打开；检查导航可切换，「关于」页的版本与当前构建一致。
 - [ ] **LAN 同步 / 更新弹窗**：`Ctrl/Cmd+Shift+L` 或底部 `Sync` / `Update` 按钮可正常打开与关闭。
 - [ ] **退出清理**：关闭全部窗口后进程干净退出，无孤儿后台进程或残留锁文件。
 
@@ -94,22 +83,14 @@ node scripts/native-migration-bench.mjs --bench-sqlite --sizes 1000,5000,50000 -
 }
 ```
 
-输出格式：`{"event":"first_interactive_frame","version":"1.0.0","clips_loaded":...,"elapsed_ms":...}`。
+输出格式：`{"event":"first_interactive_frame","version":"1.14.6","clips_loaded":...,"elapsed_ms":...}`。
 
 ---
 
-## 4. 兼容窗口结束后的旧 Vue/Tauri 退役清单（Task 7 — 暂勿执行）
+## 4. 验收边界
 
-仅当以下前置条件全部满足并获明确批准后才执行：
-
-### 必做前置条件
-1. **抽离 `mocr_engine`（关键依赖）**：当前 `mocr_engine`（`src-tauri/src/bin/mocr_engine.rs`）位于 `src-tauri` Cargo 包内。**删除 `src-tauri/` 之前**，必须先将其独立拆分为工作区 crate（如 `crates/mocr-engine` 或 `apps/mocr-engine`），并同步更新根 `Cargo.toml` 与 `.github/workflows/release-native-gpui.yml` 的 sidecar 构建命令（`-p mocr-engine`），确保 Windows x64 与 macOS Apple Silicon 保留本地 Manga-OCR 能力。
-2. **三端实机签收**：Windows x64、macOS Intel、macOS Apple Silicon 均完成真实数据交接冒烟、IME 验证、权限/更新回滚验证及 A/B/C 性能签收。
-3. **兼容窗口到期**：旧版 Tauri `1.12.x` 桥接期结束，不再需要向旧 `latest.json` 推送桥接更新。
-
-### 到期后移除清单
-- 目录：`src/`、`src-tauri/`（确认 `mocr_engine` 已迁出）
-- 构建与前端配置：`index.html`、`vite.config.ts`、`tsconfig.json`、`eslint.config.js`、`vitest.config.ts`、Vue/Vite/Tauri npm 依赖与 `package.json` 对应脚本
-- 旧 CI/发布流程：`.github/workflows/release.yml` 及 `.github/workflows/ci.yml` 中的旧 Tauri / 前端测试 job
-- 发布脚本收敛：移除 `scripts/configure-updater-endpoints.mjs` 及 `scripts/bump-version.mjs`、`scripts/lib/release-channels.mjs` 中的 `legacy-tauri` 分支
-- 文档同步：更新 `AGENTS.md`、`README.md` 与多语言 `README.*.md` 为原生 GPUI 架构说明
+- [x] Windows x64 的 Debug 和 Release 主程序可独立构建。工作区测试验证 7 个成员的原生依赖、资源、升级路径和隔离数据回归。签名测试使用临时密钥，清单验证使用模拟文件。
+- [x] 使用 5,000 条合成记录完成离屏绘制、3 次窗口重开和 100 次交互采样。离屏结果只覆盖本机渲染与数据路径。
+- [ ] Windows x64、macOS Intel 和 Apple Silicon 分别验证签名安装、旧版升级、权限、真实输入法、跨应用回贴和升级失败恢复。使用专门测试账户和可恢复的数据副本。
+- [ ] 独立 [Manga-OCR 推理进程](../apps/mocr-engine/)在 Windows x64 和 Apple Silicon 上用 `cargo build --locked --release -p mocr-engine --features onnx --bin mocr_engine` 链接。准备 `ocr-spike/mocr-onnx` 模型和参考图后执行 `cargo test --locked -p mocr-engine --features onnx --bin mocr_engine -- --ignored`。GPUI 尚未接入 Manga-OCR 调度。
+- [ ] macOS 截图与 Vision 仍待接入。旧版快捷动作保持停用。三端实机性能对比和发布签收独立跟踪，源码退役未触发发布。

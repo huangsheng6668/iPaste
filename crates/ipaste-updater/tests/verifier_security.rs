@@ -5,10 +5,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpListener;
+#[path = "../../test-support/http_mock.rs"]
+mod http_mock;
+use http_mock::HttpMock;
 use std::sync::atomic::AtomicBool;
-use std::thread;
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -472,18 +472,7 @@ fn rejects_bad_signature() {
 
 #[test]
 fn rejects_untrusted_redirect() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let mut req = [0u8; 1024];
-            let _ = stream.read(&mut req);
-            let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.untrusted/drop.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
-        }
-    });
-
+    let server = HttpMock::new(302, "Location: https://evil.untrusted/drop.exe\r\n", "");
     let tmp = tempfile::tempdir().unwrap();
     let cfg = DownloadConfig {
         max_bytes: 1024,
@@ -493,7 +482,7 @@ fn rejects_untrusted_redirect() {
         allowed_hosts: vec!["127.0.0.1".into()],
     };
     let err = download_to_staging(
-        &format!("http://{addr}/pkg.bin"),
+        &format!("{}/pkg.bin", server.url),
         tmp.path(),
         "pkg.bin",
         &cfg,
@@ -502,6 +491,7 @@ fn rejects_untrusted_redirect() {
     )
     .unwrap_err();
     assert_eq!(err, DownloadError::RedirectRejected(302));
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[test]
@@ -558,16 +548,27 @@ fn legacy_tauri_signed_version_policy_and_repo_pubkey_remain_compatible() {
 }
 
 #[test]
-fn legacy_tauri_and_native_gpui_channels_are_distinct() {
-    assert!(!UpdateChannel::LegacyTauriChannel.is_native_gpui());
-    assert!(UpdateChannel::NativeGpuiPreview.is_native_gpui());
-    assert!(UpdateChannel::NativeGpuiChannel.is_native_gpui());
+fn stable_channel_accepts_historical_ids_and_keeps_update_paths() {
+    for id in ["stable", "legacy-tauri", "legacy-tauri-channel"] {
+        let channel: UpdateChannel = serde_json::from_value(serde_json::json!(id)).unwrap();
+        assert_eq!(channel, UpdateChannel::Stable);
+        assert_eq!(channel.as_str(), "stable");
+        assert_eq!(channel.manifest_rel_path(), "latest.json");
+        assert_eq!(channel.release_tag_prefix(), "iPaste-v");
+    }
+}
+
+#[test]
+fn stable_and_target_manifests_are_distinct() {
+    assert!(!UpdateChannel::Stable.uses_target_manifest());
+    assert!(UpdateChannel::NativeGpuiPreview.uses_target_manifest());
+    assert!(UpdateChannel::NativeGpuiChannel.uses_target_manifest());
     assert_ne!(
-        UpdateChannel::LegacyTauriChannel.manifest_rel_path(),
+        UpdateChannel::Stable.manifest_rel_path(),
         UpdateChannel::NativeGpuiPreview.manifest_rel_path()
     );
     assert_ne!(
-        UpdateChannel::LegacyTauriChannel.manifest_rel_path(),
+        UpdateChannel::Stable.manifest_rel_path(),
         UpdateChannel::NativeGpuiChannel.manifest_rel_path()
     );
     assert_ne!(

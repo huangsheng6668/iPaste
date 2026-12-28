@@ -8,6 +8,9 @@ use gpui::{rgb, Rgba};
 pub fn parse_hex_color(raw: &str) -> Option<(u8, u8, u8)> {
     let trimmed = raw.trim();
     let hex = trimmed.strip_prefix('#')?;
+    if !matches!(hex.len(), 3 | 6) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
     match hex.len() {
         3 => {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
@@ -148,8 +151,8 @@ pub fn is_code_snippet(clip_type: &str, text: &str) -> bool {
     if code_prefixes.iter().any(|p| trimmed.starts_with(p)) {
         return true;
     }
-    (trimmed.contains("() {") || trimmed.contains("=> {") || trimmed.contains("::"))
-        && trimmed.contains(';')
+    trimmed.contains(';')
+        && (trimmed.contains("() {") || trimmed.contains("=> {") || trimmed.contains("::"))
 }
 
 /// 列表行紧凑统计元信息（如 `"52 字符"`、`"4 行 · 86 字符"`、域名或色值）。
@@ -172,21 +175,16 @@ pub fn clip_metric_text(clip_type: &str, text: &str, zh: bool) -> String {
             }
         }
         "link" => extract_hostname(text),
-        _ => {
-            let chars = text.chars().count();
-            let lines = text.lines().count().max(1);
-            if lines > 1 {
-                if zh {
-                    format!("{lines} 行 · {chars} 字符")
-                } else {
-                    format!("{lines} lines · {chars} chars")
-                }
-            } else if zh {
-                format!("{chars} 字符")
-            } else {
-                format!("{chars} chars")
-            }
-        }
+        _ => text_metric(text.chars().count(), text.lines().count().max(1), zh),
+    }
+}
+
+pub(crate) fn text_metric(chars: usize, lines: usize, zh: bool) -> String {
+    match (zh, lines > 1) {
+        (true, true) => format!("{lines} 行 · {chars} 字符"),
+        (false, true) => format!("{lines} lines · {chars} chars"),
+        (true, false) => format!("{chars} 字符"),
+        (false, false) => format!("{chars} chars"),
     }
 }
 
@@ -311,6 +309,9 @@ mod tests {
         assert_eq!(parse_hex_color("#0F766E"), Some((15, 118, 110)));
         assert_eq!(parse_hex_color(" #0f8 "), Some((0, 255, 136)));
         assert_eq!(parse_hex_color("invalid"), None);
+        for malformed in ["#中", "#中文", "#éa", "#+1+2+3"] {
+            assert_eq!(parse_hex_color(malformed), None);
+        }
         assert_eq!(color_hex_string(15, 118, 110), "#0F766E");
         assert_eq!(color_rgb_string(15, 118, 110), "rgb(15, 118, 110)");
         assert_eq!(color_hsl_string(15, 118, 110), "hsl(175, 77%, 26%)");

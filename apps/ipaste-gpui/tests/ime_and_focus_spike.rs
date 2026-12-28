@@ -352,3 +352,182 @@ fn single_line_input_scrolls_horizontally_to_keep_caret_visible(cx: &mut TestApp
 fn current_text(view: &Entity<TextInputWindow>, cx: &mut VisualTestContext) -> String {
     cx.read(|app| view.read(app).text().to_owned())
 }
+
+#[gpui::test]
+fn composition_cannot_replace_the_clipboard_or_be_overwritten_by_paste(cx: &mut TestAppContext) {
+    cx.update(bind_keys);
+    let (input, win) = cx.add_window_view(TextInputWindow::new);
+    win.update(|window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("synthetic".into()));
+        input.update(cx, |i, cx| {
+            i.set_text("原文", cx);
+            i.replace_and_mark_text_in_range(Some(0..2), "候选", Some(0..2), window, cx);
+        });
+    });
+    win.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a cmd-c cmd-x cmd-v"
+    } else {
+        "ctrl-a ctrl-c ctrl-x ctrl-v"
+    });
+    win.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "synthetic"
+        );
+        assert_eq!(input.read(cx).marked_text(), Some("候选"));
+    });
+    win.simulate_keystrokes("escape");
+    assert_eq!(current_text(&input, win), "原文");
+}
+
+#[gpui::test]
+fn focus_change_restores_selection_and_cancels_only_the_open_composition(cx: &mut TestAppContext) {
+    struct Fields(Entity<TextInputWindow>, Entity<TextInputWindow>);
+    impl Render for Fields {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().child(self.0.clone()).child(self.1.clone())
+        }
+    }
+    cx.update(bind_keys);
+    let (host, win) = cx.add_window_view(|w, cx| {
+        let first = cx.new(TextInputWindow::new_embedded_detached);
+        let other = cx.new(|cx| TextInputWindow::new_embedded(w, cx));
+        w.focus(&first.read(cx).focus_handle(cx));
+        Fields(first, other)
+    });
+    let (input, other) = win.read(|a| (host.read(a).0.clone(), host.read(a).1.clone()));
+    win.update(|w, _| w.activate_window());
+    win.run_until_parked();
+    assert!(win.update(|w, _| w.is_window_active()));
+    win.simulate_input("原文");
+    win.simulate_keystrokes("shift-left");
+    win.update(|w, cx| {
+        input.update(cx, |i, cx| {
+            i.replace_and_mark_text_in_range(None, "かな", None, w, cx)
+        });
+        w.focus(&other.read(cx).focus_handle(cx));
+        // The old handler is still registered until the next paint.
+        input.update(cx, |i, cx| i.unmark_text(w, cx));
+    });
+    win.run_until_parked();
+    assert_eq!(current_text(&input, win), "原文");
+    win.update(|w, cx| {
+        input.update(cx, |i, cx| {
+            assert!(!i.is_composing());
+            assert_eq!(i.selected_text_range(false, w, cx).unwrap().range, 1..2);
+            i.replace_and_mark_text_in_range(None, "chi", None, w, cx);
+            i.replace_text_in_range(None, "迟", w, cx);
+            assert_eq!(
+                i.text(),
+                "原文",
+                "a blurred field accepted a late IME result"
+            );
+        });
+        other.update(cx, |i, cx| {
+            i.replace_and_mark_text_in_range(None, "確定", None, w, cx);
+            i.unmark_text(w, cx);
+        });
+        w.focus(&input.read(cx).focus_handle(cx));
+    });
+    win.run_until_parked();
+    assert_eq!(current_text(&other, win), "確定");
+    win.simulate_input("稿");
+    assert_eq!(current_text(&input, win), "原稿");
+}
+
+#[gpui::test]
+fn repeated_ime_cancel_preserves_the_selection_but_delete_and_cut_still_work(
+    cx: &mut TestAppContext,
+) {
+    cx.update(bind_keys);
+    let (view, win) = cx.add_window_view(TextInputWindow::new);
+    win.simulate_input("原😀文");
+    win.simulate_keystrokes("shift-left shift-left");
+    win.update(|w, cx| {
+        view.update(cx, |i, cx| {
+            i.replace_and_mark_text_in_range(None, "zhong", Some(3..3), w, cx);
+            i.replace_and_mark_text_in_range(None, "", None, w, cx);
+            // An empty Windows IME message can follow the end of composition.
+            i.replace_text_in_range(None, "", w, cx);
+            assert_eq!(i.text(), "原😀文");
+            let selected = i.selected_text_range(false, w, cx).unwrap();
+            assert_eq!(selected.range, 1..4);
+            assert!(selected.reversed);
+        })
+    });
+    win.simulate_keystrokes("delete");
+    assert_eq!(current_text(&view, win), "原");
+    win.simulate_input("文");
+    win.simulate_keystrokes("shift-left");
+    win.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-x"
+    } else {
+        "ctrl-x"
+    });
+    assert_eq!(current_text(&view, win), "原");
+    win.simulate_keystrokes("backspace");
+    assert_eq!(current_text(&view, win), "");
+    win.simulate_input("新记录");
+    win.update(|w, cx| view.update(cx, |i, cx| i.replace_text_in_range(Some(1..3), "", w, cx)));
+    assert_eq!(current_text(&view, win), "新");
+}
+
+#[gpui::test]
+fn masked_ime_anchor_tracks_the_drawn_bullets_instead_of_source_bytes(cx: &mut TestAppContext) {
+    let (view, win) = cx.add_window_view(TextInputWindow::new);
+    let mut anchor = |text: &str| {
+        win.update(|_, cx| {
+            view.update(cx, |i, cx| {
+                i.set_masked(true);
+                i.set_text(text, cx);
+            })
+        });
+        win.run_until_parked();
+        win.update(|w, cx| {
+            view.update(cx, |i, cx| {
+                let bounds = i.last_bounds().unwrap();
+                let caret = text.chars().take(4).map(char::len_utf16).sum::<usize>();
+                i.bounds_for_range(caret..caret, bounds, w, cx)
+                    .unwrap()
+                    .left()
+            })
+        })
+    };
+    let expected = anchor("甲乙丙丁字");
+    assert_eq!(anchor("abcd字"), expected);
+    assert_eq!(anchor("甲a乙b字"), expected);
+    assert_eq!(anchor("a😀汉b字"), expected);
+}
+
+#[gpui::test]
+fn inactive_input_rejects_late_edit_and_clipboard_actions(cx: &mut TestAppContext) {
+    cx.update(bind_keys);
+    let (input, win) = cx.add_window_view(TextInputWindow::new);
+    win.update(|w, cx| {
+        w.activate_window();
+        cx.write_to_clipboard(ClipboardItem::new_string("synthetic".into()));
+    });
+    win.run_until_parked();
+    win.simulate_input("中文😀");
+    win.simulate_keystrokes("shift-left");
+    let (_, other) = win.cx.add_window_view(TextInputWindow::new);
+    other.update(|w, _| w.activate_window());
+    win.run_until_parked();
+    assert!(!win.update(|w, _| w.is_window_active()));
+    win.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-x backspace"
+    } else {
+        "ctrl-x backspace"
+    });
+    assert_eq!(current_text(&input, win), "中文😀");
+    win.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "synthetic"
+        )
+    });
+    win.update(|w, _| w.activate_window());
+    win.run_until_parked();
+    win.simulate_input("续");
+    assert_eq!(current_text(&input, win), "中文续");
+}

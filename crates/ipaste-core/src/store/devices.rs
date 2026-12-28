@@ -1,6 +1,6 @@
 //! 跨设备同步用到的存储方法：`paired_devices` 信任表、自动推送与中继设置、接收分组条目入库。
 //!
-//! SQL 与旧 Tauri 版 `src-tauri/src/store/devices.rs`、`settings/{read,write}.rs`、
+//! SQL 与旧 Tauri 版 `store/devices.rs`、`settings/{read,write}.rs`、
 //! `categories/received.rs` 逐语句一致——两版应用共用同一个数据库文件。
 
 use chrono::Utc;

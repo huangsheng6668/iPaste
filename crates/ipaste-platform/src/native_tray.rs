@@ -5,10 +5,10 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[cfg(target_os = "windows")]
-const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../src-tauri/icons/tray-icon-windows.png");
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/tray-icon-windows.png");
 
 #[cfg(not(target_os = "windows"))]
-const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../src-tauri/icons/tray-icon.png");
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/tray-icon.png");
 
 /// 固定 Windows 托盘图标 GUID，确保跨版本覆盖升级后保留用户任务栏固定状态。
 #[cfg(target_os = "windows")]
@@ -17,70 +17,71 @@ const WINDOWS_TRAY_GUID: u128 = 0x7a9e_4b21_8c34_4d1f_9b6a_11f2_0e3c_8a41;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleMainPanel,
+    ToggleCapture,
     OpenSettings,
     OpenLanSync,
     CheckUpdates,
     Quit,
 }
 
+impl TrayAction {
+    fn label(self, zh: bool, paused: bool) -> &'static str {
+        let (cn, en) = match self {
+            Self::ToggleMainPanel => ("显示 / 隐藏主面板", "Show / Hide Panel"),
+            Self::ToggleCapture if paused => ("恢复捕获", "Resume capture"),
+            Self::ToggleCapture => ("暂停捕获", "Pause capture"),
+            Self::OpenSettings => ("设置...", "Settings..."),
+            Self::OpenLanSync => ("跨设备同步...", "Device Sync..."),
+            Self::CheckUpdates => ("检查更新...", "Check for Updates..."),
+            Self::Quit => ("退出 iPaste", "Quit iPaste"),
+        };
+        if zh {
+            cn
+        } else {
+            en
+        }
+    }
+}
+
 pub struct NativeTrayHost {
-    _tray: TrayIcon,
-    id_toggle: MenuId,
-    id_settings: MenuId,
-    id_lan_sync: MenuId,
-    id_updates: MenuId,
-    id_quit: MenuId,
+    tray: TrayIcon,
+    items: [(TrayAction, MenuItem); 6],
+}
+
+fn map_menu(bindings: &[(MenuId, TrayAction)], id: &MenuId) -> Option<TrayAction> {
+    bindings
+        .iter()
+        .find(|(key, _)| key == id)
+        .map(|(_, action)| *action)
 }
 
 impl NativeTrayHost {
-    pub fn new(zh: bool) -> Result<Self, AppError> {
+    /// Install the process-wide handlers before building the first tray icon.
+    /// Only plain actions cross threads. Menu items stay on the GPUI thread.
+    pub fn new(
+        zh: bool,
+        send: impl Fn(TrayAction) + Send + Sync + 'static,
+    ) -> Result<Self, AppError> {
         let icon = load_embedded_tray_icon()?;
-
-        let item_toggle = MenuItem::new(
-            if zh {
-                "显示 / 隐藏主面板"
-            } else {
-                "Show / Hide Panel"
-            },
-            true,
-            None,
-        );
-        let item_settings = MenuItem::new(if zh { "设置..." } else { "Settings..." }, true, None);
-        let item_lan_sync = MenuItem::new(
-            if zh {
-                "跨设备同步..."
-            } else {
-                "Device Sync..."
-            },
-            true,
-            None,
-        );
-        let item_updates = MenuItem::new(
-            if zh {
-                "检查更新..."
-            } else {
-                "Check for Updates..."
-            },
-            true,
-            None,
-        );
-        let item_quit = MenuItem::new(if zh { "退出 iPaste" } else { "Quit iPaste" }, true, None);
-
-        let id_toggle = item_toggle.id().clone();
-        let id_settings = item_settings.id().clone();
-        let id_lan_sync = item_lan_sync.id().clone();
-        let id_updates = item_updates.id().clone();
-        let id_quit = item_quit.id().clone();
-
+        let items = [
+            TrayAction::ToggleMainPanel,
+            TrayAction::ToggleCapture,
+            TrayAction::OpenSettings,
+            TrayAction::OpenLanSync,
+            TrayAction::CheckUpdates,
+            TrayAction::Quit,
+        ]
+        .map(|action| (action, MenuItem::new(action.label(zh, false), true, None)));
         let menu = Menu::new();
         menu.append_items(&[
-            &item_toggle,
+            &items[0].1,
+            &items[1].1,
             &PredefinedMenuItem::separator(),
-            &item_settings,
-            &item_lan_sync,
-            &item_updates,
+            &items[2].1,
+            &items[3].1,
+            &items[4].1,
             &PredefinedMenuItem::separator(),
-            &item_quit,
+            &items[5].1,
         ])
         .map_err(|e| AppError::internal(format!("构建系统托盘菜单失败：{e}")))?;
 
@@ -99,47 +100,46 @@ impl NativeTrayHost {
             builder = builder.with_guid(WINDOWS_TRAY_GUID);
         }
 
+        let sender = std::sync::Arc::new(send);
+        let menu_sender = sender.clone();
+        let bindings = items
+            .each_ref()
+            .map(|(action, item)| (item.id().clone(), *action));
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            if let Some(action) = map_menu(&bindings, &event.id) {
+                menu_sender(action);
+            }
+        }));
+        let id = builder.id().clone();
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if event.id() == &id
+                && matches!(
+                    event,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                )
+            {
+                sender(TrayAction::ToggleMainPanel);
+            }
+        }));
+
         let tray = builder
             .build()
             .map_err(|e| AppError::internal(format!("创建系统托盘图标失败：{e}")))?;
-
-        Ok(Self {
-            _tray: tray,
-            id_toggle,
-            id_settings,
-            id_lan_sync,
-            id_updates,
-            id_quit,
-        })
+        Ok(Self { tray, items })
     }
 
-    /// 非阻塞拉取系统托盘点击与右键菜单动作。
-    pub fn poll_actions(&self) -> Vec<TrayAction> {
-        let mut actions = Vec::new();
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = ev
-            {
-                actions.push(TrayAction::ToggleMainPanel);
-            }
+    pub fn set_labels(&self, zh: bool, paused: bool) {
+        for (action, item) in &self.items {
+            item.set_text(action.label(zh, paused));
         }
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == self.id_toggle {
-                actions.push(TrayAction::ToggleMainPanel);
-            } else if ev.id == self.id_settings {
-                actions.push(TrayAction::OpenSettings);
-            } else if ev.id == self.id_lan_sync {
-                actions.push(TrayAction::OpenLanSync);
-            } else if ev.id == self.id_updates {
-                actions.push(TrayAction::CheckUpdates);
-            } else if ev.id == self.id_quit {
-                actions.push(TrayAction::Quit);
-            }
-        }
-        actions
+    }
+
+    pub fn set_status(&self, message: &str) {
+        let _ = self.tray.set_tooltip(Some(message));
     }
 }
 
@@ -150,4 +150,26 @@ fn load_embedded_tray_icon() -> Result<Icon, AppError> {
     let (w, h) = img.dimensions();
     Icon::from_rgba(img.into_raw(), w, h)
         .map_err(|e| AppError::internal(format!("构造托盘图标失败：{e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_ids_do_not_depend_on_the_language_or_capture_state() {
+        let id = MenuId::new("capture");
+        let actions = [(id.clone(), TrayAction::ToggleCapture)];
+        assert_eq!(map_menu(&actions, &id), Some(TrayAction::ToggleCapture));
+        assert_eq!(map_menu(&actions, &MenuId::new("unknown")), None);
+        assert_eq!(TrayAction::ToggleCapture.label(true, true), "恢复捕获");
+        assert_eq!(
+            TrayAction::ToggleCapture.label(false, false),
+            "Pause capture"
+        );
+        assert_eq!(
+            TrayAction::Quit.label(true, false),
+            TrayAction::Quit.label(true, true)
+        );
+    }
 }

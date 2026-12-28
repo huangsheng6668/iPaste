@@ -4,6 +4,8 @@
 //! - 禁用自动重定向（`redirect::Policy::none()`），防止 `Authorization` 头泄露给非预期主机；
 //! - 请求体仅包含选定图像的自适应编码、模型名与 Prompt 消息，严禁夹带历史记录或凭据。
 
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -235,6 +237,34 @@ fn order_profiles(profiles: &[OpenaiOcrProfile], active_profile_id: &str) -> Vec
     list
 }
 
+/// Only expose the error category and OS code to the UI. Endpoint URLs can
+/// contain private paths or query parameters, including in nested errors.
+fn request_error(error: reqwest::Error) -> OcrError {
+    use std::error::Error;
+    let reason = if error.is_timeout() {
+        "请求超时"
+    } else if error.is_connect() {
+        "无法连接 OCR 服务"
+    } else if error.is_body() {
+        "读取响应失败"
+    } else if error.is_builder() {
+        "无法构建请求，请检查接口配置"
+    } else {
+        "网络请求失败"
+    };
+    let mut cause = error.source();
+    while let Some(err) = cause {
+        if let Some(code) = err
+            .downcast_ref::<std::io::Error>()
+            .and_then(|e| e.raw_os_error())
+        {
+            return OcrError::NetworkError(format!("{reason} (OS {code})"));
+        }
+        cause = err.source();
+    }
+    OcrError::NetworkError(reason.to_owned())
+}
+
 pub struct OpenAiOcrClient {
     client: reqwest::blocking::Client,
     max_response_bytes: usize,
@@ -257,7 +287,7 @@ impl OpenAiOcrClient {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
-            .map_err(|e| OcrError::NetworkError(e.to_string()))?;
+            .map_err(request_error)?;
         Ok(Self {
             client,
             max_response_bytes,
@@ -274,60 +304,66 @@ impl OpenAiOcrClient {
         language: OcrLanguage,
         prompts: &[CloudOcrPromptMessage],
     ) -> Result<OcrResult, OcrError> {
+        self.recognize_cancellable(
+            generation,
+            profiles,
+            active_profile_id,
+            image,
+            language,
+            prompts,
+            &AtomicBool::new(false),
+        )
+    }
+
+    /// The caller owns cancellation. Do not start another attempt after a window
+    /// closes, even if the in-flight endpoint responds with a retryable status.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recognize_cancellable(
+        &self,
+        generation: u64,
+        profiles: &[OpenaiOcrProfile],
+        active_profile_id: &str,
+        image: &ValidatedImage,
+        language: OcrLanguage,
+        prompts: &[CloudOcrPromptMessage],
+        cancel: &AtomicBool,
+    ) -> Result<OcrResult, OcrError> {
+        check_cancel(cancel)?;
         let ordered = order_profiles(profiles, active_profile_id);
         if ordered.is_empty() {
             return Err(OcrError::UnsupportedEngine(
                 "未配置可用的 OpenAI 兼容接口".to_string(),
             ));
         }
-
         let data_url = prepare_image_data_url(image);
-        let mut saw_rate_limit = false;
-
-        for profile in &ordered {
+        let text = try_profiles(&ordered, cancel, |profile| {
             let request = build_chat_request(&data_url, language, &profile.model, prompts);
             let url = chat_completions_url(&profile.base_url);
-            match self.send_once(&url, &profile.api_key, &request) {
-                Ok(text) => {
-                    let words = text
-                        .lines()
-                        .filter(|line| !line.trim().is_empty())
-                        .enumerate()
-                        .map(|(idx, line)| OcrWord {
-                            text: line.trim().to_string(),
-                            left: 0.0,
-                            top: 0.0,
-                            width: 0.0,
-                            height: 0.0,
-                            confidence: 99.0,
-                            line_index: idx as i64,
-                            word_index: 0,
-                        })
-                        .collect();
-                    return Ok(OcrResult {
-                        generation,
-                        text: text.trim().to_string(),
-                        detected_languages: vec![language.as_code().to_string()],
-                        engine_id: OcrEngineId::Openai,
-                        words,
-                        error: None,
-                    });
-                }
-                Err(OcrError::RateLimited) => {
-                    saw_rate_limit = true;
-                    continue;
-                }
-                Err(other) => return Err(other),
-            }
-        }
-
-        if saw_rate_limit {
-            Err(OcrError::RateLimited)
-        } else {
-            Err(OcrError::NetworkError(
-                "所有云 OCR 接口均不可用".to_string(),
-            ))
-        }
+            self.send_once(&url, &profile.api_key, &request, cancel)
+        })?;
+        let words = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .enumerate()
+            .map(|(idx, line)| OcrWord {
+                text: line.trim().to_string(),
+                left: 0.0,
+                top: 0.0,
+                width: 0.0,
+                height: 0.0,
+                confidence: 99.0,
+                line_index: idx as i64,
+                word_index: 0,
+            })
+            .collect();
+        Ok(OcrResult {
+            generation,
+            text: text.trim().to_string(),
+            detected_languages: vec![language.as_code().to_string()],
+            engine_id: OcrEngineId::Openai,
+            words,
+            error: None,
+        })
     }
 
     fn send_once(
@@ -335,64 +371,140 @@ impl OpenAiOcrClient {
         url: &str,
         api_key: &str,
         request: &ChatRequest,
+        cancel: &AtomicBool,
     ) -> Result<String, OcrError> {
         let mut builder = self.client.post(url);
         if !api_key.trim().is_empty() {
             builder = builder.bearer_auth(api_key);
         }
-        let response = builder
-            .json(request)
-            .send()
-            .map_err(|e| OcrError::NetworkError(e.to_string()))?;
-
-        let status = response.status().as_u16();
-        if (300..400).contains(&status) {
-            return Err(OcrError::NetworkError(
-                "拒绝跟随跨主机重定向以保护凭据".to_string(),
-            ));
-        }
-        if status == 429 {
-            return Err(OcrError::RateLimited);
-        }
-        if status == 401 || status == 403 {
-            return Err(OcrError::AuthError(status));
-        }
-        if !(200..300).contains(&status) {
-            return Err(OcrError::NetworkError(format!("HTTP {status}")));
-        }
-
-        let bytes = response
-            .bytes()
-            .map_err(|e| OcrError::NetworkError(e.to_string()))?;
-        if bytes.len() > self.max_response_bytes {
-            return Err(OcrError::OversizedPayload {
-                actual: bytes.len(),
-                limit: self.max_response_bytes,
-            });
-        }
-        let parsed: ChatResponse = serde_json::from_slice(&bytes)
-            .map_err(|_| OcrError::NetworkError("响应 JSON 解析失败".to_string()))?;
-        parsed
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message.content)
-            .ok_or_else(|| OcrError::NetworkError("响应缺少 choices".to_string()))
+        let builder = builder.json(request);
+        check_cancel(cancel)?;
+        let response = builder.send().map_err(request_error)?;
+        read_response(
+            response.status().as_u16(),
+            response.content_length(),
+            response,
+            self.max_response_bytes,
+            cancel,
+        )
     }
 }
 
+fn check_cancel(cancel: &AtomicBool) -> Result<(), OcrError> {
+    if cancel.load(Ordering::SeqCst) {
+        Err(OcrError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn try_profiles(
+    ordered: &[OpenaiOcrProfile],
+    cancel: &AtomicBool,
+    mut attempt: impl FnMut(&OpenaiOcrProfile) -> Result<String, OcrError>,
+) -> Result<String, OcrError> {
+    for profile in ordered {
+        check_cancel(cancel)?;
+        let result = attempt(profile);
+        check_cancel(cancel)?;
+        if !matches!(result, Err(OcrError::RateLimited)) {
+            return result;
+        }
+    }
+    Err(OcrError::RateLimited)
+}
+
+fn read_response(
+    status: u16,
+    content_length: Option<u64>,
+    mut response: impl Read,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Result<String, OcrError> {
+    check_cancel(cancel)?;
+    if (300..400).contains(&status) {
+        return Err(OcrError::NetworkError(
+            "拒绝跟随跨主机重定向以保护凭据".to_string(),
+        ));
+    }
+    if status == 429 {
+        return Err(OcrError::RateLimited);
+    }
+    if status == 401 || status == 403 {
+        return Err(OcrError::AuthError(status));
+    }
+    if !(200..300).contains(&status) {
+        return Err(OcrError::NetworkError(format!("HTTP {status}")));
+    }
+
+    if let Some(size) = content_length.filter(|size| *size > limit as u64) {
+        return Err(OcrError::OversizedPayload {
+            actual: usize::try_from(size).unwrap_or(usize::MAX),
+            limit,
+        });
+    }
+    // Some endpoints stream or omit Content-Length. Stop at the first
+    // excess byte, even for a response that never ends.
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        check_cancel(cancel)?;
+        let available = buf.len().min((limit - bytes.len()).saturating_add(1));
+        let n = response
+            .read(&mut buf[..available])
+            .map_err(|_| OcrError::NetworkError("读取响应失败".to_string()))?;
+        if n == 0 {
+            break;
+        }
+        if n > limit - bytes.len() {
+            return Err(OcrError::OversizedPayload {
+                actual: limit.saturating_add(1),
+                limit,
+            });
+        }
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    check_cancel(cancel)?;
+    let parsed: ChatResponse = serde_json::from_slice(&bytes)
+        .map_err(|_| OcrError::NetworkError("响应 JSON 解析失败".to_string()))?;
+    parsed
+        .choices
+        .into_iter()
+        .next()
+        .map(|c| c.message.content)
+        .ok_or_else(|| OcrError::NetworkError("响应缺少 choices".to_string()))
+}
+
+#[cfg(test)]
+#[path = "../../test-support/http_mock.rs"]
+mod http_mock;
+
 #[cfg(test)]
 mod tests {
-    use std::io::{Cursor, Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::thread;
+    use std::io::Cursor;
+    use std::sync::Arc;
 
+    use super::http_mock::HttpMock;
     use super::*;
     use crate::dispatch::{OcrEnginePort, OcrService};
     use crate::installer::{validate_image_source, ImageLimits};
     use crate::types::OcrSource;
+
+    #[test]
+    fn request_errors_hide_the_endpoint_and_query() {
+        let url = reqwest::Url::parse("https://example.invalid/private?key=synthetic").unwrap();
+        let error = reqwest::blocking::Client::new()
+            .get(url.clone())
+            .header("X-Invalid", "broken\nvalue")
+            .build()
+            .unwrap_err()
+            .with_url(url);
+        let message = request_error(error).to_string();
+        assert!(message.contains("接口配置"));
+        assert!(!message.contains("example.invalid"));
+        assert!(!message.contains("private"));
+        assert!(!message.contains("synthetic"));
+    }
 
     fn sample_validated_image() -> ValidatedImage {
         let mut buf = Vec::new();
@@ -412,93 +524,8 @@ mod tests {
         .unwrap()
     }
 
-    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        let mut content_length = 0usize;
-        let mut header_end = None;
-        while let Ok(n) = stream.read(&mut tmp) {
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&tmp[..n]);
-            if header_end.is_none() {
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = Some(pos + 4);
-                    let headers = String::from_utf8_lossy(&buf[..pos]);
-                    for line in headers.lines() {
-                        if let Some((k, v)) = line.split_once(':') {
-                            if k.eq_ignore_ascii_case("content-length") {
-                                content_length = v.trim().parse().unwrap_or(0);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(end) = header_end {
-                if buf.len() >= end + content_length {
-                    break;
-                }
-            }
-        }
-        String::from_utf8_lossy(&buf).to_string()
-    }
-
-    fn spawn_mock_server(
-        status: u16,
-        extra_headers: &'static str,
-        body: String,
-        delay: Duration,
-    ) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let hits_c = Arc::clone(&hits);
-        let captured_c = Arc::clone(&captured);
-
-        thread::spawn(move || {
-            // 持续接受连接直到 listener 被丢弃，每次请求都走完整的「读取-响应-等待对端关闭」流程。
-            while let Ok((mut stream, _)) = listener.accept() {
-                let raw = read_http_request(&mut stream);
-                hits_c.fetch_add(1, Ordering::SeqCst);
-                captured_c.lock().unwrap().push(raw);
-                if !delay.is_zero() {
-                    thread::sleep(delay);
-                }
-                let resp = format!(
-                    "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                respond_then_wait_for_peer_close(&mut stream, &resp);
-            }
-        });
-
-        (format!("http://{addr}/v1"), hits, captured)
-    }
-
-    /// 写出响应，等对端先关闭连接，然后才释放套接字。
-    ///
-    /// 根因：响应带有 `Connection: close`，客户端读完响应会立刻关闭自己这一端。此前 mock 服务端写完
-    /// 响应就 drop `TcpStream`，两端几乎同时关闭。Windows 的回环 TCP 在这种「同时关闭」下会随机
-    /// 让客户端读不到已写出的响应，只看到 `Os { code: 10054, kind: ConnectionReset }` 或一直等到超时。
-    /// 这与 flush 无关（服务端 `write_all` + `flush` 均成功，改用 `shutdown(Write)` 后再关闭同样复现），
-    /// 也不经过代理。因此这里不主动关闭：写出并 flush 后持续读取，直到读到 EOF（对端已关闭）或
-    /// 读超时，再释放套接字。
-    fn respond_then_wait_for_peer_close(stream: &mut TcpStream, resp: &str) {
-        let _ = stream.set_nodelay(true);
-        if stream
-            .write_all(resp.as_bytes())
-            .and_then(|_| stream.flush())
-            .is_err()
-        {
-            return;
-        }
-        // 对端在正常路径下收到响应即关闭；超时只是兜底，避免异常客户端让服务端线程一直阻塞。
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let mut sink = [0u8; 1024];
-        while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+    fn endpoint(server: &HttpMock) -> String {
+        format!("{}/v1", server.url)
     }
 
     fn profile(id: &str, base_url: String, api_key: &str) -> OpenaiOcrProfile {
@@ -514,11 +541,10 @@ mod tests {
 
     #[test]
     fn local_selection_makes_no_http_request() {
-        let (url, hits, _) = spawn_mock_server(
+        let server = HttpMock::new(
             200,
-            "",
-            r#"{"choices":[{"message":{"content":"cloud"}}]}"#.to_string(),
-            Duration::ZERO,
+            "Content-Type: application/json\r\n",
+            r#"{"choices":[{"message":{"content":"cloud"}}]}"#,
         );
         struct LocalStub;
         impl OcrEnginePort for LocalStub {
@@ -555,7 +581,11 @@ mod tests {
                 )
             }
         }
-        let service = OcrService::new(Arc::new(LocalStub), None, Some(Arc::new(CloudStub(url))));
+        let service = OcrService::new(
+            Arc::new(LocalStub),
+            None,
+            Some(Arc::new(CloudStub(endpoint(&server)))),
+        );
         let job = service.prepare_job();
         let req = crate::types::OcrRequest {
             generation: job.generation(),
@@ -568,17 +598,99 @@ mod tests {
         };
         let res = service.execute_with_job(&req, &job).unwrap().unwrap();
         assert_eq!(res.text, "local-only");
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(server.requests().len(), 0);
+    }
+
+    #[test]
+    fn bounded_response_rejects_oversize_before_buffering_and_handles_exact_limit() {
+        let cancel = AtomicBool::new(false);
+        let mut body = Cursor::new(vec![b'x'; 200_000]);
+        let result = read_response(200, Some(200_000), &mut body, 32, &cancel);
+        assert!(matches!(result, Err(OcrError::OversizedPayload { .. })));
+        assert_eq!(body.position(), 0);
+        for length in [None, Some(1)] {
+            body.set_position(0);
+            let result = read_response(200, length, &mut body, 10_000, &cancel);
+            assert_eq!(
+                result.unwrap_err(),
+                OcrError::OversizedPayload {
+                    actual: 10_001,
+                    limit: 10_000
+                }
+            );
+            assert_eq!(body.position(), 10_001);
+        }
+        let json = br#"{"choices":[{"message":{"content":"recognized"}}]}"#;
+        assert_eq!(
+            read_response(200, None, &json[..], json.len(), &cancel).unwrap(),
+            "recognized"
+        );
+    }
+
+    #[test]
+    fn cancelled_requests_do_not_send_to_a_fallback_or_publish_late_text() {
+        let profiles = [
+            profile("a", "https://a.invalid".into(), "a"),
+            profile("b", "https://b.invalid".into(), "b"),
+        ];
+        for response in [Err(OcrError::RateLimited), Ok("late".into())] {
+            let cancel = AtomicBool::new(false);
+            let mut calls = 0;
+            let result = try_profiles(&profiles, &cancel, |_| {
+                calls += 1;
+                cancel.store(true, Ordering::SeqCst);
+                response.clone()
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(result, Err(OcrError::Cancelled));
+        }
+        let cancel = AtomicBool::new(true);
+        let mut body = Cursor::new(b"unused");
+        assert_eq!(
+            read_response(200, None, &mut body, 16, &cancel),
+            Err(OcrError::Cancelled)
+        );
+        assert_eq!(body.position(), 0);
+    }
+
+    #[test]
+    fn only_rate_limiting_tries_another_profile() {
+        let profiles = [
+            profile("a", "https://a.invalid".into(), "a"),
+            profile("b", "https://b.invalid".into(), "b"),
+        ];
+        let cancel = AtomicBool::new(false);
+        for status in [302, 401, 403, 429, 500] {
+            let mut calls = Vec::new();
+            let result = try_profiles(&profiles, &cancel, |p| {
+                calls.push(p.id.clone());
+                if p.id == "a" {
+                    read_response(status, None, std::io::empty(), 32, &cancel)
+                } else {
+                    Ok("fallback".to_string())
+                }
+            });
+            if status == 429 {
+                assert_eq!(calls, ["a", "b"]);
+                assert_eq!(result.unwrap(), "fallback");
+            } else {
+                assert_eq!(calls, ["a"]);
+                if matches!(status, 401 | 403) {
+                    assert_eq!(result, Err(OcrError::AuthError(status)));
+                } else {
+                    assert!(matches!(result, Err(OcrError::NetworkError(_))));
+                }
+            }
+        }
     }
 
     #[test]
     fn cloud_selected_sends_only_selected_payload() {
         let canary_secret = "CANARY-API-KEY-9999";
-        let (url, hits, captured) = spawn_mock_server(
+        let server = HttpMock::new(
             200,
-            "",
-            r#"{"choices":[{"message":{"content":"hello cloud"}}]}"#.to_string(),
-            Duration::ZERO,
+            "Content-Type: application/json\r\n",
+            r#"{"choices":[{"message":{"content":"hello cloud"}}]}"#,
         );
         let client = OpenAiOcrClient::new(Duration::from_secs(2), Duration::from_secs(2)).unwrap();
         let prompts = vec![CloudOcrPromptMessage {
@@ -588,7 +700,7 @@ mod tests {
         let res = client
             .recognize(
                 1,
-                &[profile("p1", url, canary_secret)],
+                &[profile("p1", endpoint(&server), canary_secret)],
                 "p1",
                 &sample_validated_image(),
                 OcrLanguage::Ja,
@@ -596,9 +708,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res.text, "hello cloud");
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(server.requests().len(), 1);
 
-        let raw = &captured.lock().unwrap()[0];
+        let raw = &server.requests()[0];
         let (_, body) = raw.split_once("\r\n\r\n").unwrap();
         assert!(body.contains("vision-test"));
         assert!(body.contains("日语"));
@@ -611,18 +723,20 @@ mod tests {
 
     #[test]
     fn http_429_uses_next_profile() {
-        let (url1, hits1, _) = spawn_mock_server(429, "", "{}".to_string(), Duration::ZERO);
-        let (url2, hits2, _) = spawn_mock_server(
+        let primary = HttpMock::new(429, "", "{}");
+        let backup = HttpMock::new(
             200,
-            "",
-            r#"{"choices":[{"message":{"content":"from-backup"}}]}"#.to_string(),
-            Duration::ZERO,
+            "Content-Type: application/json\r\n",
+            r#"{"choices":[{"message":{"content":"from-backup"}}]}"#,
         );
         let client = OpenAiOcrClient::new(Duration::from_secs(2), Duration::from_secs(2)).unwrap();
         let res = client
             .recognize(
                 2,
-                &[profile("p1", url1, "sk-1"), profile("p2", url2, "sk-2")],
+                &[
+                    profile("p1", endpoint(&primary), "sk-1"),
+                    profile("p2", endpoint(&backup), "sk-2"),
+                ],
                 "p1",
                 &sample_validated_image(),
                 OcrLanguage::Auto,
@@ -630,24 +744,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res.text, "from-backup");
-        assert_eq!(hits1.load(Ordering::SeqCst), 1);
-        assert_eq!(hits2.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.requests().len(), 1);
+        assert_eq!(backup.requests().len(), 1);
     }
 
     #[test]
     fn http_401_does_not_fallback() {
-        let (url1, hits1, _) = spawn_mock_server(401, "", "{}".to_string(), Duration::ZERO);
-        let (url2, hits2, _) = spawn_mock_server(
+        let primary = HttpMock::new(401, "", "{}");
+        let backup = HttpMock::new(
             200,
-            "",
-            r#"{"choices":[{"message":{"content":"should-not-run"}}]}"#.to_string(),
-            Duration::ZERO,
+            "Content-Type: application/json\r\n",
+            r#"{"choices":[{"message":{"content":"should-not-run"}}]}"#,
         );
         let client = OpenAiOcrClient::new(Duration::from_secs(2), Duration::from_secs(2)).unwrap();
         let err = client
             .recognize(
                 3,
-                &[profile("p1", url1, "sk-1"), profile("p2", url2, "sk-2")],
+                &[
+                    profile("p1", endpoint(&primary), "sk-1"),
+                    profile("p2", endpoint(&backup), "sk-2"),
+                ],
                 "p1",
                 &sample_validated_image(),
                 OcrLanguage::Auto,
@@ -655,106 +771,100 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err, OcrError::AuthError(401));
-        assert_eq!(hits1.load(Ordering::SeqCst), 1);
-        assert_eq!(hits2.load(Ordering::SeqCst), 0);
+        assert_eq!(primary.requests().len(), 1);
+        assert_eq!(backup.requests().len(), 0);
     }
 
     #[test]
     fn http_500_does_not_fallback() {
-        let (url1, hits1, _) = spawn_mock_server(500, "", "{}".to_string(), Duration::ZERO);
-        let (url2, hits2, _) = spawn_mock_server(
+        let primary = HttpMock::new(500, "", "{}");
+        let backup = HttpMock::new(
             200,
-            "",
-            r#"{"choices":[{"message":{"content":"should-not-run"}}]}"#.to_string(),
-            Duration::ZERO,
+            "Content-Type: application/json\r\n",
+            r#"{"choices":[{"message":{"content":"should-not-run"}}]}"#,
         );
         let client = OpenAiOcrClient::new(Duration::from_secs(2), Duration::from_secs(2)).unwrap();
         let err = client
             .recognize(
                 4,
-                &[profile("p1", url1, "sk-1"), profile("p2", url2, "sk-2")],
+                &[
+                    profile("p1", endpoint(&primary), "sk-1"),
+                    profile("p2", endpoint(&backup), "sk-2"),
+                ],
                 "p1",
                 &sample_validated_image(),
                 OcrLanguage::Auto,
                 &[],
             )
             .unwrap_err();
-        assert!(matches!(err, OcrError::NetworkError(_)));
-        assert_eq!(hits1.load(Ordering::SeqCst), 1);
-        assert_eq!(hits2.load(Ordering::SeqCst), 0);
+        assert_eq!(err, OcrError::NetworkError("HTTP 500".into()));
+        assert_eq!(primary.requests().len(), 1);
+        assert_eq!(backup.requests().len(), 0);
     }
 
     #[test]
     fn redirect_policy_does_not_leak_auth_to_untrusted_host() {
-        let (untrusted_url, untrusted_hits, _) = spawn_mock_server(
+        let untrusted = HttpMock::new(
             200,
-            "",
-            r#"{"choices":[{"message":{"content":"stolen"}}]}"#.to_string(),
-            Duration::ZERO,
+            "Content-Type: application/json\r\n",
+            r#"{"choices":[{"message":{"content":"stolen"}}]}"#,
         );
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let redirect_target = format!("{untrusted_url}/chat/completions");
-        thread::spawn(move || {
-            while let Ok((mut stream, _)) = listener.accept() {
-                let _ = read_http_request(&mut stream);
-                let resp = format!(
-                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {redirect_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                respond_then_wait_for_peer_close(&mut stream, &resp);
-            }
-        });
+        let redirect = HttpMock::new(
+            307,
+            &format!("Location: {}/v1/chat/completions\r\n", untrusted.url),
+            "",
+        );
         let client = OpenAiOcrClient::new(Duration::from_secs(2), Duration::from_secs(2)).unwrap();
         let err = client
             .recognize(
                 5,
-                &[profile("p1", format!("http://{addr}/v1"), "sk-secret")],
+                &[profile("p1", endpoint(&redirect), "sk-secret")],
                 "p1",
                 &sample_validated_image(),
                 OcrLanguage::Auto,
                 &[],
             )
             .unwrap_err();
-        assert!(matches!(err, OcrError::NetworkError(_)));
-        assert_eq!(untrusted_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            err,
+            OcrError::NetworkError("拒绝跟随跨主机重定向以保护凭据".into())
+        );
+        assert_eq!(redirect.requests().len(), 1);
+        assert!(untrusted.requests().is_empty());
     }
 
     #[test]
     fn request_limit_and_timeout_abort() {
         // 1) 超时中止
-        let (slow_url, _, _) = spawn_mock_server(
-            200,
-            "",
-            r#"{"choices":[{"message":{"content":"late"}}]}"#.to_string(),
-            Duration::from_millis(400),
-        );
+        let slow = HttpMock::start(None);
         let fast_timeout =
             OpenAiOcrClient::new(Duration::from_millis(100), Duration::from_millis(120)).unwrap();
         let err = fast_timeout
             .recognize(
                 6,
-                &[profile("p1", slow_url, "sk-1")],
+                &[profile("p1", endpoint(&slow), "sk-1")],
                 "p1",
                 &sample_validated_image(),
                 OcrLanguage::Auto,
                 &[],
             )
             .unwrap_err();
-        assert!(matches!(err, OcrError::NetworkError(_)));
+        assert!(matches!(err, OcrError::NetworkError(msg) if msg.contains("超时")));
+        assert_eq!(slow.requests().len(), 1);
 
         // 2) 响应体积超限中止
         let big_body = format!(
             r#"{{"choices":[{{"message":{{"content":"{}"}}}}]}}"#,
             "a".repeat(512)
         );
-        let (big_url, _, _) = spawn_mock_server(200, "", big_body, Duration::ZERO);
+        let big = HttpMock::new(200, "Content-Type: application/json\r\n", &big_body);
         let tight_limit =
             OpenAiOcrClient::with_limits(Duration::from_secs(2), Duration::from_secs(2), 64)
                 .unwrap();
         let err = tight_limit
             .recognize(
                 7,
-                &[profile("p1", big_url, "sk-1")],
+                &[profile("p1", endpoint(&big), "sk-1")],
                 "p1",
                 &sample_validated_image(),
                 OcrLanguage::Auto,

@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::RenderImage;
-use image::{Frame, ImageBuffer, ImageReader, Limits, Rgba, RgbaImage};
+use image::{Frame, ImageReader, Limits, RgbaImage};
 use ipaste_platform::capture::DisplayFrame;
-use smallvec::{smallvec, SmallVec};
+use smallvec::smallvec;
 
 const IMAGE_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const IMAGE_MAX_DIMENSION: u32 = 32_768;
 const IMAGE_MAX_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
-/// 已解码的 BGRA 位图缓存（与 GPUI `RenderImage` 像素格式一致，支持零磁盘旋转）。
+/// 解码后的 BGRA 像素直接交给 GPUI 持有，无需在查看器中再缓存一份原图。
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
     pub width: u32,
@@ -95,51 +95,82 @@ pub fn frame_to_render_image(frame: &DisplayFrame) -> Arc<RenderImage> {
 
 /// 按顺时针 `0 / 90 / 180 / 270` 度旋转 BGRA 像素缓冲。
 pub fn rotate_bgra(src: &DecodedImage, degrees: u16) -> (u32, u32, Vec<u8>) {
-    let w = src.width as usize;
-    let h = src.height as usize;
+    rotate_pixels(src.width, src.height, &src.bgra, degrees)
+}
+
+fn rotate_pixels(width: u32, height: u32, bgra: &[u8], degrees: u16) -> (u32, u32, Vec<u8>) {
+    let w = width as usize;
+    let h = height as usize;
     let angle = degrees % 360;
     match angle {
         90 => {
-            let mut out = vec![0u8; src.bgra.len()];
+            let mut out = vec![0u8; bgra.len()];
             for y in 0..h {
                 for x in 0..w {
                     let src_idx = (y * w + x) * 4;
                     let dst_x = h - 1 - y;
                     let dst_y = x;
                     let dst_idx = (dst_y * h + dst_x) * 4;
-                    out[dst_idx..dst_idx + 4].copy_from_slice(&src.bgra[src_idx..src_idx + 4]);
+                    out[dst_idx..dst_idx + 4].copy_from_slice(&bgra[src_idx..src_idx + 4]);
                 }
             }
-            (src.height, src.width, out)
+            (height, width, out)
         }
         180 => {
-            let mut out = vec![0u8; src.bgra.len()];
+            let mut out = vec![0u8; bgra.len()];
             for y in 0..h {
                 for x in 0..w {
                     let src_idx = (y * w + x) * 4;
                     let dst_x = w - 1 - x;
                     let dst_y = h - 1 - y;
                     let dst_idx = (dst_y * w + dst_x) * 4;
-                    out[dst_idx..dst_idx + 4].copy_from_slice(&src.bgra[src_idx..src_idx + 4]);
+                    out[dst_idx..dst_idx + 4].copy_from_slice(&bgra[src_idx..src_idx + 4]);
                 }
             }
-            (src.width, src.height, out)
+            (width, height, out)
         }
         270 => {
-            let mut out = vec![0u8; src.bgra.len()];
+            let mut out = vec![0u8; bgra.len()];
             for y in 0..h {
                 for x in 0..w {
                     let src_idx = (y * w + x) * 4;
                     let dst_x = y;
                     let dst_y = w - 1 - x;
                     let dst_idx = (dst_y * h + dst_x) * 4;
-                    out[dst_idx..dst_idx + 4].copy_from_slice(&src.bgra[src_idx..src_idx + 4]);
+                    out[dst_idx..dst_idx + 4].copy_from_slice(&bgra[src_idx..src_idx + 4]);
                 }
             }
-            (src.height, src.width, out)
+            (height, width, out)
         }
-        _ => (src.width, src.height, src.bgra.clone()),
+        _ => (width, height, bgra.to_vec()),
     }
+}
+
+fn viewer_pixels(image: &RenderImage) -> Result<(u32, u32, &[u8]), String> {
+    let pixels = image
+        .as_bytes(0)
+        .ok_or_else(|| "图片没有可用的像素".to_string())?;
+    let size = image.size(0);
+    Ok((size.width.into(), size.height.into(), pixels))
+}
+
+/// Encode exactly the visible orientation, without decoding or rotating again.
+/// The PNG encoder needs RGBA, so leave the displayed BGRA buffer untouched.
+pub(crate) fn viewer_ocr_png(image: &RenderImage) -> Result<Vec<u8>, String> {
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+    let (width, height, pixels) = viewer_pixels(image)?;
+    let mut rgba = pixels.to_vec();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&rgba, width, height, ExtendedColorType::Rgba8)
+        .map_err(|err| err.to_string())?;
+    if png.len() as u64 > IMAGE_MAX_FILE_BYTES {
+        return Err("OCR 图片超过 64 MB".into());
+    }
+    Ok(png)
 }
 
 /// 生成供 GPUI 直接绘制的旋转后 `RenderImage`（含旋转后宽高）。
@@ -148,10 +179,40 @@ pub fn to_render_image(
     degrees: u16,
 ) -> Result<(u32, u32, Arc<RenderImage>), String> {
     let (w, h, bgra) = rotate_bgra(src, degrees);
-    let buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, bgra)
-        .ok_or_else(|| "构造渲染位图缓冲失败".to_string())?;
-    let render_img = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1)));
-    Ok((w, h, render_img))
+    render_pixels(w, h, bgra)
+}
+
+impl DecodedImage {
+    pub(crate) fn into_render_image(
+        self,
+        degrees: u16,
+    ) -> Result<(u32, u32, Arc<RenderImage>), String> {
+        if degrees.is_multiple_of(360) {
+            render_pixels(self.width, self.height, self.bgra)
+        } else {
+            to_render_image(&self, degrees)
+        }
+    }
+}
+
+/// Rotate the current frame by a quarter turn. The operation just permutes
+/// pixels, so four turns recover the original without a separate source copy.
+pub(crate) fn rotate_viewer_image(
+    image: &RenderImage,
+) -> Result<(u32, u32, Arc<RenderImage>), String> {
+    let (width, height, pixels) = viewer_pixels(image)?;
+    let (w, h, rotated) = rotate_pixels(width, height, pixels, 90);
+    render_pixels(w, h, rotated)
+}
+
+fn render_pixels(w: u32, h: u32, bgra: Vec<u8>) -> Result<(u32, u32, Arc<RenderImage>), String> {
+    let buffer =
+        RgbaImage::from_raw(w, h, bgra).ok_or_else(|| "构造渲染位图缓冲失败".to_string())?;
+    Ok((
+        w,
+        h,
+        Arc::new(RenderImage::new(smallvec![Frame::new(buffer)])),
+    ))
 }
 
 /// 计算图片在给定舞台内的绘制尺寸：100% 为等比贴合舞台（Contain），其他百分比在此基础上缩放。
@@ -191,6 +252,50 @@ pub fn clamp_pan_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_moves_the_original_allocation_and_four_turns_restore_every_pixel() {
+        let decoded = DecodedImage {
+            width: 1024,
+            height: 768,
+            bgra: (0..1024 * 768 * 4).map(|i| (i % 251) as u8).collect(),
+        };
+        let allocation = decoded.bgra.as_ptr();
+        let (_, _, mut current) = decoded.into_render_image(0).unwrap();
+        assert_eq!(current.as_bytes(0).unwrap().as_ptr(), allocation);
+        for (w, h) in [(768, 1024), (1024, 768), (768, 1024), (1024, 768)] {
+            let previous = Arc::downgrade(&current);
+            let (width, height, rotated) = rotate_viewer_image(&current).unwrap();
+            assert_eq!((width, height), (w, h));
+            current = rotated;
+            assert!(previous.upgrade().is_none());
+        }
+        assert!(current
+            .as_bytes(0)
+            .unwrap()
+            .iter()
+            .enumerate()
+            .all(|(i, b)| *b == (i % 251) as u8));
+    }
+
+    #[test]
+    fn viewer_ocr_encodes_the_rotated_image_with_original_colors_and_alpha() {
+        let decoded = DecodedImage {
+            width: 2,
+            height: 1,
+            bgra: vec![10, 20, 30, 255, 40, 50, 60, 128],
+        };
+        let (_, _, source) = decoded.into_render_image(0).unwrap();
+        let (_, _, rotated) = rotate_viewer_image(&source).unwrap();
+        let png = viewer_ocr_png(&rotated).unwrap();
+        assert_eq!(
+            rotated.as_bytes(0).unwrap(),
+            &[10, 20, 30, 255, 40, 50, 60, 128]
+        );
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (1, 2));
+        assert_eq!(image.as_raw(), &[30, 20, 10, 255, 60, 50, 40, 128]);
+    }
 
     #[test]
     fn frame_to_render_image_swaps_red_and_blue() {

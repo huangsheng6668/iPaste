@@ -1,17 +1,11 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 
-/**
- * 显式隔离旧 Tauri 通道与原生 GPUI 通道，禁止共享未类型化的 `latest.json` 常量。
- * - `legacy-tauri`：维持既有 v1.12.x 已安装用户的更新契约（latest.json + version: trusted comment）。
- * - `native-gpui-preview`：隔离预览通道，永不覆盖 latest.json，永不标记 GitHub releases/latest。
- * - `native-gpui`：原生 GPUI 正式通道（独立 native/latest.json 路径，仅 Gate 3 显式授权后启用）。
- */
-
-export const LEGACY_TAURI_CHANNEL = Object.freeze({
-  id: "legacy-tauri",
-  isNativeGpui: false,
+// 桌面端统一由 GPUI 构建。稳定版沿用已安装客户端读取的 latest.json 和签名版本字段。
+// 另外两个通道使用带目标三元组的 targets 清单，拥有独立的标签和镜像路径。
+export const STABLE_CHANNEL = Object.freeze({
+  id: "stable",
+  usesTargetManifest: false,
   manifestFileName: "latest.json",
   manifestRelPath: "latest.json",
   tagPrefix: "iPaste-v",
@@ -31,7 +25,7 @@ export const LEGACY_TAURI_CHANNEL = Object.freeze({
 
 export const NATIVE_GPUI_PREVIEW_CHANNEL = Object.freeze({
   id: "native-gpui-preview",
-  isNativeGpui: true,
+  usesTargetManifest: true,
   manifestFileName: "manifest.json",
   manifestRelPath: "native/preview/manifest.json",
   tagPrefix: "iPaste-gpui-preview-v",
@@ -60,7 +54,7 @@ export const NATIVE_GPUI_PREVIEW_CHANNEL = Object.freeze({
 
 export const NATIVE_GPUI_CHANNEL = Object.freeze({
   id: "native-gpui",
-  isNativeGpui: true,
+  usesTargetManifest: true,
   manifestFileName: "latest.json",
   manifestRelPath: "native/latest.json",
   tagPrefix: "iPaste-gpui-v",
@@ -88,13 +82,14 @@ export const NATIVE_GPUI_CHANNEL = Object.freeze({
 });
 
 const CHANNELS = new Map([
-  [LEGACY_TAURI_CHANNEL.id, LEGACY_TAURI_CHANNEL],
+  [STABLE_CHANNEL.id, STABLE_CHANNEL],
+  ["legacy-tauri", STABLE_CHANNEL], // 兼容旧流水线传入的参数
   [NATIVE_GPUI_PREVIEW_CHANNEL.id, NATIVE_GPUI_PREVIEW_CHANNEL],
   [NATIVE_GPUI_CHANNEL.id, NATIVE_GPUI_CHANNEL],
 ]);
 
 export function resolveReleaseChannel(rawChannel) {
-  const id = (rawChannel ?? LEGACY_TAURI_CHANNEL.id).trim() || LEGACY_TAURI_CHANNEL.id;
+  const id = (rawChannel ?? STABLE_CHANNEL.id).trim() || STABLE_CHANNEL.id;
   const channel = CHANNELS.get(id);
   if (!channel) {
     throw new Error(
@@ -106,33 +101,10 @@ export function resolveReleaseChannel(rawChannel) {
 
 export function requiredFilesForChannel(channel, version) {
   const entries = channel.targetsForVersion(version);
-  if (!channel.isNativeGpui) {
+  if (!channel.usesTargetManifest) {
     return [...new Set(entries.map(([, file]) => file))];
   }
   return [...new Set(entries.map((entry) => entry.file))];
-}
-
-/**
- * 读取指定通道对应的轨道版本号：
- * - `native-gpui-preview` / `native-gpui`：从 `apps/ipaste-gpui/Cargo.toml` 读取（兼容期内为 1.0.0）。
- * - `legacy-tauri`：从 `package.json` 读取（兼容期内维持 1.12.1，避免 Semver 降级拒绝）。
- */
-export async function readTrackVersion(channel, rootDir = ".") {
-  if (channel.isNativeGpui) {
-    const cargoPath = path.join(rootDir, "apps/ipaste-gpui/Cargo.toml");
-    const content = await readFile(cargoPath, "utf8");
-    const match = content.match(/^version\s*=\s*"([^"]+)"/m);
-    if (!match) {
-      throw new Error(`未能在 ${cargoPath} 中找到 package version 字段`);
-    }
-    return match[1];
-  }
-  const pkgPath = path.join(rootDir, "package.json");
-  const pkg = JSON.parse(await readFile(pkgPath, "utf8"));
-  if (!pkg?.version) {
-    throw new Error(`未能在 ${pkgPath} 中找到 version 字段`);
-  }
-  return pkg.version;
 }
 
 /**
@@ -238,7 +210,7 @@ export function buildChannelManifest({
   const signatures = new Map();
   const targetEntries = channel.targetsForVersion(cleanVersion);
   const targetByFile = new Map(
-    channel.isNativeGpui ? targetEntries.map((t) => [t.file, t.triple]) : [],
+    channel.usesTargetManifest ? targetEntries.map((t) => [t.file, t.triple]) : [],
   );
 
   for (const file of requiredFiles) {
@@ -259,7 +231,7 @@ export function buildChannelManifest({
     signatures.set(file, raw);
   }
 
-  if (!channel.isNativeGpui) {
+  if (!channel.usesTargetManifest) {
     return {
       manifestFileName: channel.manifestFileName,
       manifest: {
@@ -307,7 +279,7 @@ export function buildChannelManifest({
 }
 
 /**
- * 规划 R2 镜像对象键与 Cache-Control，并在规划阶段阻止原生通道覆写旧 Tauri `latest.json`。
+ * 规划 R2 镜像对象键与 Cache-Control，并在规划阶段阻止原生通道覆写稳定版 `latest.json`。
  */
 export function planR2Mirror({ channel, manifestEndpoint, manifest, assetNames }) {
   const endpointUrl = new URL(manifestEndpoint);
@@ -324,16 +296,16 @@ export function planR2Mirror({ channel, manifestEndpoint, manifest, assetNames }
     throw new Error("IPASTE_UPDATER_R2_ENDPOINT must point to a JSON manifest file.");
   }
 
-  // 硬隔离守卫：原生 GPUI 通道绝不允许覆盖根目录旧 Tauri 的 `latest.json`
-  if (channel.isNativeGpui && manifestKey === LEGACY_TAURI_CHANNEL.manifestRelPath) {
+  // 硬隔离守卫：原生 GPUI 通道绝不允许覆盖稳定版的 `latest.json`
+  if (channel.usesTargetManifest && manifestKey === STABLE_CHANNEL.manifestRelPath) {
     throw new Error(
-      `Channel "${channel.id}" cannot overwrite legacy Tauri manifest path "${LEGACY_TAURI_CHANNEL.manifestRelPath}". ` +
+      `Channel "${channel.id}" cannot overwrite stable manifest path "${STABLE_CHANNEL.manifestRelPath}". ` +
         `Use a dedicated prefix such as "${channel.manifestRelPath}".`,
     );
   }
-  if (!channel.isNativeGpui && manifestKey.startsWith("native/")) {
+  if (!channel.usesTargetManifest && manifestKey.startsWith("native/")) {
     throw new Error(
-      `Legacy channel "${channel.id}" cannot write under native channel prefix "${manifestKey}".`,
+      `Stable channel "${channel.id}" cannot write under native channel prefix "${manifestKey}".`,
     );
   }
 

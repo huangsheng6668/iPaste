@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "src-tauri",
     "apps/ipaste-gpui",
+    "apps/mocr-engine",
     "crates/ipaste-core",
     "crates/ipaste-platform",
     "crates/ipaste-ocr",
@@ -10,7 +10,16 @@ members = [
     "crates/ipaste-updater",
 ]
 
-# 发布产物优化（从 src-tauri/Cargo.toml 上移至根工作区，所有成员共用）：
+# test 默认继承 dev。避免为每个测试程序保留整套第三方调试符号和增量对象。
+# 项目代码保留行号，需要完整变量调试时可临时设置 CARGO_PROFILE_DEV_DEBUG=2。
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = 0
+
+# 工作区发布产物优化：
 # - lto="thin"：跨 crate 内联与死代码消除，iroh/quinn/rustls/hyper 与 GPUI 热路径受益；
 # - codegen-units=1：单 CGU 换取最大优化空间；
 # - strip="symbols"：剥符号表，Windows 发布 exe 通常减 5–15MB。

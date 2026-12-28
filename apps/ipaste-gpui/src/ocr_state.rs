@@ -10,6 +10,7 @@ pub struct OcrUiState {
     pub selected_engine: OcrEngineId,
     pub selected_language: OcrLanguage,
     pub recognizing: bool,
+    pub cancelled: bool,
     pub collapsed: bool,
     pub text: String,
     pub words: Vec<OcrWord>,
@@ -30,6 +31,7 @@ impl Default for OcrUiState {
             selected_engine: OcrEngineId::Local,
             selected_language: OcrLanguage::Auto,
             recognizing: false,
+            cancelled: false,
             collapsed: false,
             text: String::new(),
             words: Vec::new(),
@@ -47,9 +49,12 @@ impl Default for OcrUiState {
 pub enum OcrUiEvent {
     OpenForImage { item_id: String },
     CloseWindow,
+    CaptureFailed(String),
     SelectEngine(OcrEngineId),
     SelectLanguage(OcrLanguage),
     CancelRecognition,
+    RetryRecognition,
+    EngineUnavailable(String),
     RecognitionCompleted(OcrResult),
     ImageZoomOrResize,
     ToggleCollapse,
@@ -70,100 +75,108 @@ pub enum OcrUiEffect {
     WriteClipboard(String),
 }
 
+impl OcrUiState {
+    pub(crate) fn accepts_result(&self, result: &OcrResult) -> bool {
+        self.window_open
+            && self.recognizing
+            && result.generation == self.generation
+            && result.engine_id == self.selected_engine
+    }
+
+    fn clear_result(&mut self) {
+        self.cancelled = false;
+        // Results can contain a full page of text and word boxes. Release the
+        // buffers as soon as the source changes, even if an entity is retained.
+        self.text = String::new();
+        self.words = Vec::new();
+        self.token_geometry_valid = false;
+        self.last_clipboard_write = None;
+        self.error = None;
+    }
+
+    fn restart(&mut self, effects: &mut Vec<OcrUiEffect>) {
+        let Some(item_id) = self.item_id.clone().filter(|_| self.window_open) else {
+            return;
+        };
+        if self.recognizing {
+            effects.push(OcrUiEffect::CancelJob {
+                generation: self.generation,
+            });
+        }
+        self.clear_result();
+        self.generation = self.generation.saturating_add(1);
+        self.recognizing = true;
+        effects.push(OcrUiEffect::StartRecognition {
+            generation: self.generation,
+            item_id,
+            engine: self.selected_engine,
+            language: self.selected_language,
+        });
+    }
+}
+
 pub fn reduce_ocr_ui(state: &mut OcrUiState, event: OcrUiEvent) -> Vec<OcrUiEffect> {
     let mut effects = Vec::new();
     match event {
         OcrUiEvent::OpenForImage { item_id } => {
-            if state.recognizing {
-                effects.push(OcrUiEffect::CancelJob {
-                    generation: state.generation,
-                });
-            }
             state.window_open = true;
-            state.generation = state.generation.saturating_add(1);
-            state.item_id = Some(item_id.clone());
-            state.recognizing = true;
-            state.error = None;
-            state.text.clear();
-            state.words.clear();
-            state.token_geometry_valid = false;
+            state.item_id = Some(item_id);
             state.selection_range = None;
-            effects.push(OcrUiEffect::StartRecognition {
-                generation: state.generation,
-                item_id,
-                engine: state.selected_engine,
-                language: state.selected_language,
-            });
+            state.restart(&mut effects);
         }
-        OcrUiEvent::CloseWindow => {
+        OcrUiEvent::CloseWindow | OcrUiEvent::CaptureFailed(_) => {
             if state.recognizing {
                 effects.push(OcrUiEffect::CancelJob {
                     generation: state.generation,
                 });
             }
-            state.window_open = false;
+            state.clear_result();
+            state.item_id = None;
+            state.selection_range = None;
             state.recognizing = false;
             state.generation = state.generation.saturating_add(1);
+            state.window_open = false;
+            if let OcrUiEvent::CaptureFailed(message) = event {
+                state.window_open = true;
+                state.error = Some(message);
+            }
         }
         OcrUiEvent::SelectEngine(engine) => {
-            if state.selected_engine == engine {
-                return effects;
-            }
-            if state.recognizing {
-                effects.push(OcrUiEffect::CancelJob {
-                    generation: state.generation,
-                });
-            }
-            state.selected_engine = engine;
-            if state.window_open {
-                if let Some(item_id) = state.item_id.clone() {
-                    state.generation = state.generation.saturating_add(1);
-                    state.recognizing = true;
-                    state.error = None;
-                    effects.push(OcrUiEffect::StartRecognition {
-                        generation: state.generation,
-                        item_id,
-                        engine,
-                        language: state.selected_language,
-                    });
-                }
+            if state.selected_engine != engine {
+                state.selected_engine = engine;
+                state.restart(&mut effects);
             }
         }
         OcrUiEvent::SelectLanguage(language) => {
-            if state.selected_language == language {
+            if state.selected_language != language {
+                state.selected_language = language;
+                state.restart(&mut effects);
+            }
+        }
+        OcrUiEvent::RetryRecognition => {
+            if !state.recognizing && state.text.is_empty() {
+                state.restart(&mut effects);
+            }
+        }
+        OcrUiEvent::CancelRecognition | OcrUiEvent::EngineUnavailable(_) => {
+            if state.recognizing {
+                effects.push(OcrUiEffect::CancelJob {
+                    generation: state.generation,
+                });
+            } else if matches!(event, OcrUiEvent::CancelRecognition) {
                 return effects;
             }
-            if state.recognizing {
-                effects.push(OcrUiEffect::CancelJob {
-                    generation: state.generation,
-                });
-            }
-            state.selected_language = language;
-            if state.window_open {
-                if let Some(item_id) = state.item_id.clone() {
-                    state.generation = state.generation.saturating_add(1);
-                    state.recognizing = true;
-                    state.error = None;
-                    effects.push(OcrUiEffect::StartRecognition {
-                        generation: state.generation,
-                        item_id,
-                        engine: state.selected_engine,
-                        language,
-                    });
-                }
-            }
-        }
-        OcrUiEvent::CancelRecognition => {
-            if state.recognizing {
-                effects.push(OcrUiEffect::CancelJob {
-                    generation: state.generation,
-                });
-            }
+            state.clear_result();
             state.recognizing = false;
             state.generation = state.generation.saturating_add(1);
+            if let OcrUiEvent::EngineUnavailable(message) = event {
+                state.error = Some(message);
+            } else {
+                state.cancelled = true;
+            }
         }
         OcrUiEvent::RecognitionCompleted(result) => {
-            if !state.window_open || result.generation != state.generation {
+            if !state.accepts_result(&result) {
                 return effects;
             }
             state.recognizing = false;
@@ -172,12 +185,12 @@ pub fn reduce_ocr_ui(state: &mut OcrUiState, event: OcrUiEvent) -> Vec<OcrUiEffe
                 return effects;
             }
             state.error = None;
-            state.text = result.text.clone();
+            state.text = result.text;
             state.words = result.words;
             state.token_geometry_valid = !state.words.is_empty();
-            if state.auto_copy_on_complete && !result.text.is_empty() {
-                state.last_clipboard_write = Some(result.text.clone());
-                effects.push(OcrUiEffect::WriteClipboard(result.text));
+            if state.auto_copy_on_complete && !state.text.is_empty() {
+                state.last_clipboard_write = Some(state.text.clone());
+                effects.push(OcrUiEffect::WriteClipboard(state.text.clone()));
             }
         }
         OcrUiEvent::ImageZoomOrResize => {
@@ -302,6 +315,30 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn retry_preserves_selection_until_the_source_changes() {
+        let mut state = OcrUiState::default();
+        reduce_ocr_ui(
+            &mut state,
+            OcrUiEvent::OpenForImage {
+                item_id: "one".into(),
+            },
+        );
+        reduce_ocr_ui(&mut state, OcrUiEvent::SetSelection(Some((2, 8))));
+        reduce_ocr_ui(&mut state, OcrUiEvent::CancelRecognition);
+        reduce_ocr_ui(&mut state, OcrUiEvent::RetryRecognition);
+        assert_eq!(state.selection_range, Some((2, 8)));
+        assert!(state.recognizing && !state.cancelled);
+        assert!(reduce_ocr_ui(&mut state, OcrUiEvent::RetryRecognition).is_empty());
+        reduce_ocr_ui(
+            &mut state,
+            OcrUiEvent::OpenForImage {
+                item_id: "two".into(),
+            },
+        );
+        assert!(state.selection_range.is_none());
     }
 
     #[test]

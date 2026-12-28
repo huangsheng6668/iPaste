@@ -5,12 +5,12 @@
 //! - 重复重试不冲突、路径穿越/符号链接防护
 
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpListener;
+#[path = "../../test-support/http_mock.rs"]
+mod http_mock;
+use http_mock::HttpMock;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 use ipaste_updater::download::{
@@ -56,31 +56,16 @@ impl HealthProbe for FailingHealthProbe {
     }
 }
 
-/// 完整读取客户端 HTTP 请求头后再写响应并 flush，避免 Windows 下未读缓冲区直接关闭触发 TCP RST。
-fn spawn_mock_http(status: u16, extra_headers: &str, body: Vec<u8>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let extra = extra_headers.to_string();
-    thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut req_buf = [0u8; 2048];
-            let _ = stream.read(&mut req_buf);
-            let header = format!(
-                "HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(header.as_bytes());
-            let _ = stream.write_all(&body);
-            let _ = stream.flush();
-        }
-    });
-    format!("http://{addr}/iPaste-1.13.0.msi")
+fn spawn_mock_http(status: u16, extra_headers: &str, body: Vec<u8>) -> HttpMock {
+    let mut server = HttpMock::new(status, extra_headers, body);
+    server.url.push_str("/iPaste-1.13.0.msi");
+    server
 }
 
 #[test]
 fn loopback_upgrade_flow_verifies_and_launches_only_verified_artifact() {
-    let url = spawn_mock_http(200, "", b"signed-installer-binary".to_vec());
+    let server = spawn_mock_http(200, "", b"signed-installer-binary".to_vec());
+    let url = &server.url;
     let manifest = format!(
         r#"{{
             "version": "1.13.0",
@@ -120,11 +105,12 @@ fn loopback_upgrade_flow_verifies_and_launches_only_verified_artifact() {
     assert_eq!(verified.version(), "1.13.0");
     service.install_verified(&verified).unwrap();
     assert_eq!(launcher.launched().len(), 1);
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[test]
 fn download_rejects_redirect_size_limit_and_cleans_up_on_cancel_or_bad_sig() {
-    let redirect_url = spawn_mock_http(302, "Location: https://evil.example/x\r\n", Vec::new());
+    let redirect = spawn_mock_http(302, "Location: https://evil.example/x\r\n", Vec::new());
     let tmp = tempfile::tempdir().unwrap();
     let cancel = AtomicBool::new(false);
     let cfg = DownloadConfig {
@@ -135,14 +121,14 @@ fn download_rejects_redirect_size_limit_and_cleans_up_on_cancel_or_bad_sig() {
         allowed_hosts: vec!["127.0.0.1".into()],
     };
     assert_eq!(
-        download_to_staging(&redirect_url, tmp.path(), "a.pkg", &cfg, &cancel, |_, _| {}),
+        download_to_staging(&redirect.url, tmp.path(), "a.pkg", &cfg, &cancel, |_, _| {}),
         Err(DownloadError::RedirectRejected(302))
     );
 
     // 超限下载立即拒绝并清理 .part 文件
-    let big_url = spawn_mock_http(200, "", vec![b'X'; 64]);
+    let big = spawn_mock_http(200, "", vec![b'X'; 64]);
     assert!(matches!(
-        download_to_staging(&big_url, tmp.path(), "big.pkg", &cfg, &cancel, |_, _| {}),
+        download_to_staging(&big.url, tmp.path(), "big.pkg", &cfg, &cancel, |_, _| {}),
         Err(DownloadError::SizeExceeded { .. })
     ));
     assert!(
@@ -169,7 +155,8 @@ fn download_rejects_redirect_size_limit_and_cleans_up_on_cancel_or_bad_sig() {
     assert!(!tmp.path().join("cancel.pkg").exists());
 
     // 验签失败立即删除已下载暂存文件
-    let url = spawn_mock_http(200, "", b"tampered".to_vec());
+    let server = spawn_mock_http(200, "", b"tampered".to_vec());
+    let url = &server.url;
     let manifest = format!(
         r#"{{
             "version": "1.13.0",
@@ -293,10 +280,10 @@ fn staged_installer_rejects_path_traversal() {
 
 #[test]
 fn trusted_redirect_helpers_follow_allowed_host_and_reject_untrusted_hop() {
-    let final_manifest_url = spawn_mock_http(200, "", br#"{"version":"1.15.0"}"#.to_vec());
-    let redirect_manifest_url = spawn_mock_http(
+    let final_manifest = spawn_mock_http(200, "", br#"{"version":"1.15.0"}"#.to_vec());
+    let redirect_manifest = spawn_mock_http(
         302,
-        &format!("Location: {final_manifest_url}\r\n"),
+        &format!("Location: {}\r\n", final_manifest.url),
         Vec::new(),
     );
 
@@ -309,17 +296,19 @@ fn trusted_redirect_helpers_follow_allowed_host_and_reject_untrusted_hop() {
     };
 
     let body =
-        fetch_text_with_trusted_redirects(&redirect_manifest_url, &["127.0.0.1"], 4096, &cfg)
+        fetch_text_with_trusted_redirects(&redirect_manifest.url, &["127.0.0.1"], 4096, &cfg)
             .unwrap();
     assert_eq!(body, r#"{"version":"1.15.0"}"#);
+    assert_eq!(redirect_manifest.requests().len(), 1);
+    assert_eq!(final_manifest.requests().len(), 1);
 
-    let final_bin_url = spawn_mock_http(200, "", b"trusted-installer-payload".to_vec());
-    let redirect_bin_url =
-        spawn_mock_http(302, &format!("Location: {final_bin_url}\r\n"), Vec::new());
+    let final_bin = spawn_mock_http(200, "", b"trusted-installer-payload".to_vec());
+    let redirect_bin =
+        spawn_mock_http(302, &format!("Location: {}\r\n", final_bin.url), Vec::new());
     let tmp = tempfile::tempdir().unwrap();
     let cancel = AtomicBool::new(false);
     let staged = download_to_staging_with_trusted_redirects(
-        &redirect_bin_url,
+        &redirect_bin.url,
         &["127.0.0.1"],
         tmp.path(),
         "iPaste_1.15.0_x64-setup.exe",
@@ -329,6 +318,8 @@ fn trusted_redirect_helpers_follow_allowed_host_and_reject_untrusted_hop() {
     )
     .unwrap();
     assert_eq!(fs::read(&staged).unwrap(), b"trusted-installer-payload");
+    assert_eq!(redirect_bin.requests().len(), 1);
+    assert_eq!(final_bin.requests().len(), 1);
 
     // 跳转到不在白名单中的第三方主机必须立刻拒绝
     let untrusted_redirect = spawn_mock_http(
@@ -336,7 +327,8 @@ fn trusted_redirect_helpers_follow_allowed_host_and_reject_untrusted_hop() {
         "Location: https://evil.example.invalid/malware.exe\r\n",
         Vec::new(),
     );
-    let err = fetch_text_with_trusted_redirects(&untrusted_redirect, &["127.0.0.1"], 4096, &cfg)
-        .unwrap_err();
+    let err =
+        fetch_text_with_trusted_redirects(&untrusted_redirect.url, &["127.0.0.1"], 4096, &cfg)
+            .unwrap_err();
     assert!(matches!(err, DownloadError::InsecureUrl(_)));
 }

@@ -28,7 +28,8 @@ pub fn render_language_select_with(
     first_tab_index: usize,
     on_select: LanguageSelectCallback,
 ) -> impl IntoElement {
-    div().flex().flex_row().items_center().gap(px(4.)).children(
+    let row = div().flex().flex_wrap().items_center().gap(px(4.));
+    row.children(
         OcrLanguage::ALL
             .into_iter()
             .enumerate()
@@ -38,6 +39,9 @@ pub fn render_language_select_with(
                 let handle = focus.and_then(|handles| handles.get(index));
                 let focused = handle.is_some_and(|handle| focused.as_ref() == Some(handle));
                 let chip = div()
+                    .debug_selector(move || format!("language-{}", lang.as_code()))
+                    .flex_none()
+                    .whitespace_nowrap()
                     .px(px(7.))
                     .py(px(3.))
                     .rounded(px(CONTROL_RADIUS))

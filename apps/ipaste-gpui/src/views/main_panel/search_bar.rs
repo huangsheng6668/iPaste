@@ -11,6 +11,7 @@ use crate::theme::{mono_font_family, ThemeTokens, CONTROL_RADIUS};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchBarAction {
     ClearSearch,
+    ToggleCapture,
     ToggleAppendCopy,
     ToggleTheme,
     ToggleLayout,
@@ -37,6 +38,7 @@ pub fn render_search_bar(
 ) -> impl IntoElement {
     let on_clear = on_action.clone();
     let on_append = on_action.clone();
+    let on_capture = on_action.clone();
     let on_theme = on_action.clone();
     let on_layout = on_action.clone();
     let on_sync = on_action.clone();
@@ -53,17 +55,39 @@ pub fn render_search_bar(
         .flex()
         .items_center()
         .gap(px(8.))
-        // 品牌标识微章
         .child(
             div()
-                .size(px(26.))
+                .debug_selector(|| "panel-capture".into())
+                .px(px(7.))
+                .h(px(26.))
                 .rounded(px(CONTROL_RADIUS))
-                .bg(theme.accent_fill)
+                .bg(if state.is_listening {
+                    theme.accent_soft
+                } else {
+                    theme.danger_bg
+                })
+                .text_color(if state.is_listening {
+                    theme.accent_strong
+                } else {
+                    theme.danger
+                })
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
                 .flex()
                 .items_center()
-                .justify_center()
+                .gap(px(4.))
                 .flex_shrink_0()
-                .child(icon("clipboard", 14.0, theme.on_accent_fill)),
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                    cx.stop_propagation();
+                    on_capture(SearchBarAction::ToggleCapture, w, cx);
+                })
+                .child(match (state.is_listening, state.zh) {
+                    (true, true) => "暂停捕获",
+                    (false, true) => "恢复捕获",
+                    (true, false) => "Pause",
+                    (false, false) => "Resume",
+                }),
         )
         // 内凹搜索胶囊（聚焦时亮起青绿发丝线边框与纯白/深灰表面）
         .child(
@@ -137,23 +161,6 @@ pub fn render_search_bar(
                     )
                 }),
         )
-        // 暂停监听告警徽章
-        .when(!state.is_listening, |el| {
-            el.child(
-                div()
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(theme.danger_border)
-                    .bg(theme.danger_bg)
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.danger)
-                    .flex_shrink_0()
-                    .child(if state.zh { "已暂停" } else { "PAUSED" }),
-            )
-        })
         // 右侧静谧工具图标组
         .child(
             div()
@@ -161,12 +168,14 @@ pub fn render_search_bar(
                 .items_center()
                 .gap(px(2.))
                 .flex_shrink_0()
-                .child(toolbar_icon_btn(
-                    "clipboard-plus",
-                    state.is_append_copy,
-                    theme,
-                    move |w, cx| on_append(SearchBarAction::ToggleAppendCopy, w, cx),
-                ))
+                .when(state.is_listening, |row| {
+                    row.child(toolbar_icon_btn(
+                        "clipboard-plus",
+                        state.is_append_copy,
+                        theme,
+                        move |w, cx| on_append(SearchBarAction::ToggleAppendCopy, w, cx),
+                    ))
+                })
                 .child(toolbar_icon_btn(
                     if theme.is_dark { "sun" } else { "moon" },
                     false,

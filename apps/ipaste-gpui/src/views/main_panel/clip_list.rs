@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use gpui::{
-    canvas, div, prelude::*, px, App, FontWeight, IntoElement, MouseButton, ScrollDelta,
-    ScrollWheelEvent, Window,
+    canvas, div, prelude::*, px, App, FontWeight, MouseButton, ScrollDelta, ScrollWheelEvent,
+    Window,
 };
 
 use crate::assets::icon;
@@ -55,17 +55,18 @@ pub enum ClipListAction {
     ViewportResized(f32),
 }
 
-pub fn render_clip_list(
-    rows: &[ClipRowModel],
+pub fn render_clip_list<'a>(
+    loaded_count: usize,
+    row_at: impl FnMut(usize) -> Option<ClipRowModel<'a>>,
     selected_id: Option<&str>,
     viewport: ClipListViewport,
     strings: PrimaryUiStrings,
     theme: ThemeTokens,
     on_action: impl Fn(ClipListAction, &mut Window, &mut App) + Clone + 'static,
-) -> (impl IntoElement, usize) {
+) -> (gpui::Div, usize) {
     let has_search = viewport.has_search;
     let zh = viewport.zh;
-    if rows.is_empty() {
+    if loaded_count == 0 {
         let empty_title = if has_search {
             strings.empty_search
         } else {
@@ -126,9 +127,9 @@ pub fn render_clip_list(
     }
 
     let visible_rows = ((viewport.height_px / ROW_HEIGHT).floor() as usize).max(1);
-    let max_anchor = rows.len().saturating_sub(visible_rows);
+    let max_anchor = loaded_count.saturating_sub(visible_rows);
     let clamped_anchor = viewport.scroll_anchor.min(max_anchor);
-    let range = visible_window_range(rows.len(), clamped_anchor, viewport.height_px, 0);
+    let range = visible_window_range(loaded_count, clamped_anchor, viewport.height_px, 0);
     let rendered_count = range.len();
 
     let prev_height = viewport.height_px;
@@ -147,13 +148,13 @@ pub fn render_clip_list(
         .right_0()
         .flex()
         .flex_col()
-        .children(rows[range].iter().map(|row| {
-            let is_selected = selected_id == Some(row.id.as_str());
-            let row_id = row.id.clone();
-            let paste_id = row.id.clone();
+        .children(range.filter_map(row_at).map(|row| {
+            let is_selected = selected_id == Some(row.id);
+            let row_id = row.id.to_owned();
+            let paste_id = row.id.to_owned();
             let on_click = on_action.clone();
             let on_paste = on_action.clone();
-            render_clip_row(row, is_selected, zh, theme, move |window, cx| {
+            render_clip_row(&row, is_selected, zh, theme, move |window, cx| {
                 on_paste(ClipListAction::Activate(paste_id.clone()), window, cx);
             })
             .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
@@ -191,8 +192,8 @@ pub fn render_clip_list(
         )
         .child(rows_inner);
 
-    let display_total = viewport.total_count.max(rows.len());
-    let show_scrollbar = rows.len() > visible_rows || viewport.has_more;
+    let display_total = viewport.total_count.max(loaded_count);
+    let show_scrollbar = loaded_count > visible_rows || viewport.has_more;
 
     let mut list_body = div()
         .flex_1()
@@ -207,7 +208,7 @@ pub fn render_clip_list(
         let effective_total = if viewport.has_more {
             display_total
         } else {
-            rows.len()
+            loaded_count
         };
         let track_h = (viewport.height_px - 8.0).max(24.0);
         let thumb_h =
@@ -260,8 +261,8 @@ pub fn render_clip_list(
         list_body = list_body.child(scrollbar);
     }
 
-    let first_num = (clamped_anchor + 1).min(rows.len());
-    let last_num = (clamped_anchor + visible_rows).min(rows.len());
+    let first_num = (clamped_anchor + 1).min(loaded_count);
+    let last_num = (clamped_anchor + visible_rows).min(loaded_count);
     let range_text = if zh {
         format!("{first_num}–{last_num} / 共 {display_total} 条")
     } else {
@@ -402,6 +403,7 @@ pub fn render_clip_list(
         });
 
     let list_view = div()
+        .debug_selector(|| "panel-list".into())
         .flex_1()
         .min_w_0()
         .h_full()

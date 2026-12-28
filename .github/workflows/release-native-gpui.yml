@@ -59,7 +59,7 @@ jobs:
             channel="native-gpui"
             dry_run="false"
           fi
-          version="$(node --input-type=module -e "import { readTrackVersion, resolveReleaseChannel } from './scripts/lib/release-channels.mjs'; console.log(await readTrackVersion(resolveReleaseChannel('${channel}')));")"
+          version="$(node --input-type=module -e "import { assertWorkspaceVersionsAligned } from './scripts/bump-version.mjs'; console.log(await assertWorkspaceVersionsAligned('.'));")"
           prefix="$(node --input-type=module -e "import { resolveReleaseChannel } from './scripts/lib/release-channels.mjs'; console.log(resolveReleaseChannel('${channel}').tagPrefix);")"
           tag="${prefix}${version}"
           if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_name }}" != "${tag}" ]; then
@@ -187,7 +187,7 @@ jobs:
           set -euo pipefail
           cargo build --locked --release --target "${{ matrix.rustTarget }}" -p ipaste-gpui
 
-      # 兼容期内 mocr_engine 仍位于 src-tauri 包内；Windows x64 与 macOS Apple Silicon 继续显式构建 sidecar。
+      # Windows x64 与 macOS Apple Silicon 单独构建开启 ONNX 的 sidecar。
       - name: Build mocr_engine sidecar (explicit, with retries)
         if: runner.os == 'Windows' || (runner.os == 'macOS' && matrix.rustTarget == 'aarch64-apple-darwin')
         shell: bash
@@ -196,7 +196,7 @@ jobs:
           mkdir -p dist
           for attempt in 1 2 3; do
             echo "::group::mocr_engine build attempt $attempt"
-            if cargo build --locked --release --target "${{ matrix.rustTarget }}" -p ipaste --bin mocr_engine; then
+            if cargo build --locked --release --target "${{ matrix.rustTarget }}" -p mocr-engine --features onnx --bin mocr_engine; then
               echo "::endgroup::"
               exit 0
             fi
@@ -228,6 +228,7 @@ jobs:
             stage="$(mktemp -d)"
             app="${stage}/iPaste.app"
             mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
+            cp "assets/icons/icon.icns" "${app}/Contents/Resources/icon.icns"
             cp "target/${triple}/release/ipaste-gpui" "${app}/Contents/MacOS/ipaste-gpui"
             chmod +x "${app}/Contents/MacOS/ipaste-gpui"
             if [ -f "target/${triple}/release/mocr_engine" ]; then
@@ -247,6 +248,7 @@ jobs:
             <key>CFBundleExecutable</key><string>ipaste-gpui</string>
             <key>CFBundleIdentifier</key><string>${bundle_id}</string>
             <key>CFBundleName</key><string>iPaste</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
             <key>CFBundleShortVersionString</key><string>${version}</string>
             <key>CFBundleVersion</key><string>${version}</string>
             <key>LSMinimumSystemVersion</key><string>${{ matrix.minOs }}</string>
@@ -330,7 +332,7 @@ jobs:
     permissions:
       contents: read
     env:
-      # 显式使用独立 secret，绝不复用旧 Tauri 根目录 latest.json endpoint。
+      # 显式使用独立 secret，绝不复用稳定版根目录 latest.json endpoint。
       IPASTE_UPDATER_R2_ENDPOINT: ${{ secrets.IPASTE_NATIVE_UPDATER_R2_ENDPOINT }}
       RELEASE_CHANNEL: ${{ needs.resolve-meta.outputs.channel }}
     steps:

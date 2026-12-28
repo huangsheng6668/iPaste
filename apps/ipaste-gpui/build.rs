@@ -2,7 +2,7 @@
 //! 确保任务栏、窗口标题栏与资源管理器直接显示正版 iPaste 图标；缺失工具时优雅降级不阻断构建。
 
 fn main() {
-    println!("cargo:rerun-if-changed=../../src-tauri/icons/icon.ico");
+    println!("cargo:rerun-if-changed=../../assets/icons/icon.ico");
     println!("cargo:rerun-if-env-changed=IPASTE_UPDATER_R2_ENDPOINT");
 
     #[cfg(target_os = "windows")]
@@ -18,7 +18,7 @@ fn embed_windows_icon() {
     let icon_path = manifest_dir
         .join("..")
         .join("..")
-        .join("src-tauri")
+        .join("assets")
         .join("icons")
         .join("icon.ico");
     if !icon_path.is_file() {

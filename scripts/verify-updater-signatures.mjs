@@ -1,26 +1,20 @@
 import { readFile } from "node:fs/promises";
+import { assertWorkspaceVersionsAligned } from "./bump-version.mjs";
 import {
-  readTrackVersion,
   resolveReleaseChannel,
   verifySignatureRecords,
 } from "./lib/release-channels.mjs";
 
-// 更新器开启了 `requireSignedVersion`（src-tauri/tauri.conf.json），要求每个更新包
-// 的 minisign trusted comment 里带 `version:<版本>`，由 Tauri CLI >= 2.11.5 在
-// 打包/签名时写入。CLI 更老时签出的 update artifact 不带该字段，已安装用户点更新
-// 会直接收到 “更新包校验失败”（MissingSignedVersion），且发布端看起来一切正常。
-//
-// 该校验在发布工作流里跑在 tauri-action 之后：签名缺 version 或与 tauri.conf 的
-// 版本不一致时立刻失败，避免再发一个用户装不上的版本。
+// 旧客户端和原生客户端都需要签名中的 version 字段。
+// 版本缺失或与目标版本不符时，在发布清单前失败。
 
 const artifactPathsJson = process.env.TAURI_ARTIFACT_PATHS?.trim();
 if (!artifactPathsJson) {
   throw new Error("TAURI_ARTIFACT_PATHS is not set.");
 }
 
-const channel = resolveReleaseChannel(process.env.RELEASE_CHANNEL);
-const trackVersion = await readTrackVersion(channel);
-const expectedVersion = (process.env.EXPECTED_VERSION?.trim() || trackVersion).replace(/^v/, "");
+resolveReleaseChannel(process.env.RELEASE_CHANNEL);
+const expectedVersion = (process.env.EXPECTED_VERSION?.trim() || await assertWorkspaceVersionsAligned()).replace(/^v/, "");
 
 const artifactPaths = JSON.parse(artifactPathsJson);
 if (!Array.isArray(artifactPaths)) {

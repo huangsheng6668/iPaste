@@ -36,6 +36,7 @@ pub struct LanState {
     pub pending: Option<PairRequested>,
     pub invite: Option<InviteView>,
     pub join_error: Option<String>,
+    pub joining: bool,
     pub auto_push_on: bool,
     /// 界面是否使用中文（与设置里的语言一致）。
     pub zh: bool,
@@ -67,14 +68,29 @@ fn unavailable() -> AppError {
 /// 系统剪贴板的同步适配。
 struct PlatformLanClipboard {
     clipboard: Arc<dyn ClipboardPort>,
+    capture: Arc<Mutex<CaptureState>>,
 }
 
 impl LanClipboard for PlatformLanClipboard {
     /// 只用于回应已配对设备的「索取当前剪贴板」。
     fn read_current(&self) -> Result<Option<(String, ipaste_sync::lan::ClipboardContent)>, String> {
+        let state = *self.capture.lock().unwrap_or_else(|e| e.into_inner());
+        // A paired peer must not retrieve content left on the clipboard during a pause.
+        if state.paused || state.awaiting_copy {
+            return Ok(None);
+        }
         let Some(item) = self.clipboard.read_current().map_err(|e| e.to_string())? else {
             return Ok(None);
         };
+        if self
+            .capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision
+            != state.revision
+        {
+            return Ok(None);
+        }
         let content = match item.image_bytes {
             Some(png) => ipaste_sync::lan::ClipboardContent::Png(png),
             None => ipaste_sync::lan::ClipboardContent::Text(item.text),
@@ -100,6 +116,7 @@ impl LanClipboard for PlatformLanClipboard {
 /// 同步事件出口：事件进队列，等主线程泵来取。
 struct QueuedSink {
     queue: Arc<Mutex<Vec<(&'static str, serde_json::Value)>>>,
+    wakeup: Arc<tokio::sync::Notify>,
 }
 
 impl QueuedSink {
@@ -120,6 +137,8 @@ impl QueuedSink {
                 .unwrap_or(0);
             queue.remove(drop_at);
         }
+        drop(queue);
+        self.wakeup.notify_one();
     }
 }
 
@@ -169,12 +188,34 @@ pub struct SyncShared {
     runtime: Option<tokio::runtime::Handle>,
     registry: Mutex<Option<Arc<DeviceLinkRegistry>>>,
     queue: Arc<Mutex<Vec<(&'static str, serde_json::Value)>>>,
-    append_copy: Arc<Mutex<AppendCopyState>>,
+    wakeup: Arc<tokio::sync::Notify>,
+    pub(crate) append_copy: Arc<Mutex<AppendCopyState>>,
+    append_timing: Mutex<AppendTiming>,
+    capture: Arc<Mutex<CaptureState>>,
+    clipboard: Option<Arc<dyn ClipboardPort>>,
     latest: Mutex<Latest>,
     /// shutdown 已执行：之后才就绪的注册表不能留成「运行中」。
     stopped: AtomicBool,
+    /// Keep duplicate submissions out even if the user reopens the device window.
+    join_slot: Arc<tokio::sync::Semaphore>,
     /// 待推送的条目，按捕获顺序由一个任务逐条发送。
     outbox: tokio::sync::mpsc::Sender<ipaste_core::model::ClipItem>,
+}
+
+/// Every transition invalidates pending reads, even if both clicks fall in one poll.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CaptureState {
+    pub paused: bool,
+    pub revision: u64,
+    pub resume_change: Option<u64>,
+    pub awaiting_copy: bool,
+}
+
+#[derive(Default)]
+struct AppendTiming {
+    started: Option<std::time::Instant>,
+    // Last OS revision at the session boundary, even if the poller hasn't read it yet.
+    ended: Option<(Option<u64>, String)>,
 }
 
 impl SyncShared {
@@ -183,14 +224,27 @@ impl SyncShared {
         Self::empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_clipboard(clipboard: Arc<dyn ClipboardPort>) -> Self {
+        Self {
+            clipboard: Some(clipboard),
+            ..Self::empty()
+        }
+    }
+
     fn empty() -> Self {
         Self {
             runtime: None,
             registry: Mutex::new(None),
             queue: Arc::new(Mutex::new(Vec::new())),
+            wakeup: Arc::default(),
             append_copy: Arc::new(Mutex::new(AppendCopyState::default())),
+            append_timing: Mutex::new(AppendTiming::default()),
+            capture: Arc::default(),
+            clipboard: None,
             latest: Mutex::new(Latest::default()),
             stopped: AtomicBool::new(false),
+            join_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             outbox: tokio::sync::mpsc::channel(OUTBOX_CAP).0,
         }
     }
@@ -294,6 +348,7 @@ impl SyncShared {
         // 锁外再调用注册表：其中的数据库读取可能等锁，不能让剪贴板轮询线程的 fan_out 跟着等。
         let registry = self.registry.lock().ok().and_then(|g| g.clone());
         state.running = registry.is_some();
+        state.joining = self.joining();
         if let Some(registry) = registry {
             state.devices = registry.device_infos();
             state.nearby = registry.nearby_devices();
@@ -303,10 +358,10 @@ impl SyncShared {
             state.auto_push_on = settings.master;
         }
         state.zh = store
-            .snapshot()
-            .map(|snap| {
+            .settings()
+            .map(|settings| {
                 matches!(
-                    snap.settings.language,
+                    settings.language,
                     ipaste_core::model::Language::System | ipaste_core::model::Language::ZhCn
                 )
             })
@@ -321,16 +376,125 @@ impl SyncShared {
         }
     }
 
+    pub(crate) fn capture_state(&self) -> CaptureState {
+        *self.capture.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn lan_clipboard(&self, clipboard: Arc<dyn ClipboardPort>) -> Arc<dyn LanClipboard> {
+        Arc::new(PlatformLanClipboard {
+            clipboard,
+            capture: Arc::clone(&self.capture),
+        })
+    }
+
+    pub(crate) fn confirm_new_copy(&self, revision: u64) {
+        let mut state = self.capture.lock().unwrap_or_else(|e| e.into_inner());
+        if state.revision == revision && !state.paused {
+            state.awaiting_copy = false;
+        }
+    }
+
+    pub fn capture_paused(&self) -> bool {
+        self.capture_state().paused
+    }
+
+    pub fn set_capture_paused(&self, paused: bool) {
+        let mut state = self.capture.lock().unwrap_or_else(|e| e.into_inner());
+        if state.paused == paused {
+            return;
+        }
+        state.paused = paused;
+        state.revision = state.revision.wrapping_add(1);
+        if paused {
+            self.change_append(false, |_, _| true);
+        } else {
+            state.resume_change = self.clipboard.as_ref().and_then(|p| p.current_change_id());
+            state.awaiting_copy = true;
+        }
+        drop(state);
+        self.wakeup.notify_one();
+    }
+
     /// 主面板切换追加复制时调用：追加进行中，收到的内容只入库、不写系统剪贴板。
     pub fn set_append_copy(&self, enabled: bool) {
-        if let Ok(mut state) = self.append_copy.lock() {
-            state.is_enabled = enabled;
-            state.session_id = enabled.then(|| "main-panel".to_string());
+        let capture = self.capture.lock().unwrap_or_else(|e| e.into_inner());
+        if !enabled || !capture.paused {
+            self.change_append(enabled, |_, _| true);
         }
+    }
+
+    fn change_append(
+        &self,
+        enabled: bool,
+        when: impl FnOnce(&AppendCopyState, &AppendTiming) -> bool,
+    ) {
+        let mut timing = self.append_timing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.append_copy.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_enabled == enabled || !when(&state, &timing) {
+            return;
+        }
+        if !enabled {
+            if let (Some(port), Some(session)) = (&self.clipboard, state.session_id.take()) {
+                timing.ended = Some((port.current_change_id(), session));
+            }
+        }
+        *state = AppendCopyState {
+            is_enabled: enabled,
+            session_id: enabled.then(ipaste_core::util::new_id),
+            ..Default::default()
+        };
+        timing.started = enabled.then(std::time::Instant::now);
+        drop(state);
+        drop(timing);
+        self.wakeup.notify_one();
+    }
+
+    pub(crate) fn session_for_change(&self, change: Option<u64>) -> Option<String> {
+        let mut timing = self.append_timing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((last, session)) = timing.ended.take() {
+            if last == change || last.is_none() {
+                return Some(session);
+            }
+        }
+        self.append_copy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_id
+            .clone()
+    }
+
+    pub(crate) fn end_append_if_current(&self, id: &str) {
+        self.change_append(false, |state, _| state.session_id.as_deref() == Some(id));
+    }
+
+    pub fn append_enabled(&self) -> bool {
+        self.append_copy.lock().is_ok_and(|s| s.is_enabled)
+    }
+
+    pub(crate) fn expire_append(&self, timeout: Duration) {
+        self.change_append(false, |_, timing| {
+            timing.started.is_some_and(|t| t.elapsed() >= timeout)
+        });
     }
 }
 
 impl SyncShared {
+    pub fn send_item(
+        &self,
+        node: String,
+        item: ipaste_sync::lan::registry::ManualClip,
+    ) -> UiTask<()> {
+        let Some(registry) = self
+            .registry
+            .lock()
+            .ok()
+            .and_then(|registry| registry.clone())
+        else {
+            return UiTask::failed(unavailable());
+        };
+        UiTask::spawn_blocking(move || registry.queue_manual(&node, &item))
+    }
+
     pub fn create_invite(&self) -> UiTask<()> {
         self.spawn(|r| async move { r.create_invite().await.map(|_| ()) })
     }
@@ -343,13 +507,31 @@ impl SyncShared {
         self.spawn(move |r| async move { r.respond_pair(&request_id, accept) })
     }
 
-    /// 结果通过 `pair-join-failed` 事件返回，这里只表示请求已受理。
+    pub(crate) fn joining(&self) -> bool {
+        self.join_slot.available_permits() == 0
+    }
+
+    fn start_join<F, Fut>(&self, join: F) -> UiTask<()>
+    where
+        F: FnOnce(Arc<DeviceLinkRegistry>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let Ok(permit) = self.join_slot.clone().try_acquire_owned() else {
+            return UiTask::failed(AppError::internal("正在等待配对结果"));
+        };
+        self.spawn(move |registry| async move {
+            let result = join(registry).await;
+            drop(permit);
+            result
+        })
+    }
+
     pub fn join_ticket(&self, ticket: String) -> UiTask<()> {
-        self.spawn(move |r| async move { r.join(&ticket).await })
+        self.start_join(move |r| async move { r.join(&ticket).await })
     }
 
     pub fn join_nearby(&self, endpoint_id: String, pin: String) -> UiTask<()> {
-        self.spawn(move |r| async move { r.join_nearby(&endpoint_id, &pin).await })
+        self.start_join(move |r| async move { r.join_nearby(&endpoint_id, &pin).await })
     }
 
     pub fn set_send_mode(
@@ -405,6 +587,7 @@ pub fn start(
     store: Store,
     credentials: Arc<dyn CredentialStore>,
     clipboard: Arc<dyn ClipboardPort>,
+    wakeup: Arc<tokio::sync::Notify>,
 ) -> SyncOwner {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -413,7 +596,13 @@ pub fn start(
         .build();
     let Ok(runtime) = runtime else {
         eprintln!("[lan-sync] 无法创建同步运行时，设备同步不可用");
-        return SyncOwner::inactive();
+        let mut owner = SyncOwner::inactive();
+        owner.shared = Arc::new(SyncShared {
+            clipboard: Some(clipboard),
+            wakeup,
+            ..SyncShared::empty()
+        });
+        return owner;
     };
     // 推送按捕获顺序由一个任务逐条处理：并发推送会让后复制的小图片先到，
     // 先复制的大图片后到并覆盖它。
@@ -421,11 +610,14 @@ pub fn start(
         tokio::sync::mpsc::channel::<ipaste_core::model::ClipItem>(OUTBOX_CAP);
     let shared = Arc::new(SyncShared {
         runtime: Some(runtime.handle().clone()),
+        clipboard: Some(clipboard.clone()),
+        wakeup: wakeup.clone(),
         outbox,
         ..SyncShared::empty()
     });
     let queue = Arc::clone(&shared.queue);
     let append_state = Arc::clone(&shared.append_copy);
+    let clipboard = shared.lan_clipboard(clipboard);
     {
         let handle = shared.runtime.clone();
         // 处理任务只拿弱引用：它不会让共享状态活过应用退出。
@@ -465,8 +657,7 @@ pub fn start(
             })
             .await
             .unwrap_or_else(|e| Err(format!("同步启动任务异常结束：{e}")));
-            let clipboard: Arc<dyn LanClipboard> = Arc::new(PlatformLanClipboard { clipboard });
-            let sink = Arc::new(QueuedSink { queue });
+            let sink = Arc::new(QueuedSink { queue, wakeup });
             let started = match prepared {
                 Ok((secret, relay, store)) => {
                     DeviceLinkRegistry::start(secret, store, sink, relay, append_state, clipboard)
@@ -552,12 +743,31 @@ impl Drop for SyncOwner {
 mod tests {
     use super::*;
 
+    #[test]
+    fn join_slot_blocks_duplicate_submissions_and_recovers_after_error() {
+        let shared = SyncShared::inactive();
+        let permit = shared.join_slot.clone().try_acquire_owned().unwrap();
+        assert!(shared.joining());
+        let err = shared.join_ticket(String::new()).recv().unwrap_err();
+        assert!(err.to_string().contains("正在等待配对结果"));
+        drop(permit);
+        assert!(shared
+            .join_nearby(String::new(), String::new())
+            .recv()
+            .is_err());
+        assert!(
+            !shared.joining(),
+            "runtime startup failure must release the slot"
+        );
+    }
+
     /// 高频状态事件下，配对请求这类关键通知绝不能被挤掉。
     #[test]
     fn pair_request_survives_an_event_flood() {
         let queue = Arc::new(Mutex::new(Vec::new()));
         let sink = QueuedSink {
             queue: Arc::clone(&queue),
+            wakeup: Arc::default(),
         };
         for i in 0..300 {
             sink.emit(
@@ -596,6 +806,7 @@ mod tests {
         let queue = Arc::new(Mutex::new(Vec::new()));
         let sink = QueuedSink {
             queue: Arc::clone(&queue),
+            wakeup: Arc::default(),
         };
         let invite = |pin: &str| {
             serde_json::json!({
@@ -662,5 +873,35 @@ mod tests {
             shared.fan_out(clip.clone());
         }
         assert!(!shared.is_running());
+    }
+
+    #[test]
+    fn sync_notices_and_capture_transitions_wake_an_idle_panel() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Waker},
+        };
+        let shared = SyncShared::inactive();
+        let sink = QueuedSink {
+            queue: shared.queue.clone(),
+            wakeup: shared.wakeup.clone(),
+        };
+        let signalled = || {
+            pin!(shared.wakeup.notified())
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        };
+        assert!(!signalled());
+        sink.emit(EVENT_PAIR_REQUEST, &serde_json::Value::Null);
+        assert!(signalled() && shared.drain().pair_requested);
+        shared.set_append_copy(true);
+        assert!(signalled() && shared.append_enabled());
+        shared.set_capture_paused(true);
+        assert!(signalled() && !shared.append_enabled());
+        shared.set_capture_paused(true);
+        assert!(!signalled());
+        shared.set_capture_paused(false);
+        assert!(signalled());
     }
 }

@@ -1,5 +1,7 @@
 # Performance Baseline (2026-08-05)
 
+Historical measurements from the retired Vue and Tauri app. See the [native build and benchmark instructions](gpui-1.0-rollout-and-retirement.md) for current commands.
+
 ## Frontend (vitest bench)
 
 | Bench | ops/sec | mean |

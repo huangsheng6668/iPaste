@@ -25,7 +25,6 @@ use ipaste_platform::ports::{
 };
 
 use crate::bootstrap::AppBootstrap;
-use crate::events::EventBus;
 use crate::services::{AppCommands, AppContext, NativeAppConfig};
 use crate::theme::{
     PANEL_DEFAULT_HEIGHT, PANEL_DEFAULT_WIDTH, PANEL_MIN_HEIGHT, PANEL_MIN_WIDTH, PANEL_SIDE_WIDTH,
@@ -35,7 +34,7 @@ use crate::theme::{
 use crate::viewer_state::{ViewerEvent, ViewerHandoff};
 use crate::windows::clip_viewer::ClipViewerWindow;
 use crate::windows::lan_sync::LanSyncWindow;
-use crate::windows::main_panel::MainPanelWindow;
+use crate::windows::main_panel::{MainPanelWindow, PanelBenchmark, PanelStartup};
 use crate::windows::ocr_overlay::{OcrOverlayWindow, OverlayOutcomeSink};
 use crate::windows::ocr_result::{
     OcrResultWindow, OCR_RESULT_DEFAULT_HEIGHT, OCR_RESULT_DEFAULT_WIDTH,
@@ -54,22 +53,31 @@ pub enum InitialWindow {
     Update,
 }
 
-/// CLI 启动参数（无隔离标志时默认启动生产模式，带 `--data-dir`/`--seed-demo`/`--preview`/`--bench-ready-exit` 时走隔离 Preview）。
+/// CLI 启动参数（无隔离标志时默认启动生产模式，带 `--data-dir`/`--seed-demo`/`--preview`/`--bench-ready-exit`/`--bench-offscreen` 时走隔离 Preview）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LaunchOptions {
     pub data_dir: Option<PathBuf>,
     pub seed_demo: bool,
     pub preview: bool,
     pub popup: bool,
+    pub background: bool,
     pub frameless: bool,
     pub layout_override: Option<PanelLayout>,
     pub initial_window: InitialWindow,
     pub bench_ready_exit: bool,
+    pub bench_offscreen: bool,
+    pub bench_reopen_count: u32,
+    pub bench_reuse: bool,
+    pub bench_interactions: bool,
 }
 
 impl LaunchOptions {
     pub fn is_isolated_preview(&self) -> bool {
-        self.preview || self.data_dir.is_some() || self.seed_demo || self.bench_ready_exit
+        self.preview
+            || self.data_dir.is_some()
+            || self.seed_demo
+            || self.bench_ready_exit
+            || self.bench_offscreen
     }
 
     pub fn parse<I, S>(args: I) -> Result<Self, String>
@@ -80,7 +88,9 @@ impl LaunchOptions {
         let mut opts = Self::default();
         let mut iter = args.into_iter().map(|s| s.as_ref().to_string());
         while let Some(arg) = iter.next() {
-            if arg == "--popup" {
+            if arg == "--background" {
+                opts.background = true;
+            } else if arg == "--popup" {
                 opts.popup = true;
             } else if arg == "--preview" {
                 opts.preview = true;
@@ -90,6 +100,24 @@ impl LaunchOptions {
                 opts.seed_demo = true;
             } else if arg == "--bench-ready-exit" {
                 opts.bench_ready_exit = true;
+            } else if arg == "--bench-offscreen" {
+                opts.bench_offscreen = true;
+            } else if arg == "--reuse" {
+                opts.bench_reuse = true;
+            } else if arg == "--interactions" {
+                opts.bench_interactions = true;
+            } else if arg == "--reopen" || arg == "--reopen-count" {
+                if opts.bench_reopen_count != 0 {
+                    return Err("不能重复指定重开次数".into());
+                }
+                opts.bench_reopen_count = if arg == "--reopen" {
+                    1
+                } else {
+                    iter.next()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .filter(|n| (1..=2000).contains(n))
+                        .ok_or("--reopen-count 需要 1 到 2000 之间的整数")?
+                };
             } else if arg == "--data-dir" {
                 let value = iter
                     .next()
@@ -119,11 +147,33 @@ impl LaunchOptions {
                 return Err(format!("未知启动参数：{arg}"));
             }
         }
+        if opts.bench_reuse && opts.bench_reopen_count == 0 {
+            return Err("--reuse 需要 --bench-offscreen 和 --reopen 或 --reopen-count".into());
+        }
+        if opts.bench_interactions
+            && (!opts.bench_offscreen
+                || opts.bench_reopen_count > 0
+                || opts.data_dir.is_none()
+                || opts.seed_demo)
+        {
+            return Err("--interactions 需要 --bench-offscreen 和 --data-dir 指定的合成库，不能与 --reopen 或 --seed-demo 一起使用".into());
+        }
+        if opts.bench_reopen_count > 0 && !opts.bench_offscreen {
+            return Err("--reopen 和 --reopen-count 仅可与 --bench-offscreen 一起使用".into());
+        }
+        if opts.bench_offscreen && opts.bench_ready_exit {
+            return Err("一次只能选择一种首帧测试".into());
+        }
+        if (opts.bench_ready_exit || opts.bench_offscreen)
+            && opts.initial_window != InitialWindow::Main
+        {
+            return Err("首帧测试仅支持 --window main".into());
+        }
         Ok(opts)
     }
 
     pub fn usage() -> &'static str {
-        "Usage: ipaste-gpui [--data-dir <isolated_dir>] [--seed-demo] [--popup] [--frameless] [--layout top|side] [--window main|settings|viewer|lan-sync|update] [--bench-ready-exit]"
+        "Usage: ipaste-gpui [--background] [--data-dir <isolated_dir>] [--seed-demo] [--popup] [--frameless] [--layout top|side] [--window main|settings|viewer|lan-sync|update] [--bench-ready-exit | --bench-offscreen [(--reopen | --reopen-count N) [--reuse] | --interactions]]"
     }
 }
 
@@ -331,6 +381,54 @@ pub fn start_production_context(
     Ok((ctx, hotkeys))
 }
 
+/// A tray click or global shortcut hides only a foreground panel. An inactive
+/// panel retains its current query, selection and any unfinished category edit.
+pub fn toggle_main_panel(
+    cx: &mut App,
+    current: Option<WindowHandle<MainPanelWindow>>,
+    commands: &AppCommands,
+    hook: Option<BeforeInstallHook>,
+    opts: &LaunchOptions,
+) -> Option<WindowHandle<MainPanelWindow>> {
+    if let Some(handle) = current {
+        match handle.update(cx, |panel, window, cx| {
+            if panel.waiting_to_show() || window.is_window_active() {
+                panel.dismiss(window, cx);
+                false
+            } else {
+                panel.reactivate(window, cx);
+                true
+            }
+        }) {
+            Ok(false) => return None,
+            Ok(true) => {
+                cx.activate(true);
+                return Some(handle);
+            }
+            Err(_) => {} // Esc, paste or the title bar already closed the panel.
+        }
+    }
+    if let Some(reused) =
+        crate::windows::main_panel::try_restore(cx, commands, hook.clone(), opts.layout_override)
+    {
+        return Some(reused);
+    }
+    let opened = open_main_panel_window_with_runtime(
+        cx,
+        Some(commands.for_panel()),
+        true,
+        hook,
+        opts.popup,
+        opts.frameless,
+        opts.layout_override,
+        None,
+    );
+    if opened.is_some() {
+        cx.activate(true);
+    }
+    opened
+}
+
 pub fn open_main_panel_window(
     cx: &mut App,
     commands: Option<AppCommands>,
@@ -351,13 +449,12 @@ pub fn open_main_panel_window_with_options(
     let _ = open_main_panel_window_with_runtime(
         cx,
         commands,
-        None,
         false,
         None,
         popup,
         frameless,
         layout_override,
-        bench_start,
+        bench_start.map(PanelBenchmark::Interactive),
     );
 }
 
@@ -365,14 +462,17 @@ pub fn open_main_panel_window_with_options(
 pub fn open_main_panel_window_with_runtime(
     cx: &mut App,
     commands: Option<AppCommands>,
-    events: Option<EventBus>,
     is_production: bool,
     before_install_hook: Option<BeforeInstallHook>,
     popup: bool,
     frameless: bool,
     layout_override: Option<PanelLayout>,
-    bench_start: Option<Instant>,
+    benchmark: Option<PanelBenchmark>,
 ) -> Option<WindowHandle<MainPanelWindow>> {
+    let offscreen = matches!(
+        benchmark,
+        Some(PanelBenchmark::Offscreen { .. } | PanelBenchmark::Interactions)
+    );
     let width = match layout_override {
         Some(PanelLayout::Side) => PANEL_SIDE_WIDTH,
         _ => PANEL_DEFAULT_WIDTH,
@@ -394,28 +494,30 @@ pub fn open_main_panel_window_with_runtime(
             WindowKind::Normal
         },
         titlebar,
-        focus: true,
-        show: true,
+        focus: !offscreen,
+        show: !offscreen,
         is_movable: true,
         is_resizable: true,
         window_min_size: Some(size(px(PANEL_MIN_WIDTH), px(PANEL_MIN_HEIGHT))),
         ..Default::default()
     };
 
+    // 在 GPUI 创建原生窗口和渲染器期间，后台队列已经可以读取首批记录。
+    let startup = commands.map(PanelStartup::start);
     cx.open_window(options, move |window, cx| {
         cx.new(|cx| {
-            MainPanelWindow::new_with_runtime(
-                commands,
-                events,
+            MainPanelWindow::from_startup(
+                startup,
                 is_production,
                 before_install_hook,
                 layout_override,
-                bench_start,
+                benchmark,
                 window,
                 cx,
             )
         })
     })
+    .inspect_err(|err| eprintln!("无法创建主面板窗口：{err:#}"))
     .ok()
 }
 
@@ -477,6 +579,18 @@ pub fn open_clip_viewer_window_for_item(
     }
 }
 
+/// Keep drafts and background subscriptions on a single window per tool.
+/// Viewers and OCR results are intentionally scoped to individual items.
+fn activate_existing<V: gpui::Render + 'static>(cx: &mut App) -> Option<WindowHandle<V>> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|h| h.downcast::<V>())
+        .find(|h| {
+            h.update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        })
+}
+
 pub fn open_settings_window(cx: &mut App) {
     open_settings_window_with_commands(cx, None);
 }
@@ -490,41 +604,35 @@ pub fn open_settings_window_with_runtime(
     commands: Option<AppCommands>,
     before_install_hook: Option<BeforeInstallHook>,
 ) {
-    let bounds = Bounds::centered(
-        None,
-        size(px(SETTINGS_DEFAULT_WIDTH), px(SETTINGS_DEFAULT_HEIGHT)),
-        cx,
-    );
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        kind: WindowKind::Normal,
-        titlebar: Some(TitlebarOptions {
-            title: Some("iPaste Settings".into()),
-            ..Default::default()
-        }),
-        focus: true,
-        show: true,
-        is_movable: true,
-        is_resizable: true,
-        ..Default::default()
-    };
-    if let Ok(handle) = cx.open_window(options, |window, cx| {
-        cx.new(|cx| SettingsWindow::new(window, cx))
-    }) {
-        let _ = handle.update(cx, |view, window, cx| {
-            view.set_runtime_handles(commands, before_install_hook);
-            view.start_runtime_bootstrap(window, cx);
-        });
-    }
+    let _ = show_settings(cx, commands, before_install_hook, None);
 }
 
-/// 打开设置窗口并切换到指定分区；返回设置窗口句柄（创建失败时为 `None`）。
+/// Explicit navigation (e.g. missing OCR models) may request a specific section.
 pub fn open_settings_window_at(
     cx: &mut App,
     commands: Option<AppCommands>,
     before_install_hook: Option<BeforeInstallHook>,
     section: SettingsSection,
 ) -> Option<WindowHandle<SettingsWindow>> {
+    show_settings(cx, commands, before_install_hook, Some(section))
+}
+
+fn show_settings(
+    cx: &mut App,
+    commands: Option<AppCommands>,
+    before_install_hook: Option<BeforeInstallHook>,
+    section: Option<SettingsSection>,
+) -> Option<WindowHandle<SettingsWindow>> {
+    if let Some(handle) = activate_existing::<SettingsWindow>(cx) {
+        if let Some(section) = section {
+            let _ = handle.update(cx, |view, _, cx| {
+                if view.active_section != section {
+                    view.select_section(section, cx);
+                }
+            });
+        }
+        return Some(handle);
+    }
     let bounds = Bounds::centered(
         None,
         size(px(SETTINGS_DEFAULT_WIDTH), px(SETTINGS_DEFAULT_HEIGHT)),
@@ -551,12 +659,17 @@ pub fn open_settings_window_at(
     let _ = handle.update(cx, |view, window, cx| {
         view.set_runtime_handles(commands, before_install_hook);
         view.start_runtime_bootstrap(window, cx);
-        view.select_section(section, cx);
+        if let Some(section) = section {
+            view.select_section(section, cx);
+        }
     });
     Some(handle)
 }
 
 pub fn open_lan_sync_window(cx: &mut App, commands: Option<AppCommands>) {
+    if activate_existing::<LanSyncWindow>(cx).is_some() {
+        return;
+    }
     let bounds = Bounds::centered(None, size(px(640.), px(560.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -584,6 +697,9 @@ pub fn open_update_dialog_window_with_hook(
     cx: &mut App,
     before_install_hook: Option<BeforeInstallHook>,
 ) {
+    if activate_existing::<UpdateDialogWindow>(cx).is_some() {
+        return;
+    }
     let bounds = Bounds::centered(
         None,
         size(
@@ -657,6 +773,26 @@ pub fn open_ocr_result_window(
     Some(handle)
 }
 
+pub(crate) fn overlay_options(
+    bounds: Bounds<Pixels>,
+    display_id: Option<DisplayId>,
+) -> WindowOptions {
+    // Windows uses the primary monitor to validate the initial bounds unless
+    // the monitor id is explicitly passed to the platform window constructor.
+    WindowOptions {
+        display_id,
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        kind: WindowKind::PopUp,
+        titlebar: None,
+        focus: true,
+        show: true,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        ..Default::default()
+    }
+}
+
 /// 打开一扇全屏截图遮罩窗（每个显示器一扇，显示冻结帧并接收拖拽选区）。
 ///
 /// `bounds` 为该显示器的逻辑窗口边界；`display_id` 记录在窗口的 `display_id` 字段上，
@@ -671,69 +807,36 @@ pub fn open_overlay_window(
     frame: Option<std::sync::Arc<gpui::RenderImage>>,
     sink: OverlayOutcomeSink,
 ) -> Option<WindowHandle<OcrOverlayWindow>> {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        kind: WindowKind::PopUp,
-        titlebar: None,
-        focus: true,
-        show: true,
-        is_movable: false,
-        is_resizable: false,
-        is_minimizable: false,
-        ..Default::default()
-    };
+    // GPUI 0.2.2 indexes the live monitor list by id on Windows.
+    if let Some(id) = display_id {
+        if cx.find_display(id)?.bounds() != bounds {
+            return None;
+        }
+    }
+    let options = overlay_options(bounds, display_id);
     let Ok(handle) = cx.open_window(options, move |window, cx| {
         cx.new(|cx| OcrOverlayWindow::new(frame, Some(sink), window, cx))
     }) else {
         return None;
     };
     // 记录显示器归属，调用方可通过 `view.display_id` 判断结果对应哪块屏幕。
-    let _ = handle.update(cx, |view, window, cx| {
-        view.display_id = display_id;
-        make_overlay_topmost(window, cx);
-    });
+    handle
+        .update(cx, |view, _, _| view.display_id = display_id)
+        .ok()?;
     Some(handle)
 }
 
-/// Windows：把刚创建的遮罩窗置顶（`HWND_TOPMOST`），其他平台暂不做额外处理。
-///
-/// gpui 的测试平台窗口没有原生句柄，`HasWindowHandle::window_handle` 在其上是
-/// `unimplemented!()`（会 panic）。用 `catch_unwind` 包住取句柄这一步：测试平台上
-/// panic 被捕获后安全跳过，真实平台上正常执行 `SetWindowPos`。这样生产构建与测试构建
-/// 都能编译，且不依赖只在 `test-support` 特性下存在的 `as_test()`。
-#[cfg(target_os = "windows")]
-fn make_overlay_topmost(window: &gpui::Window, _cx: &App) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    };
-
-    // 测试平台的 `window_handle()` 会 panic；捕获它并跳过置顶。
-    let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        HasWindowHandle::window_handle(window)
-    }));
-    let Ok(Ok(raw)) = raw else {
-        return;
-    };
-    let RawWindowHandle::Win32(handle) = raw.as_raw() else {
-        return;
-    };
-    // SAFETY：`handle.hwnd` 来自刚创建且仍存活的本进程窗口；仅调整 Z 序，不改变尺寸/位置/激活状态。
-    let ok = unsafe {
-        SetWindowPos(
-            handle.hwnd.get() as windows_sys::Win32::Foundation::HWND,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-    };
-    if ok == 0 {
-        eprintln!("截图遮罩置顶失败");
-    }
+#[cfg(test)]
+#[gpui::test]
+fn overlay_options_bind_the_display_before_window_creation(cx: &mut gpui::TestAppContext) {
+    cx.update(|app| {
+        let id = app.displays()[0].id();
+        let bounds = Bounds::new(
+            gpui::point(px(-2048.), px(-96.)),
+            size(px(2048.), px(1152.)),
+        );
+        let options = overlay_options(bounds, Some(id));
+        assert_eq!(options.display_id, Some(id));
+        assert_eq!(options.window_bounds.unwrap().get_bounds(), bounds);
+    });
 }
-
-#[cfg(not(target_os = "windows"))]
-fn make_overlay_topmost(_window: &gpui::Window, _cx: &App) {}

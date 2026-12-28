@@ -4,14 +4,14 @@
 //! - 同一时刻只允许一个截图会话；`begin_screenshot` 持会话锁期间完成整屏冻结，
 //!   `crop_screenshot` 取到裁剪像素后立即释放会话（失败不释放，可换选区重试）；
 //! - 每种 `OcrMode` 常驻一个 `PaddleEngine`（引擎自带模型权重与空闲卸载线程），绝不按请求重建；
-//! - 模型安装/删除由单把互斥锁全程串行化：两种模式共享 staging 目录，并发会互相删文件；
+//! - 每种模式独立暂存，安装/删除独占该模式，状态与推理只读；
 //! - 这里所有方法都是阻塞调用（抓屏、PNG 编码、推理、HTTPS 下载），只能经
 //!   `UiTask::spawn_blocking` 在独立线程上执行，绝不在核心 worker 或 GPUI 主线程运行；
 //! - 错误与事件绝不携带图片字节、识别正文或凭据。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
@@ -64,8 +64,9 @@ pub struct OcrShared {
     /// 最近一次登记的截图会话 id。在会话锁内写入，所以活动会话（若有）的 id 必然等于它；
     /// 供不知道 id 的 `cancel_active_screenshot` 使用。
     last_session_id: AtomicU64,
-    /// 模型安装/删除串行化锁：整个操作期间（含网络下载）持续持有。
-    model_ops: Mutex<()>,
+    /// 同模式的状态校验与识别不能读到安装或删除中间态。
+    fast_models: RwLock<()>,
+    best_models: RwLock<()>,
     /// 每个 OCR 模式一个常驻引擎；仅 Windows 有 Paddle 推理实现。
     /// 键用 `mode.as_db_str()`：`OcrMode` 未实现 `Hash`，且不为此改动 `ipaste-core`。
     #[cfg(target_os = "windows")]
@@ -81,7 +82,8 @@ impl OcrShared {
                 DEFAULT_MAX_SESSION_FRAME_BYTES,
             )),
             last_session_id: AtomicU64::new(0),
-            model_ops: Mutex::new(()),
+            fast_models: RwLock::new(()),
+            best_models: RwLock::new(()),
             #[cfg(target_os = "windows")]
             engines: Mutex::new(HashMap::new()),
         }
@@ -138,41 +140,73 @@ impl OcrShared {
 
     /// 查询单个模式的模型安装状态（逐文件比对大小与 SHA-256，属阻塞文件 I/O）。
     pub fn model_status(&self, mode: OcrMode) -> OcrModelStatus {
+        let _read = self
+            .model_ops(mode)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         paddle_model_status(&self.ocr_root, mode)
     }
 
+    pub(crate) fn local_models_ready(&self, mode: OcrMode) -> Result<bool, AppError> {
+        let _read = self
+            .model_ops(mode)
+            .try_read()
+            .map_err(|_| AppError::internal("当前模式的模型正在更新，请稍后重试"))?;
+        Ok(paddle_model_status(&self.ocr_root, mode).installed)
+    }
+
+    fn begin_model_update(
+        &self,
+        mode: OcrMode,
+    ) -> Result<std::sync::RwLockWriteGuard<'_, ()>, AppError> {
+        self.model_ops(mode).try_write().map_err(|err| match err {
+            std::sync::TryLockError::WouldBlock => {
+                AppError::internal("该模式正在识别或更新模型，请稍后重试")
+            }
+            std::sync::TryLockError::Poisoned(_) => AppError::internal("模型管理锁中毒"),
+        })
+    }
+
     /// 下载并安装单个模式的模型：清单源为运行时 R2 地址（可选）加 GitHub 兜底。
-    /// 安装前丢弃该模式的引擎缓存，避免识别在重装/升级后继续使用旧权重。
     pub fn install_models(
         &self,
         mode: OcrMode,
         on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     ) -> Result<InstalledModel, AppError> {
-        // 全程持有：两种模式的安装共享 staging 目录，并发会互相删除对方的临时文件
-        let _serialized = self.lock_model_ops()?;
-        // 与 `remove_models` 一致：先丢弃该模式的引擎缓存，旧权重不得继续驻留
-        #[cfg(target_os = "windows")]
-        {
-            let mut engines = self.lock_engines();
-            engines.remove(mode.as_db_str());
+        self.install_models_cancellable(mode, on_progress, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn install_models_cancellable(
+        &self,
+        mode: OcrMode,
+        on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<InstalledModel, AppError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(AppError::internal("已取消模型下载"));
         }
+        let _write = self.begin_model_update(mode)?;
         let http = HttpFetcher::new(MODEL_CONNECT_TIMEOUT, MODEL_REQUEST_TIMEOUT, on_progress)
-            .map_err(|error| AppError::internal(format!("创建模型下载器失败：{error}")))?;
+            .map_err(|error| AppError::internal(format!("创建模型下载器失败：{error}")))?
+            .with_cancel(cancel);
         let sources = manifest_sources(&env_ipaste_ocr_r2_base_urls(), mode);
-        install_paddle_models(
+        let installed = install_paddle_models(
             &self.ocr_root,
             mode,
             &sources,
             &|url| http.fetch_manifest(url, mode),
             &http,
         )
-        .map_err(|error| AppError::internal(format!("安装 OCR 模型失败：{error}")))
+        .map_err(|error| AppError::internal(format!("安装 OCR 模型失败：{error}")))?;
+        #[cfg(target_os = "windows")]
+        self.lock_engines().remove(mode.as_db_str());
+        Ok(installed)
     }
 
     /// 删除单个模式的模型目录（含清单缓存）；目录不存在视为已删除。
     /// 先丢弃该模式的引擎缓存，再删目录，避免引擎持有已删除文件的模型权重。
     pub fn remove_models(&self, mode: OcrMode) -> Result<(), AppError> {
-        let _serialized = self.lock_model_ops()?;
+        let _write = self.begin_model_update(mode)?;
         #[cfg(target_os = "windows")]
         {
             let mut engines = self.lock_engines();
@@ -193,6 +227,9 @@ impl OcrShared {
         language: OcrLanguage,
         cancel: Arc<AtomicBool>,
     ) -> OcrResult {
+        if cancel.load(Ordering::Acquire) {
+            return cancelled_result(generation, engine);
+        }
         let request = OcrRequest {
             generation,
             source: OcrSource::OwnedImageBytes {
@@ -208,6 +245,9 @@ impl OcrShared {
             OcrEngineId::Manga => Err(OcrError::UnsupportedEngine("manga".to_string())),
             OcrEngineId::Openai => Err(OcrError::UnsupportedEngine("openai".to_string())),
         };
+        if cancel.load(Ordering::Acquire) {
+            return cancelled_result(generation, engine);
+        }
         outcome.unwrap_or_else(|error| OcrResult {
             generation,
             text: String::new(),
@@ -225,6 +265,9 @@ impl OcrShared {
         mode: OcrMode,
         cancel: &AtomicBool,
     ) -> Result<OcrResult, OcrError> {
+        let _read = self.model_ops(mode).try_read().map_err(|_| {
+            OcrError::EngineFailed("当前模式的模型正在更新，请稍后重试".to_string())
+        })?;
         let engine = self.paddle_engine(mode);
         let mut result = engine.recognize(request, cancel)?;
         result.generation = request.generation;
@@ -258,10 +301,11 @@ impl OcrShared {
             .map_err(|_| CaptureError::CaptureFailed("截图会话锁中毒".to_string()))
     }
 
-    fn lock_model_ops(&self) -> Result<MutexGuard<'_, ()>, AppError> {
-        self.model_ops
-            .lock()
-            .map_err(|_| AppError::internal("模型管理锁中毒"))
+    fn model_ops(&self, mode: OcrMode) -> &RwLock<()> {
+        match mode {
+            OcrMode::Fast => &self.fast_models,
+            OcrMode::Best => &self.best_models,
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -403,16 +447,20 @@ pub(crate) fn recognize_with_cloud(
     )
     .and_then(|image| {
         OpenAiOcrClient::new(CLOUD_CONNECT_TIMEOUT, CLOUD_REQUEST_TIMEOUT).and_then(|client| {
-            client.recognize(
+            client.recognize_cancellable(
                 generation,
                 &config.openai_profiles,
                 &config.active_openai_profile_id,
                 &image,
                 language,
                 &config.custom_prompts,
+                cancel,
             )
         })
     });
+    if cancel.load(Ordering::Acquire) {
+        return failed(OcrError::Cancelled);
+    }
     match outcome {
         Ok(mut result) => {
             result.generation = generation;
@@ -420,6 +468,17 @@ pub(crate) fn recognize_with_cloud(
             result
         }
         Err(error) => failed(error),
+    }
+}
+
+pub(crate) fn cancelled_result(generation: u64, engine_id: OcrEngineId) -> OcrResult {
+    OcrResult {
+        generation,
+        text: String::new(),
+        detected_languages: Vec::new(),
+        engine_id,
+        words: Vec::new(),
+        error: Some(OcrError::Cancelled),
     }
 }
 
@@ -510,6 +569,42 @@ mod tests {
         // 令牌未带 ": " 分隔：不得误判
         let err = AppError::screenshot_capture("no_displays");
         assert_eq!(capture_error_reason_of(&err), None);
+    }
+
+    #[test]
+    fn model_operations_are_per_mode_and_pre_cancelled_installs_do_no_io() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("ocr");
+        let shared = OcrShared::new(
+            root.clone(),
+            Arc::new(CountingPort {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+        );
+        let _fast = shared.model_ops(OcrMode::Fast).write().unwrap();
+        assert!(shared.model_ops(OcrMode::Fast).try_read().is_err());
+        assert!(shared.model_ops(OcrMode::Best).try_read().is_ok());
+        assert!(shared.local_models_ready(OcrMode::Fast).is_err());
+        assert!(!shared.local_models_ready(OcrMode::Best).unwrap());
+        assert!(shared.remove_models(OcrMode::Fast).is_err());
+        let busy = shared.install_models(OcrMode::Fast, Arc::new(|_, _| panic!("busy")));
+        assert!(busy.unwrap_err().to_string().contains("稍后重试"));
+        let cancelled = shared.recognize(
+            11,
+            vec![],
+            OcrMode::Fast,
+            OcrEngineId::Local,
+            OcrLanguage::Auto,
+            Arc::new(AtomicBool::new(true)),
+        );
+        assert_eq!(cancelled.error, Some(OcrError::Cancelled));
+        let result = shared.install_models_cancellable(
+            OcrMode::Fast,
+            Arc::new(|_, _| panic!("unexpected download")),
+            Arc::new(AtomicBool::new(true)),
+        );
+        assert!(result.unwrap_err().to_string().contains("取消"));
+        assert!(!root.exists());
     }
 
     #[test]

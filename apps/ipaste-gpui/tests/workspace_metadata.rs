@@ -1,10 +1,9 @@
-//! Foundation Task 4：校验根工作区包含旧 Tauri 入口、原生 GPUI 入口与独立 mOCR sidecar，
-//! 且 `ipaste-gpui` 锁定 `gpui = 0.2.2`、正常依赖不含 Tauri/Wry/WebView/ORT/blade-graphics。
+//! 工作区只保留原生桌面入口。推理程序独立构建，桌面依赖树不链接 ONNX Runtime。
 
 use std::process::Command;
 
 #[test]
-fn workspace_has_legacy_native_and_separate_ocr_bins() {
+fn workspace_has_native_desktop_and_separate_ocr_bins() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .parent()
@@ -34,35 +33,50 @@ fn workspace_has_legacy_native_and_separate_ocr_bins() {
 
     let packages = meta["packages"].as_array().expect("缺少 packages");
 
-    let ipaste_pkg = packages
+    for package in packages {
+        let name = package["name"].as_str().expect("缺少包名");
+        assert!(
+            !matches!(
+                name,
+                "ipaste" | "tauri" | "tauri-build" | "wry" | "webview2-com" | "ts-rs"
+            ),
+            "工作区不应重新引入已退役的包 {name}"
+        );
+    }
+    for icon in [
+        "icon.ico",
+        "icon.icns",
+        "tray-icon.png",
+        "tray-icon-windows.png",
+    ] {
+        assert!(
+            workspace_root.join("assets/icons").join(icon).is_file(),
+            "缺少图标 {icon}"
+        );
+    }
+
+    let sidecar = packages
         .iter()
-        .find(|p| p["name"] == "ipaste")
-        .expect("找不到包 ipaste");
-    assert!(
-        members
-            .iter()
-            .any(|m| Some(*m) == ipaste_pkg["id"].as_str()),
-        "根工作区应包含旧包 ipaste：{members:?}"
-    );
-    let ipaste_bins: Vec<&str> = ipaste_pkg["targets"]
+        .find(|p| p["name"] == "mocr-engine")
+        .expect("找不到独立推理包 mocr-engine");
+    assert!(members.iter().any(|m| Some(*m) == sidecar["id"].as_str()));
+    let engine_bin = sidecar["targets"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|t| {
-            t["kind"]
-                .as_array()
-                .is_some_and(|kinds| kinds.iter().any(|k| k == "bin"))
-        })
-        .filter_map(|t| t["name"].as_str())
-        .collect();
-    assert!(
-        ipaste_bins.contains(&"ipaste"),
-        "ipaste 主程序二进制缺失：{ipaste_bins:?}"
-    );
-    assert!(
-        ipaste_bins.contains(&"mocr_engine"),
-        "mocr_engine 独立 sidecar 二进制缺失：{ipaste_bins:?}"
-    );
+        .find(|t| t["name"] == "mocr_engine" && t["kind"] == serde_json::json!(["bin"]))
+        .expect("缺少 mocr_engine 二进制");
+    assert_eq!(engine_bin["required-features"], serde_json::json!(["onnx"]));
+    assert!(sidecar["features"]["onnx"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "dep:ort"));
+    assert!(sidecar["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["name"] == "ort" && d["optional"] == true));
 
     let gpui_pkg = packages
         .iter()
@@ -72,6 +86,13 @@ fn workspace_has_legacy_native_and_separate_ocr_bins() {
         members.iter().any(|m| Some(*m) == gpui_pkg["id"].as_str()),
         "根工作区应包含新包 ipaste-gpui：{members:?}"
     );
+    assert!(gpui_pkg["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|target| {
+            target["name"] == "ipaste-gpui" && target["kind"] == serde_json::json!(["bin"])
+        }));
     let gpui_dep = gpui_pkg["dependencies"]
         .as_array()
         .unwrap()

@@ -124,7 +124,7 @@ pub(super) async fn handle_frame(
         (
             LanMessage::ClipPush {
                 clip_type,
-                empty,
+                empty: false,
                 category_name,
                 category_color,
                 display_name,
@@ -133,55 +133,53 @@ pub(super) async fn handle_frame(
             },
             payload,
         ) => {
-            if !empty {
-                if let Err(reason) =
-                    validate_category_meta(category_name.as_deref(), category_color.as_deref())
-                {
-                    emit_clip_receive_failed(ctx, reason);
-                    return true; // 拒收该帧，会话继续
-                }
-                if let Some(data) = payload {
-                    match batch.as_mut() {
-                        // 批量中：静默逐条落库（顺序预排），结束时统一 emit。
-                        // 批量（分组发送）恒手动路径：auto=false、无 origin。
-                        // Even a misbehaving peer cannot fold auto pushes into a category.
-                        Some(b) if !auto => {
-                            let order = Some(b.base_order + b.next_index);
-                            b.next_index += 1;
-                            let ok = apply_received_blocking(
-                                ctx,
-                                clip_type.clone(),
-                                data,
-                                Some(b.category_name.clone()),
-                                b.category_color.clone(),
-                                display_name,
-                                order,
-                                true,
-                                false,
-                                None,
-                            )
-                            .await;
-                            if ok {
-                                b.received += 1
-                            } else {
-                                b.failed += 1
-                            }
+            if let Err(reason) =
+                validate_category_meta(category_name.as_deref(), category_color.as_deref())
+            {
+                emit_clip_receive_failed(ctx, reason);
+                return true; // 拒收该帧，会话继续
+            }
+            if let Some(data) = payload {
+                match batch.as_mut() {
+                    // 批量中：静默逐条落库（顺序预排），结束时统一 emit。
+                    // 批量（分组发送）恒手动路径：auto=false、无 origin。
+                    // Even a misbehaving peer cannot fold auto pushes into a category.
+                    Some(b) if !auto => {
+                        let order = Some(b.base_order + b.next_index);
+                        b.next_index += 1;
+                        let ok = apply_received_blocking(
+                            ctx,
+                            clip_type.clone(),
+                            data,
+                            Some(b.category_name.clone()),
+                            b.category_color.clone(),
+                            display_name,
+                            order,
+                            true,
+                            false,
+                            None,
+                        )
+                        .await;
+                        if ok {
+                            b.received += 1
+                        } else {
+                            b.failed += 1
                         }
-                        _ => {
-                            apply_received_blocking(
-                                ctx,
-                                clip_type,
-                                data,
-                                category_name,
-                                category_color,
-                                display_name,
-                                None,
-                                false,
-                                auto,
-                                origin_node_id,
-                            )
-                            .await;
-                        }
+                    }
+                    _ => {
+                        apply_received_blocking(
+                            ctx,
+                            clip_type,
+                            data,
+                            category_name,
+                            category_color,
+                            display_name,
+                            None,
+                            false,
+                            auto,
+                            origin_node_id,
+                        )
+                        .await;
                     }
                 }
             }
@@ -214,36 +212,34 @@ pub(super) async fn handle_frame(
         (
             LanMessage::ClipResponse {
                 clip_type,
-                empty,
+                empty: false,
                 category_name,
                 category_color,
                 display_name,
             },
             payload,
         ) => {
-            if !empty {
-                if let Err(reason) =
-                    validate_category_meta(category_name.as_deref(), category_color.as_deref())
-                {
-                    emit_clip_receive_failed(ctx, reason);
-                    return true; // 拒收该帧，会话继续
-                }
-                if let Some(data) = payload {
-                    // ClipResponse（对端应答「请求剪贴板」）恒手动路径：auto=false、无 origin。
-                    apply_received_blocking(
-                        ctx,
-                        clip_type,
-                        data,
-                        category_name,
-                        category_color,
-                        display_name,
-                        None,
-                        false,
-                        false,
-                        None,
-                    )
-                    .await;
-                }
+            if let Err(reason) =
+                validate_category_meta(category_name.as_deref(), category_color.as_deref())
+            {
+                emit_clip_receive_failed(ctx, reason);
+                return true; // 拒收该帧，会话继续
+            }
+            if let Some(data) = payload {
+                // ClipResponse（对端应答「请求剪贴板」）恒手动路径：auto=false、无 origin。
+                apply_received_blocking(
+                    ctx,
+                    clip_type,
+                    data,
+                    category_name,
+                    category_color,
+                    display_name,
+                    None,
+                    false,
+                    false,
+                    None,
+                )
+                .await;
             }
         }
         (LanMessage::Ping, _) => {

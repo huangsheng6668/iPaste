@@ -9,10 +9,31 @@ use crate::services::AppCommands;
 use crate::sync::SyncShared;
 use crate::text_input::TextInputWindow;
 use crate::views::lan_sync::view::{
-    clear_focus_pool, focus_handles_used, render_lan_sync, set_focus_pool, JoinInputs, LanAction,
-    LanView,
+    clear_focus_pool, focus_handles_used, render_lan_sync, set_focus_pool, JoinConfirmation,
+    JoinInputs, LanAction, LanView,
 };
 use gpui::{div, prelude::*, Context, Entity, IntoElement, Render, Window};
+
+impl JoinConfirmation {
+    fn matches(&self, rendered: &str, selected: Option<&str>, pin: &str) -> bool {
+        self.endpoint_id == rendered && selected == Some(rendered) && self.pin == pin
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pairing_confirmation_is_bound_to_the_selected_device_and_unchanged_pin() {
+    let confirmation = JoinConfirmation {
+        endpoint_id: "device-a".into(),
+        pin: "012345".into(),
+        fingerprint: "demo".into(),
+    };
+    assert!(confirmation.matches("device-a", Some("device-a"), "012345"));
+    assert!(!confirmation.matches("device-a", Some("device-b"), "012345"));
+    assert!(!confirmation.matches("device-b", Some("device-a"), "012345"));
+    assert!(!confirmation.matches("device-a", Some("device-a"), "012346"));
+    assert!(!confirmation.matches("device-a", None, "012345"));
+}
 
 pub struct LanSyncWindow {
     commands: Option<AppCommands>,
@@ -22,6 +43,7 @@ pub struct LanSyncWindow {
     view: LanView,
     /// 一次刷新是否正在进行，避免定时器叠加发起重复读取。
     refreshing: bool,
+    action_pending: bool,
     /// 第一次点「撤销」记下的设备。
     armed_revoke: Option<String>,
     /// 可点击元素的键盘焦点句柄。句柄必须跨帧保持不变，所以缓存复用。
@@ -74,6 +96,7 @@ impl LanSyncWindow {
                 confirm_join: None,
             },
             refreshing: false,
+            action_pending: false,
             armed_revoke: None,
             focus_handles: Vec::new(),
         }
@@ -99,6 +122,9 @@ impl LanSyncWindow {
                 if let Ok(state) = outcome {
                     win.view.zh = state.zh;
                     win.view.state = state;
+                    if let Some(sync) = &win.sync {
+                        win.view.state.joining = sync.joining();
+                    }
                 }
                 _cx.notify();
             })
@@ -108,6 +134,10 @@ impl LanSyncWindow {
     }
 
     fn handle_action(&mut self, action: LanAction, window: &mut Window, cx: &mut Context<Self>) {
+        let joining = matches!(action, LanAction::JoinTicket | LanAction::JoinNearby { .. });
+        if self.action_pending || (joining && self.view.state.joining) {
+            return;
+        }
         let sync = self
             .sync
             .clone()
@@ -159,11 +189,15 @@ impl LanSyncWindow {
                     valid,
                     peer.and_then(|p| {
                         ipaste_sync::lan::fingerprint_of_endpoint(&p.endpoint_id)
-                            .map(|f| (p.device_name, f))
+                            .map(|f| (p.endpoint_id, f))
                     }),
                 ) {
-                    (true, Some((name, fingerprint))) => {
-                        self.view.confirm_join = Some((pin, name, fingerprint));
+                    (true, Some((endpoint_id, fingerprint))) => {
+                        self.view.confirm_join = Some(JoinConfirmation {
+                            endpoint_id,
+                            pin,
+                            fingerprint,
+                        });
                         None
                     }
                     (false, _) => {
@@ -192,13 +226,21 @@ impl LanSyncWindow {
                 self.view.confirm_join = None;
                 None
             }
-            LanAction::JoinNearby { .. } => {
-                let peer = self.view.selected_nearby.clone();
-                match (self.view.confirm_join.take(), peer) {
-                    (Some((pin, _, _)), Some(endpoint_id)) => {
-                        sync.map(|s| s.join_nearby(endpoint_id, pin))
-                    }
-                    _ => None,
+            LanAction::JoinNearby { endpoint_id } => {
+                let confirmed = self.view.confirm_join.take().filter(|c| {
+                    c.matches(&endpoint_id, self.view.selected_nearby.as_deref(), &pin())
+                });
+                if let Some(confirmed) = confirmed {
+                    sync.map(|s| s.join_nearby(confirmed.endpoint_id, confirmed.pin))
+                } else {
+                    self.view.input_error = Some(
+                        t(
+                            "设备或 PIN 已变化，请重新确认",
+                            "Device or PIN changed. Confirm again.",
+                        )
+                        .into(),
+                    );
+                    None
                 }
             }
             LanAction::JoinTicket => {
@@ -231,11 +273,21 @@ impl LanSyncWindow {
             }
             LanAction::ToggleAutoPush => {
                 if let Some(commands) = self.commands.clone() {
-                    if let Ok(settings) =
-                        commands.set_auto_push(!self.view.state.auto_push_on).recv()
-                    {
-                        self.view.state.auto_push_on = settings.master;
-                    }
+                    let task = commands.set_auto_push(!self.view.state.auto_push_on);
+                    self.action_pending = true;
+                    cx.spawn(async move |this, cx| {
+                        let result = task.await;
+                        let _ = this.update(cx, |win, cx| {
+                            win.action_pending = false;
+                            match result {
+                                Ok(settings) => win.view.state.auto_push_on = settings.master,
+                                Err(error) => win.view.input_error = Some(error.to_string()),
+                            }
+                            win.refresh(cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                 }
                 None
             }
@@ -254,7 +306,34 @@ impl LanSyncWindow {
             LanAction::Delete(node_id) => sync.map(|s| s.delete_device(node_id)),
         };
         if let Some(task) = result {
-            drop(task.recv());
+            // Approval can take two minutes. Only block another join while waiting.
+            if joining {
+                self.view.state.joining = true;
+            } else {
+                self.action_pending = true;
+            }
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |win, cx| {
+                    if joining {
+                        win.view.state.joining = win.sync.as_ref().is_some_and(|s| s.joining());
+                        if result.is_ok() {
+                            win.ticket_input
+                                .update(cx, |input, cx| input.set_text("", cx));
+                            win.pin_input.update(cx, |input, cx| input.set_text("", cx));
+                            win.view.selected_nearby = None;
+                        }
+                    } else {
+                        win.action_pending = false;
+                    }
+                    if let Err(error) = result {
+                        win.view.input_error = Some(error.to_string());
+                    }
+                    win.refresh(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
         }
         let _ = window;
         cx.notify();

@@ -7,11 +7,6 @@ license = "Apache-2.0"
 edition = "2021"
 publish = false
 
-[features]
-default = []
-# 仅旧 Tauri 过渡壳启用，用于 `npm run gen:types` 导出 TS 绑定；原生 GPUI 不启用。
-ts-rs = ["dep:ts-rs"]
-
 [dependencies]
 base64 = "0.22.1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -21,7 +16,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-ts-rs = { version = "12", optional = true }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

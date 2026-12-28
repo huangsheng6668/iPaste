@@ -1,7 +1,5 @@
-// mocr_engine sidecar 构建编排：Windows 与 macOS 上 cargo build + 拷贝到 externalBin
-// 布局。Apple Silicon 产物优先在 ARM64 runner 原生构建；当 GitHub 的 ARM runner
-// 池不可用时，可通过 MOCR_BUILD_TARGET=aarch64-apple-darwin 在 Intel runner 上
-// 交叉编译（macOS 同 SDK 跨编为官方支持路径）。Intel Mac 本机构建跳过（占位/回退）。
+// 按发布工作流的目标构建独立推理程序，产物保留在 Cargo 的 release 目录。
+// 可用 MOCR_BUILD_TARGET=aarch64-apple-darwin 为 Apple Silicon 交叉编译。
 import { spawnSync } from "node:child_process";
 import process from "node:process";
 
@@ -21,16 +19,13 @@ const cargoArgs = [
   "--locked",
   "--release",
   "-p",
-  "ipaste",
+  "mocr-engine",
+  "--features",
+  "onnx",
   "--bin",
   "mocr_engine",
 ];
 if (buildTarget) cargoArgs.push("--target", buildTarget);
 
-const result = spawnSync("cargo", cargoArgs, { stdio: "inherit", shell: true });
-if (result.status !== 0) {
-  process.exit(result.status ?? 1);
-}
-
-const copy = spawnSync("node", ["scripts/copy-mocr-sidecar.mjs"], { stdio: "inherit" });
-process.exit(copy.status ?? 1);
+const result = spawnSync("cargo", cargoArgs, { stdio: "inherit" });
+process.exit(result.status ?? 1);

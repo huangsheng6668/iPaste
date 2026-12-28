@@ -1,6 +1,6 @@
 //! 真实跨平台粘贴驱动（记住先前前台窗口/应用 → 写剪贴板 → 恢复焦点 → 投递 Ctrl+V / Cmd+V）。
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -11,165 +11,250 @@ use enigo::{
 use ipaste_core::error::AppError;
 use ipaste_core::model::{PasteRequest, PasteResult};
 
-use crate::ports::{ClipboardPort, PastePort};
+use crate::ports::{ClipboardPort, PastePort, PasteWrite};
 
-#[derive(Debug, Default, Clone)]
-enum SavedTarget {
-    #[default]
-    None,
-    #[cfg(target_os = "windows")]
-    WinHwnd(isize),
-    #[cfg(target_os = "macos")]
-    MacBundleId(String),
+pub(crate) fn cancelled_paste() -> PasteResult {
+    PasteResult {
+        copied_to_clipboard: false,
+        pasted_to_target: false,
+        fallback_reason: Some("面板或剪贴板已变化，取消了排队中的粘贴".into()),
+    }
 }
 
-/// 真实操作系统粘贴端口：回写剪贴板后恢复前一个聚焦窗口并投递粘贴快捷键；
-/// 若平台输入模拟权限不足（如 macOS 辅助功能未授权），安全回落为「已复制到剪贴板」。
+/// Captured before GPUI takes focus. Never shared between panel openings.
+pub struct PasteTarget {
+    #[cfg(any(windows, target_os = "macos"))]
+    pid: u32,
+    #[cfg(windows)]
+    hwnd: isize,
+    #[cfg(target_os = "macos")]
+    window: mac::Window,
+}
+
 pub struct NativePastePort {
     clipboard: Arc<dyn ClipboardPort>,
-    saved_target: Mutex<SavedTarget>,
 }
 
 impl NativePastePort {
     pub fn new(clipboard: Arc<dyn ClipboardPort>) -> Self {
-        Self {
-            clipboard,
-            saved_target: Mutex::new(SavedTarget::None),
-        }
+        Self { clipboard }
     }
 }
 
 impl PastePort for NativePastePort {
-    fn capture_frontmost_target(&self) {
-        if let Some(target) = query_frontmost_external_target() {
-            if let Ok(mut guard) = self.saved_target.lock() {
-                *guard = target;
-            }
-        }
+    fn capture_frontmost_target(&self) -> Option<PasteTarget> {
+        platform::capture()
     }
 
-    fn apply_clip(&self, request: &PasteRequest) -> Result<PasteResult, AppError> {
-        // 1. 先写入系统剪贴板并记录自写抑制标记
-        if request.clip_type == "image" {
-            self.clipboard.write_image_file(&request.text)?;
-        } else {
-            self.clipboard.write_text(&request.text)?;
-        }
+    fn apply_clip(
+        &self,
+        request: &PasteRequest,
+        target: Option<&PasteTarget>,
+    ) -> Result<PasteResult, AppError> {
+        self.apply_clip_if_current(request, target, &|| true, &|| true)
+    }
 
-        // 2. 恢复先前聚焦的目标应用/窗口并等待焦点落稳
-        let target = self
-            .saved_target
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        restore_target_focus(&target);
-
-        // 3. 投递一次粘贴快捷键（失败时优雅降级，确保剪贴板内容已经可用）
-        match send_paste_shortcut() {
-            Ok(()) => Ok(PasteResult {
-                copied_to_clipboard: true,
-                pasted_to_target: true,
-                fallback_reason: None,
-            }),
-            Err(reason) => Ok(PasteResult {
-                copied_to_clipboard: true,
-                pasted_to_target: false,
-                fallback_reason: Some(reason),
-            }),
+    fn apply_clip_if_current(
+        &self,
+        request: &PasteRequest,
+        target: Option<&PasteTarget>,
+        can_write: &dyn Fn() -> bool,
+        current: &dyn Fn() -> bool,
+    ) -> Result<PasteResult, AppError> {
+        let ready = || current() && can_write();
+        if !ready() {
+            return Ok(cancelled_paste());
         }
+        let PasteWrite::Written(written) = self.clipboard.write_for_paste(request, &ready)? else {
+            return Ok(cancelled_paste());
+        };
+        let result = target
+            .ok_or_else(|| "无法确认原窗口，已仅复制到剪贴板".to_string())
+            .and_then(|target| {
+                let focus = || platform::focus(target);
+                let unchanged = || {
+                    written.is_some() && written == self.clipboard.current_change_id() && current()
+                };
+                deliver(
+                    focus,
+                    unchanged,
+                    || paste_keys_held(false),
+                    || platform::restore(target),
+                    || send_paste_shortcut(|| focus() == Focus::Target && unchanged()),
+                )
+            });
+        Ok(PasteResult {
+            copied_to_clipboard: true,
+            pasted_to_target: result.is_ok(),
+            fallback_reason: result.err(),
+        })
     }
 }
 
-#[cfg(target_os = "windows")]
-fn query_frontmost_external_target() -> Option<SavedTarget> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus {
+    Ours,
+    Target,
+    Other,
+    Transition,
+}
+
+fn deliver(
+    focus: impl Fn() -> Focus,
+    still_current: impl Fn() -> bool,
+    modifiers_held: impl Fn() -> bool,
+    restore: impl FnOnce(),
+    send: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // Never steal focus from a third application, even during a slow clipboard write.
+    let mut activate = Some(restore);
+    for _ in 0..25 {
+        let current = focus();
+        if !still_current() {
+            return Err("面板或剪贴板已变化，未自动粘贴".into());
+        }
+        match current {
+            Focus::Other => break,
+            // The hotkey used to open the panel may still be down. Do not combine
+            // it with Paste or synthesize a release for the user's own Ctrl.
+            _ if modifiers_held() => {}
+            _ if !still_current() => return Err("面板或剪贴板已变化，未自动粘贴".into()),
+            Focus::Ours => {
+                if let Some(restore) = activate.take() {
+                    restore()
+                }
+            }
+            Focus::Target => return send(),
+            Focus::Transition => {}
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Err("未能确认原窗口，已仅复制到剪贴板".into())
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::{Focus, PasteTarget};
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        },
     };
 
-    unsafe {
-        let hwnd = GetForegroundWindow();
+    fn owner(hwnd: HWND) -> u32 {
+        let mut pid = 0;
+        if !hwnd.is_null() {
+            unsafe {
+                GetWindowThreadProcessId(hwnd, &mut pid);
+            }
+        }
+        pid
+    }
+
+    pub fn capture() -> Option<PasteTarget> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        let pid = owner(hwnd);
+        (pid != 0 && pid != std::process::id()).then_some(PasteTarget {
+            pid,
+            hwnd: hwnd as isize,
+        })
+    }
+
+    pub fn focus(target: &PasteTarget) -> Focus {
+        let hwnd = unsafe { GetForegroundWindow() };
+        let pid = owner(hwnd);
         if hwnd.is_null() {
-            return None;
+            Focus::Transition
+        } else if pid == std::process::id() {
+            Focus::Ours
+        } else if pid == target.pid && hwnd as isize == target.hwnd {
+            Focus::Target
+        } else {
+            Focus::Other
         }
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 || pid == std::process::id() {
-            return None;
+    }
+
+    pub fn restore(target: &PasteTarget) {
+        let hwnd = target.hwnd as HWND;
+        if owner(hwnd) == target.pid && focus(target) == Focus::Ours {
+            unsafe {
+                SetForegroundWindow(hwnd);
+            }
         }
-        Some(SavedTarget::WinHwnd(hwnd as isize))
     }
 }
 
 #[cfg(target_os = "macos")]
-fn query_frontmost_external_target() -> Option<SavedTarget> {
-    use objc2_app_kit::NSWorkspace;
+mod mac;
+#[cfg(target_os = "macos")]
+use mac as platform;
 
-    let frontmost = NSWorkspace::sharedWorkspace().frontmostApplication()?;
-    if frontmost.processIdentifier() as u32 == std::process::id() {
-        return None;
+#[cfg(not(any(windows, target_os = "macos")))]
+mod platform {
+    use super::{Focus, PasteTarget};
+    pub fn capture() -> Option<PasteTarget> {
+        None
     }
-    let bundle_id = frontmost.bundleIdentifier()?.to_string();
-    if bundle_id.is_empty() || bundle_id == crate::paths::PRODUCTION_BUNDLE_ID {
-        return None;
+    pub fn focus(_: &PasteTarget) -> Focus {
+        Focus::Other
     }
-    Some(SavedTarget::MacBundleId(bundle_id))
+    pub fn restore(_: &PasteTarget) {}
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn query_frontmost_external_target() -> Option<SavedTarget> {
-    None
+#[cfg(windows)]
+fn paste_keys_held(own_ctrl: bool) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
+    };
+    // Only inspect the paste chord and modifiers during this request.
+    // An extra Shift after Ctrl would trigger the default global panel key.
+    [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_V]
+        .into_iter()
+        .filter(|vk| !own_ctrl || *vk != VK_CONTROL)
+        .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
 }
 
-fn restore_target_focus(target: &SavedTarget) {
-    match target {
-        SavedTarget::None => {
-            thread::sleep(Duration::from_millis(120));
-        }
-        #[cfg(target_os = "windows")]
-        SavedTarget::WinHwnd(raw_hwnd) => {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
-            let hwnd = *raw_hwnd as windows_sys::Win32::Foundation::HWND;
-            unsafe {
-                if !hwnd.is_null() && IsWindow(hwnd) != 0 {
-                    SetForegroundWindow(hwnd);
-                }
-            }
-            thread::sleep(Duration::from_millis(120));
-        }
-        #[cfg(target_os = "macos")]
-        SavedTarget::MacBundleId(bundle_id) => {
-            let _ = std::process::Command::new("open")
-                .args(["-b", bundle_id.as_str()])
-                .status();
-            thread::sleep(Duration::from_millis(160));
-        }
-    }
+#[cfg(not(windows))]
+fn paste_keys_held(_: bool) -> bool {
+    false
 }
 
-fn send_paste_shortcut() -> Result<(), String> {
+fn send_paste_shortcut(still_ready: impl Fn() -> bool) -> Result<(), String> {
     let mut enigo = Enigo::new(&Settings::default()).map_err(permission_error)?;
+    paste_chord(
+        |pressed| still_ready() && !paste_keys_held(pressed),
+        |key, direction| enigo.key(key, direction).map_err(permission_error),
+    )
+}
+
+fn paste_chord(
+    still_ready: impl Fn(bool) -> bool,
+    mut key: impl FnMut(Key, enigo::Direction) -> Result<(), String>,
+) -> Result<(), String> {
+    if !still_ready(false) {
+        return Err("焦点、剪贴板或按键状态已变化，未自动粘贴".into());
+    }
 
     #[cfg(target_os = "macos")]
-    {
-        enigo.key(Key::Meta, Press).map_err(permission_error)?;
-        let paste_res = enigo.key(Key::Other(9), Click).map_err(permission_error);
-        let release_res = enigo.key(Key::Meta, Release).map_err(permission_error);
-        paste_res?;
-        release_res?;
-    }
+    let (modifier, paste) = (Key::Meta, Key::Other(9));
+    // Use VK_V rather than mapping the character through the current keyboard layout.
+    #[cfg(windows)]
+    let (modifier, paste) = (Key::Control, Key::V);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let (modifier, paste) = (Key::Control, Key::Unicode('v'));
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        enigo.key(Key::Control, Press).map_err(permission_error)?;
-        let paste_res = enigo
-            .key(Key::Unicode('v'), Click)
-            .map_err(permission_error);
-        let release_res = enigo.key(Key::Control, Release).map_err(permission_error);
-        paste_res?;
-        release_res?;
-    }
-
-    Ok(())
+    key(modifier, Press)?;
+    // A different window or clipboard revision can become active after Press.
+    // Release our modifier even on cancellation or a failed click.
+    let paste_res = if still_ready(true) {
+        key(paste, Click)
+    } else {
+        Err("焦点、剪贴板或按键状态已变化，未自动粘贴".into())
+    };
+    let release_res = key(modifier, Release);
+    paste_res?;
+    release_res
 }
 
 fn permission_error(error: impl ToString) -> String {
@@ -178,5 +263,167 @@ fn permission_error(error: impl ToString) -> String {
         "已复制到剪贴板；自动粘贴需要系统辅助功能权限。".to_string()
     } else {
         message
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn target_change_during_modifier_press_releases_without_pasting() {
+        let ready = Cell::new(true);
+        let mut keys = Vec::new();
+        let result = paste_chord(
+            |_| ready.get(),
+            |_, direction| {
+                keys.push(direction);
+                ready.set(false);
+                Ok(())
+            },
+        );
+        assert_eq!(keys, [Press, Release]);
+        assert!(result.is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paste_uses_the_virtual_key_independently_of_the_input_language() {
+        let mut keys = Vec::new();
+        paste_chord(
+            |_| true,
+            |key, direction| {
+                keys.push((key, direction));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            keys,
+            [
+                (Key::Control, Press),
+                (Key::V, Click),
+                (Key::Control, Release)
+            ]
+        );
+    }
+
+    #[test]
+    fn newly_held_shortcut_keys_interrupt_the_chord_after_ctrl() {
+        let mut keys = Vec::new();
+        let result = paste_chord(
+            |pressed| !pressed,
+            |_, direction| {
+                keys.push(direction);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(keys, [Press, Release]);
+    }
+
+    #[test]
+    fn panel_reopened_during_modifier_check_cancels_before_focus_or_keys() {
+        for focus in [Focus::Ours, Focus::Target] {
+            let live = Cell::new(true);
+            let result = deliver(
+                || focus,
+                || live.get(),
+                || {
+                    live.set(false);
+                    false
+                },
+                || panic!("a newer panel would lose focus"),
+                || panic!("unexpected key delivery"),
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn no_restore_or_send_without_a_current_clipboard_revision() {
+        for focus in [Focus::Target, Focus::Ours] {
+            assert!(deliver(
+                || focus,
+                || false,
+                || false,
+                || panic!("unexpected activation"),
+                || panic!("stale clipboard"),
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn wait_for_hotkey_release_and_abandon_if_clipboard_changed() {
+        for changed in [true, false] {
+            let held = Cell::new(true);
+            let sent = Cell::new(false);
+            let result = deliver(
+                || Focus::Target,
+                || !changed || held.get(),
+                || held.replace(false),
+                || panic!("target already active"),
+                || {
+                    assert!(!held.get());
+                    sent.set(true);
+                    Ok(())
+                },
+            );
+            assert_eq!(result.is_ok(), !changed);
+            assert_eq!(sent.get(), !changed);
+        }
+    }
+
+    #[test]
+    fn failed_paste_still_releases_the_modifier_and_does_not_retry() {
+        let mut keys = Vec::new();
+        let result = paste_chord(
+            |_| true,
+            |_, direction| {
+                keys.push(direction);
+                if direction == Click {
+                    Err("failed".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(keys, [Press, Click, Release]);
+        assert_eq!(result, Err("failed".into()));
+    }
+
+    #[test]
+    fn changed_window_never_receives_input() {
+        for intermediate in [Focus::Ours, Focus::Transition, Focus::Other] {
+            let state = Cell::new(intermediate);
+            let result = deliver(
+                || state.replace(Focus::Other),
+                || true,
+                || false,
+                || {},
+                || panic!("misdirected input"),
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn send_once_only_after_focus_confirmed() {
+        let state = Cell::new(Focus::Ours);
+        let count = Cell::new(0);
+        deliver(
+            || state.get(),
+            || true,
+            || false,
+            || state.set(Focus::Target),
+            || {
+                count.set(count.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(count.get(), 1);
     }
 }

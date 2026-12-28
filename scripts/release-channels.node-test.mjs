@@ -6,20 +6,17 @@ import path from "node:path";
 import test from "node:test";
 
 import {
-  assertTrackVersionsAligned,
   assertWorkspaceVersionsAligned,
-  bumpTrackVersion,
   bumpWorkspaceVersion,
   files as bumpFiles,
 } from "./bump-version.mjs";
 import {
-  LEGACY_TAURI_CHANNEL,
+  STABLE_CHANNEL,
   NATIVE_GPUI_CHANNEL,
   NATIVE_GPUI_PREVIEW_CHANNEL,
   buildChannelManifest,
   planR2Mirror,
   readSignedTrustedFields,
-  readTrackVersion,
   requiredFilesForChannel,
   resolveReleaseChannel,
   verifySignatureRecords,
@@ -42,26 +39,77 @@ function makeSig(trustedComment) {
   return Buffer.from(body, "utf8").toString("base64");
 }
 
-test("legacy Tauri and native GPUI channels have disjoint manifests, tags, and artifact names", () => {
+test("stable and isolated GPUI channels have disjoint manifests, tags, and artifact names", () => {
   const v = "1.13.0";
-  const legacyFiles = requiredFilesForChannel(LEGACY_TAURI_CHANNEL, v);
+  const stableFiles = requiredFilesForChannel(STABLE_CHANNEL, v);
   const previewFiles = requiredFilesForChannel(NATIVE_GPUI_PREVIEW_CHANNEL, v);
   const nativeFiles = requiredFilesForChannel(NATIVE_GPUI_CHANNEL, v);
 
-  assert.equal(LEGACY_TAURI_CHANNEL.manifestRelPath, "latest.json");
-  assert.notEqual(NATIVE_GPUI_PREVIEW_CHANNEL.manifestRelPath, LEGACY_TAURI_CHANNEL.manifestRelPath);
-  assert.notEqual(NATIVE_GPUI_CHANNEL.manifestRelPath, LEGACY_TAURI_CHANNEL.manifestRelPath);
+  assert.equal(STABLE_CHANNEL.manifestRelPath, "latest.json");
+  assert.notEqual(NATIVE_GPUI_PREVIEW_CHANNEL.manifestRelPath, STABLE_CHANNEL.manifestRelPath);
+  assert.notEqual(NATIVE_GPUI_CHANNEL.manifestRelPath, STABLE_CHANNEL.manifestRelPath);
   assert.notEqual(NATIVE_GPUI_PREVIEW_CHANNEL.manifestRelPath, NATIVE_GPUI_CHANNEL.manifestRelPath);
 
-  assert.equal(LEGACY_TAURI_CHANNEL.markGithubLatest, true);
+  assert.equal(STABLE_CHANNEL.markGithubLatest, true);
   assert.equal(NATIVE_GPUI_PREVIEW_CHANNEL.markGithubLatest, false);
   assert.equal(NATIVE_GPUI_PREVIEW_CHANNEL.prerelease, true);
 
   for (const file of previewFiles) {
-    assert.ok(!legacyFiles.includes(file), `Native preview file ${file} must not collide with legacy`);
+    assert.ok(!stableFiles.includes(file), `Native preview file ${file} must not collide with stable`);
   }
   assert.equal(nativeFiles.length, 3);
   assert.throws(() => resolveReleaseChannel("unknown-channel"), /Unsupported RELEASE_CHANNEL/);
+});
+
+test("stable GPUI artifacts preserve the installed updater contract and mirror layout", async () => {
+  const version = await assertWorkspaceVersionsAligned();
+  const channel = resolveReleaseChannel();
+  assert.equal(channel, STABLE_CHANNEL);
+  assert.equal(resolveReleaseChannel("legacy-tauri"), channel);
+  const dir = await mkdtemp(path.join(tmpdir(), "ipaste-stable-test-"));
+  const packages = {
+    "windows-x86_64": [`iPaste_${version}_x64-setup.exe`, "nsis"],
+    "darwin-aarch64": ["iPaste_aarch64.app.tar.gz", "app"],
+    "darwin-x86_64": ["iPaste_x64.app.tar.gz", "app"],
+  };
+  const assetNames = Object.values(packages).map(([name]) => name);
+  try {
+    for (const file of assetNames) {
+      await writeFile(path.join(dir, file), "fixture");
+      await writeFile(path.join(dir, `${file}.sig`), makeSig(`timestamp:1\tfile:${file}\tversion:${version}`));
+    }
+    execFileSync(process.execPath, ["scripts/finalize-release.mjs"], {
+      env: {
+        ...process.env,
+        GITHUB_REPOSITORY: "example/iPaste",
+        RELEASE_CHANNEL: "",
+        RELEASE_TAG: "",
+        RELEASE_VERSION: "",
+        RELEASE_ASSET_DIR: dir,
+        FINALIZE_DRY_RUN: "1",
+      },
+      stdio: "pipe",
+    });
+    const manifest = JSON.parse(await readFile(path.join(dir, "latest.json"), "utf8"));
+    assert.equal(manifest.version, version);
+    assert.equal(Object.keys(manifest.platforms).length, 6);
+    for (const [platform, [file, suffix]] of Object.entries(packages)) {
+      const entry = manifest.platforms[platform];
+      assert.deepEqual(manifest.platforms[`${platform}-${suffix}`], entry);
+      assert.equal(entry.url, `https://github.com/example/iPaste/releases/download/iPaste-v${version}/${file}`);
+      assert.equal(entry.signature, await readFile(path.join(dir, `${file}.sig`), "utf8"));
+    }
+    const plan = planR2Mirror({
+      channel, manifest, assetNames, manifestEndpoint: "https://updates.example.invalid/latest.json",
+    });
+    assert.equal(plan.manifestKey, "latest.json");
+    assert.equal(plan.releasePrefix, `releases/v${version}`);
+    assert.throws(() => planR2Mirror({
+      channel, manifest, assetNames, manifestEndpoint: "https://updates.example.invalid/native/latest.json",
+    }), /cannot write under native/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("finalize fails when any of the three required target platforms is missing", () => {
@@ -146,24 +194,12 @@ test("native preview finalize and R2 dry-run stay isolated and never touch lates
     assert.equal(r2Plan.channel, "native-gpui-preview");
     assert.equal(r2Plan.manifestKey, "native/preview/manifest.json");
     assert.ok(r2Plan.uploads.every((u) => u.key.startsWith("native/preview/")));
-
-    // configure-updater-endpoints.mjs 绝不为原生通道改写 legacy tauri.conf.json
-    assert.throws(() => {
-      execFileSync(process.execPath, ["scripts/configure-updater-endpoints.mjs"], {
-        env: {
-          ...process.env,
-          RELEASE_CHANNEL: "native-gpui-preview",
-          IPASTE_UPDATER_R2_ENDPOINT: "https://updates.example.invalid/native/preview/manifest.json",
-        },
-        stdio: "pipe",
-      });
-    });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("R2 mirror planner isolates native and legacy prefixes and blocks cross-channel overwrites", () => {
+test("R2 mirror planner isolates native and stable prefixes and blocks cross-channel overwrites", () => {
   const version = "1.13.0";
   const nativeEntries = NATIVE_GPUI_PREVIEW_CHANNEL.targetsForVersion(version);
   const nativeFiles = nativeEntries.map((e) => e.file);
@@ -185,7 +221,7 @@ test("R2 mirror planner isolates native and legacy prefixes and blocks cross-cha
         manifest: nativeManifest,
         assetNames: nativeFiles,
       }),
-    /cannot overwrite legacy Tauri manifest path/,
+    /cannot overwrite stable manifest path/,
   );
 
   const plan = planR2Mirror({
@@ -222,15 +258,9 @@ test("signature verifier rejects missing version comment (Tauri CLI < 2.11.5) an
   assert.match(mismatch[0], /expected 1\.13\.0/);
 });
 
-test("workspace and dual-track bump-version align at current workspace version and detect drift", async () => {
+test("one workspace version covers the desktop, sidecar, crates and both lockfiles", async () => {
   const expectedVersion = JSON.parse(await readFile("package.json", "utf8")).version;
-  const aligned = await assertTrackVersionsAligned("all", ".");
-  assert.deepEqual(aligned, { legacy: expectedVersion, native: expectedVersion });
   assert.equal(await assertWorkspaceVersionsAligned("."), expectedVersion);
-  assert.equal(await readTrackVersion(NATIVE_GPUI_CHANNEL, "."), expectedVersion);
-  assert.equal(await readTrackVersion(NATIVE_GPUI_PREVIEW_CHANNEL, "."), expectedVersion);
-  assert.equal(await readTrackVersion(LEGACY_TAURI_CHANNEL, "."), expectedVersion);
-
   const sandbox = await mkdtemp(path.join(tmpdir(), "ipaste-bump-test-"));
   try {
     for (const rel of Object.values(bumpFiles)) {
@@ -239,40 +269,35 @@ test("workspace and dual-track bump-version align at current workspace version a
       await writeFile(dst, await readFile(rel));
     }
 
-    // 仅升级原生 GPUI 轨道，legacy 轨道保持当前版本不变
-    await bumpTrackVersion("native", "9.9.1", sandbox);
-    assert.deepEqual(await assertTrackVersionsAligned("all", sandbox), {
-      legacy: expectedVersion,
-      native: "9.9.1",
-    });
-
-    // 仅升级 legacy 轨道，原生 GPUI 轨保持 9.9.1 不变
-    await bumpTrackVersion("legacy", "9.9.2", sandbox);
-    assert.deepEqual(await assertTrackVersionsAligned("all", sandbox), {
-      legacy: "9.9.2",
-      native: "9.9.1",
-    });
-
-    // 统一全工作区升版仍可用且幂等
-    await bumpWorkspaceVersion("9.10.0-preview.1", sandbox);
+    await bumpWorkspaceVersion("v9.10.0-preview.1", sandbox);
     assert.equal(await assertWorkspaceVersionsAligned(sandbox), "9.10.0-preview.1");
+    const sidecarManifest = path.join(sandbox, "apps/mocr-engine/Cargo.toml");
+    assert.match(await readFile(sidecarManifest, "utf8"), /^version = "9\.10\.0-preview\.1"$/m);
     await bumpWorkspaceVersion("9.10.0-preview.1", sandbox);
     assert.equal(await assertWorkspaceVersionsAligned(sandbox), "9.10.0-preview.1");
 
-    const brokenPath = path.join(sandbox, bumpFiles.updaterCargoToml);
+    for (const rel of [bumpFiles.packageLock, bumpFiles.cargoLock]) {
+      const file = path.join(sandbox, rel);
+      const original = await readFile(file, "utf8");
+      await writeFile(file, original.replace("9.10.0-preview.1", "0.0.1"));
+      await assert.rejects(() => bumpWorkspaceVersion("9.10.1", sandbox), /Version mismatch/);
+      await writeFile(file, original);
+      assert.equal(await assertWorkspaceVersionsAligned(sandbox), "9.10.0-preview.1");
+    }
+
+    const brokenPath = path.join(sandbox, bumpFiles["ipaste-updater"]);
     const broken = (await readFile(brokenPath, "utf8")).replace("9.10.0-preview.1", "0.0.1");
     await writeFile(brokenPath, broken);
-    await assert.rejects(() => assertTrackVersionsAligned("native", sandbox), /Version mismatch/);
     await assert.rejects(() => assertWorkspaceVersionsAligned(sandbox), /Version mismatch/);
   } finally {
     await rm(sandbox, { recursive: true, force: true });
   }
 });
 
-test("native GPUI release and preview manifests stay isolated from legacy latest.json", async () => {
+test("native GPUI release and preview manifests stay isolated from stable latest.json", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "ipaste-native-release-"));
   try {
-    const version = await readTrackVersion(NATIVE_GPUI_CHANNEL, ".");
+    const version = await assertWorkspaceVersionsAligned();
     for (const [channel, r2Endpoint] of [
       [NATIVE_GPUI_PREVIEW_CHANNEL, "https://updates.example.invalid/native/preview/manifest.json"],
       [NATIVE_GPUI_CHANNEL, "https://updates.example.invalid/native/latest.json"],
@@ -317,7 +342,7 @@ test("native GPUI release and preview manifests stay isolated from legacy latest
       });
       const r2Plan = JSON.parse(dryRunOut);
       assert.equal(r2Plan.manifestKey, channel.manifestRelPath);
-      assert.notEqual(r2Plan.manifestKey, LEGACY_TAURI_CHANNEL.manifestRelPath);
+      assert.notEqual(r2Plan.manifestKey, STABLE_CHANNEL.manifestRelPath);
       assert.ok(r2Plan.uploads.every((u) => u.key.startsWith("native/")));
     }
   } finally {

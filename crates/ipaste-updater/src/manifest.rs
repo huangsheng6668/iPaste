@@ -1,4 +1,4 @@
-//! 更新清单解析、通道隔离（Legacy Tauri vs Native GPUI）、三目标绑定、防降级与 HTTPS/宿主机白名单策略。
+//! 更新清单解析、通道隔离（稳定版与独立发布通道）、三目标绑定、防降级与 HTTPS/宿主机白名单策略。
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -65,31 +65,33 @@ impl Target {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpdateChannel {
-    /// 旧 Tauri 过渡线通道（绝不向未签核用户推送 GPUI 切换包）。
-    LegacyTauriChannel,
+    /// 稳定版 GPUI 与历史客户端共用 latest.json。
+    #[serde(alias = "legacy-tauri", alias = "legacy-tauri-channel")]
+    Stable,
     /// 原生 GPUI 预览隔离通道。
     NativeGpuiPreview,
-    /// 原生 GPUI 正式通道（仅 Gate 3 放行后启用）。
+    /// 使用带目标三元组清单的独立发布通道。
+    #[serde(rename = "native-gpui", alias = "native-gpui-channel")]
     NativeGpuiChannel,
 }
 
 impl UpdateChannel {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::LegacyTauriChannel => "legacy-tauri",
+            Self::Stable => "stable",
             Self::NativeGpuiPreview => "native-gpui-preview",
             Self::NativeGpuiChannel => "native-gpui",
         }
     }
 
-    pub fn is_native_gpui(self) -> bool {
+    pub fn uses_target_manifest(self) -> bool {
         matches!(self, Self::NativeGpuiPreview | Self::NativeGpuiChannel)
     }
 
     /// 各通道独占的清单相对路径，杜绝跨通道覆写 `latest.json`。
     pub fn manifest_rel_path(self) -> &'static str {
         match self {
-            Self::LegacyTauriChannel => "latest.json",
+            Self::Stable => "latest.json",
             Self::NativeGpuiPreview => "native/preview/manifest.json",
             Self::NativeGpuiChannel => "native/latest.json",
         }
@@ -97,7 +99,7 @@ impl UpdateChannel {
 
     pub fn release_tag_prefix(self) -> &'static str {
         match self {
-            Self::LegacyTauriChannel => "iPaste-v",
+            Self::Stable => "iPaste-v",
             Self::NativeGpuiPreview => "iPaste-gpui-preview-v",
             Self::NativeGpuiChannel => "iPaste-gpui-v",
         }

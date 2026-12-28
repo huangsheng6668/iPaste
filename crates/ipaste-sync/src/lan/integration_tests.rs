@@ -119,11 +119,7 @@ async fn pair_over_loopback(
 
     let joiner = b.clone();
     let join_ticket = ticket.clone();
-    tokio::spawn(async move {
-        if let Err(reason) = joiner.join(&join_ticket).await {
-            eprintln!("[integration] join 失败：{reason}");
-        }
-    });
+    let join = tokio::spawn(async move { joiner.join(&join_ticket).await });
 
     assert!(
         wait_until(WAIT, || count_events(sink_a, EVENT_PAIR_REQUEST) >= 1).await,
@@ -151,12 +147,113 @@ async fn pair_over_loopback(
         event_names(sink_a),
         event_names(sink_b)
     );
+    tokio::time::timeout(WAIT, join)
+        .await
+        .expect("配对成功时命令必须返回，不能等待设备离线")
+        .expect("加入任务")
+        .expect("凭票据加入");
     let node_b_on_a = a.device_infos()[0].device.node_id.clone();
     let node_a_on_b = b.device_infos()[0].device.node_id.clone();
     // 信任表里的对端标识必须是真实端点身份（EndpointId hex），而非票据/会话临时值
     assert_eq!(node_b_on_a, b.inner_endpoint_id_hex_for_test());
     assert_eq!(node_a_on_b, a.inner_endpoint_id_hex_for_test());
     (ticket, node_b_on_a, node_a_on_b)
+}
+
+/// The GPUI picker sends one saved snapshot or history image, even with auto-push off.
+/// Both endpoints use isolated stores and the test clipboard, with no relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_snapshot_and_image_reach_peer_with_auto_push_disabled() {
+    use crate::lan::registry::ManualClip;
+    use ipaste_core::model::{CapturedClipboardItem, CollectionKind};
+
+    let (from, to) = (temp_store(), temp_store());
+    let (a_events, b_events) = (sink(), sink());
+    let a = DeviceLinkRegistry::start_for_test(from.clone(), a_events.clone())
+        .await
+        .unwrap();
+    let b = DeviceLinkRegistry::start_for_test(to.clone(), b_events.clone())
+        .await
+        .unwrap();
+    let (_, peer, _) = pair_over_loopback(&a, &a_events, &b, &b_events).await;
+    from.update_auto_push_settings(false, false).unwrap();
+    to.update_auto_push_settings(false, false).unwrap();
+
+    let original = "原始快照";
+    let (clip, _, _) = from
+        .insert_captured_item(CapturedClipboardItem {
+            clip_type: "text".into(),
+            text: original.into(),
+            preview_text: original.into(),
+            content_hash: hash_text(original),
+            display_name: Some("示例名称".into()),
+            image_bytes: None,
+        })
+        .unwrap();
+    let category = from
+        .create_category("示例分类".into(), "#123456".into())
+        .unwrap();
+    let saved = from.save_clip_to_category(&clip.id, &category.id).unwrap();
+    from.update_clip_content(&clip.id, CollectionKind::History, "后来的编辑".into())
+        .unwrap();
+    let png = tiny_png_bytes();
+    let (image, _, _) = from
+        .insert_captured_item(CapturedClipboardItem {
+            clip_type: "image".into(),
+            text: String::new(),
+            preview_text: "1 x 1".into(),
+            content_hash: hash_bytes(&png),
+            display_name: None,
+            image_bytes: Some(png),
+        })
+        .unwrap();
+
+    let items = [
+        ManualClip {
+            id: saved.id,
+            category_id: Some(category.id),
+            content_hash: saved.content_hash,
+        },
+        ManualClip {
+            id: image.id,
+            category_id: None,
+            content_hash: image.content_hash,
+        },
+    ];
+    let sender = a.clone();
+    tokio::task::spawn_blocking(move || {
+        for item in items {
+            sender.queue_manual(&peer, &item).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        wait_until(WAIT, || {
+            image_clip_rows(&to) == 1
+                && to.list_categories().unwrap().iter().any(|c| {
+                    c.name == "示例分类"
+                        && c.color == "#123456"
+                        && to.list_category_items(&c.id).unwrap().iter().any(|item| {
+                            item.text == original
+                                && item.display_name.as_deref() == Some("示例名称")
+                        })
+                })
+        })
+        .await
+    );
+    // insert_received_category_item creates one backing clip for the snapshot.
+    assert_eq!(clip_rows_with_text(&to, original), 1);
+    assert_eq!(clip_rows_with_text(&to, "后来的编辑"), 0);
+    let page = to.snapshot().unwrap().page;
+    assert_eq!(page.total_count, 2);
+    let photo = page
+        .clips
+        .iter()
+        .find(|clip| clip.clip_type == "image")
+        .unwrap();
+    let received = image::open(&photo.text).unwrap().to_rgba8();
+    assert_eq!(received.get_pixel(0, 0).0, [0x10, 0x80, 0xF0, 0xFF]);
 }
 
 /// 全链路：配对 → 发送 → 票据重用拒绝 → 撤销断链 + 静默拒绝重拨。
@@ -814,7 +911,12 @@ async fn join_nearby_with_correct_pin_pairs() {
         "双方应建立会话"
     );
     assert_eq!(count_events(&sink_b, EVENT_PAIR_JOIN_FAILED), 0);
-    task.abort();
+    tokio::time::timeout(WAIT, task)
+        .await
+        .expect("PIN 配对成功时命令必须返回，不能等待设备离线")
+        .expect("加入任务")
+        .expect("凭 PIN 加入");
+    assert_eq!(b.device_infos()[0].online, DeviceOnline::Connected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

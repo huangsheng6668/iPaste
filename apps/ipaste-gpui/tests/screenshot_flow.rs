@@ -126,6 +126,10 @@ struct Fixture {
 }
 
 fn start_fixture() -> Fixture {
+    fixture_with_frames(two_frames())
+}
+
+fn fixture_with_frames(frames: Vec<DisplayFrame>) -> Fixture {
     let dir = TempDir::new().unwrap();
     let ports = PlatformPorts {
         credentials: Arc::new(InMemoryCredentialStore::new()),
@@ -134,9 +138,7 @@ fn start_fixture() -> Fixture {
         paste: Arc::new(NoopPastePort),
         hotkeys: Arc::new(NoopHotkeyPort),
         screen_capture: Arc::new(NoopScreenCapturePort),
-        screenshot: Arc::new(MarkerPort {
-            frames: two_frames(),
-        }),
+        screenshot: Arc::new(MarkerPort { frames }),
         permissions: Arc::new(StaticPermissionPort::default()),
     };
     let config = NativeAppConfig::preview_isolated(dir.path().to_path_buf());
@@ -172,7 +174,7 @@ fn new_flow(
     let open_result: ipaste_gpui::screenshot_ocr::OcrResultOpener = {
         let log = log.clone();
         Rc::new(
-            move |_cx: &mut gpui::App, _settings, clip: ClipItem, png: Vec<u8>| {
+            move |_cx: &mut gpui::App, _settings, _language, clip: ClipItem, png: Vec<u8>| {
                 log.borrow_mut().clips.push(clip);
                 log.borrow_mut().pngs.push(png);
             },
@@ -241,6 +243,194 @@ fn drag_select(ocx: &mut VisualTestContext) {
 
 fn flow_state(cx: &mut TestAppContext, flow: &gpui::Entity<ScreenshotFlowView>) -> ScreenshotFlow {
     cx.update(|window_cx| flow.read(window_cx).state)
+}
+
+fn select_first_overlay(
+    cx: &mut TestAppContext,
+    f: &Fixture,
+    log: Rc<RefCell<HandoffLog>>,
+) -> (gpui::Entity<ScreenshotFlowView>, VisualTestContext) {
+    let flow = cx.update(|app| new_flow(app, &f.app_ctx, log));
+    cx.update(|app| ipaste_gpui::screenshot_ocr::start_screenshot_ocr(app, &flow));
+    wait_for_selecting(cx, &flow);
+    let overlay = cx.update(|app| overlay_windows(app)[0].into());
+    (flow, VisualTestContext::from_window(overlay, cx))
+}
+
+#[gpui::test]
+fn small_drag_cancels_without_crop_error_and_restores_panel(cx: &mut TestAppContext) {
+    let f = start_fixture();
+    let log = Rc::new(RefCell::new(HandoffLog::default()));
+    let (flow, mut ocx) = select_first_overlay(cx, &f, log.clone());
+    ocx.simulate_mouse_down(
+        Point::new(px(10.), px(10.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.simulate_mouse_up(
+        Point::new(px(15.), px(45.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    wait_until(cx, |cx| flow_state(cx, &flow) == ScreenshotFlow::Idle);
+    assert_eq!(cx.update(|app| flow.read(app).last_error.clone()), None);
+    assert_eq!(log.borrow().restore_calls, 1);
+    assert!(log.borrow().clips.is_empty());
+}
+
+#[gpui::test]
+fn blur_during_drag_discards_the_old_release_even_after_refocus(cx: &mut TestAppContext) {
+    let f = start_fixture();
+    let log = Rc::new(RefCell::new(HandoffLog::default()));
+    let (flow, mut ocx) = select_first_overlay(cx, &f, log.clone());
+    ocx.update(|window, _| window.activate_window());
+    ocx.run_until_parked();
+    ocx.simulate_mouse_down(
+        Point::new(px(10.), px(10.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.deactivate_window();
+    ocx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(100));
+    ocx.update(|window, _| window.activate_window());
+    ocx.run_until_parked();
+    ocx.simulate_mouse_up(
+        Point::new(px(110.), px(110.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert!(matches!(
+        flow_state(cx, &flow),
+        ScreenshotFlow::Selecting { .. }
+    ));
+    assert!(log.borrow().clips.is_empty());
+    drag_select(&mut ocx);
+    wait_until(cx, |cx| flow_state(cx, &flow) == ScreenshotFlow::Idle);
+    assert_eq!(log.borrow().clips.len(), 1);
+    assert_eq!(log.borrow().clips[0].preview_text, "40 x 16");
+}
+
+#[gpui::test]
+fn new_foreground_window_keeps_focus_when_selection_is_abandoned(cx: &mut TestAppContext) {
+    let f = start_fixture();
+    let log = Rc::new(RefCell::new(HandoffLog::default()));
+    let (flow, mut ocx) = select_first_overlay(cx, &f, log.clone());
+    ocx.update(|window, _| window.activate_window());
+    ocx.run_until_parked();
+    let settings = cx
+        .update(|app| {
+            ipaste_gpui::app::open_settings_window_at(
+                app,
+                None,
+                None,
+                ipaste_gpui::windows::settings::SettingsSection::General,
+            )
+        })
+        .unwrap();
+    settings
+        .update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    wait_until(cx, |cx| flow_state(cx, &flow) == ScreenshotFlow::Idle);
+    assert!(cx.update(|app| overlay_windows(app).is_empty()));
+    assert!(settings
+        .update(cx, |_, window, _| window.is_window_active())
+        .unwrap());
+    assert_eq!(
+        log.borrow().restore_calls,
+        0,
+        "do not steal focus from settings"
+    );
+    assert!(log.borrow().clips.is_empty());
+    assert!(!f
+        .app_ctx
+        .commands()
+        .cancel_active_screenshot_async()
+        .recv()
+        .unwrap());
+}
+
+#[gpui::test]
+fn inactive_overlay_rejects_late_drag_during_the_blur_grace_period(cx: &mut TestAppContext) {
+    let f = start_fixture();
+    let log = Rc::new(RefCell::new(HandoffLog::default()));
+    let (flow, mut ocx) = select_first_overlay(cx, &f, log.clone());
+    ocx.update(|window, _| window.activate_window());
+    ocx.run_until_parked();
+    ocx.deactivate_window();
+    drag_select(&mut ocx);
+    wait_until(cx, |cx| flow_state(cx, &flow) == ScreenshotFlow::Idle);
+    assert!(log.borrow().clips.is_empty());
+    assert_eq!(log.borrow().restore_calls, 1);
+}
+
+#[gpui::test]
+fn viewport_change_cannot_crop_a_stretched_frame(cx: &mut TestAppContext) {
+    let f = start_fixture();
+    let log = Rc::new(RefCell::new(HandoffLog::default()));
+    let (flow, mut ocx) = select_first_overlay(cx, &f, log.clone());
+    ocx.simulate_mouse_down(
+        Point::new(px(15.), px(45.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.simulate_resize(gpui::size(px(1080.), px(1920.)));
+    ocx.run_until_parked();
+    wait_until(cx, |cx| flow_state(cx, &flow) == ScreenshotFlow::Idle);
+    assert_eq!(
+        cx.update(|app| flow.read(app).last_error.clone())
+            .as_deref(),
+        Some("显示器布局已变化，请重试")
+    );
+    assert!(log.borrow().clips.is_empty());
+    assert_eq!(log.borrow().restore_calls, 1);
+    assert!(cx.update(|app| overlay_windows(app).is_empty()));
+}
+
+#[gpui::test]
+fn missing_display_reports_topology_change_and_releases_frames(cx: &mut TestAppContext) {
+    let f = fixture_with_frames(vec![marker_frame("removed", (-32, 0), (32, 32), 1.)]);
+    let log = Rc::new(RefCell::new(HandoffLog::default()));
+    let flow = cx.update(|app| new_flow(app, &f.app_ctx, log.clone()));
+    cx.update(|app| ipaste_gpui::screenshot_ocr::start_screenshot_ocr(app, &flow));
+    wait_until(cx, |cx| flow_state(cx, &flow) == ScreenshotFlow::Idle);
+    assert_eq!(
+        cx.update(|app| flow.read(app).last_error.clone())
+            .as_deref(),
+        Some("显示器布局已变化，请重试")
+    );
+    assert_eq!(log.borrow().restore_calls, 1);
+    assert!(cx.update(|app| overlay_windows(app).is_empty()));
+    assert!(!f
+        .app_ctx
+        .commands()
+        .cancel_active_screenshot_async()
+        .recv()
+        .unwrap());
+}
+
+#[gpui::test]
+fn high_dpi_reverse_drag_saves_exact_source_pixels(cx: &mut TestAppContext) {
+    let mut frame = marker_frame("scaled", (0, 0), (2880, 1620), 1.5);
+    let pixels = Arc::make_mut(&mut frame.immutable_pixels);
+    let first = (17 * 2880 + 13) * 4;
+    pixels[first..first + 4].copy_from_slice(&[1, 2, 3, 255]);
+    let f = fixture_with_frames(vec![frame]);
+    let log = Rc::new(RefCell::new(HandoffLog::default()));
+    let (flow, mut ocx) = select_first_overlay(cx, &f, log.clone());
+    let p = |x: f32, y: f32| Point::new(px(x / 1.5), px(y / 1.5));
+    ocx.simulate_mouse_down(p(56., 49.), MouseButton::Left, Modifiers::default());
+    ocx.simulate_mouse_up(p(13., 17.), MouseButton::Left, Modifiers::default());
+    wait_until(cx, |cx| flow_state(cx, &flow) == ScreenshotFlow::Idle);
+    let log = log.borrow();
+    assert_eq!(log.clips[0].preview_text, "43 x 32");
+    let png = image::load_from_memory(&log.pngs[0]).unwrap().to_rgba8();
+    assert_eq!(png.dimensions(), (43, 32));
+    assert_eq!(png.get_pixel(0, 0).0, [1, 2, 3, 255]);
+    assert_eq!(log.restore_calls, 0);
 }
 
 #[gpui::test]
@@ -641,14 +831,21 @@ fn result_window_receives_the_latest_settings_after_an_engine_change(cx: &mut Te
     let startup = f.app_ctx.commands().snapshot().recv().unwrap().settings;
     assert_eq!(startup.ocr_engine, ipaste_core::model::OcrEngine::Local);
 
-    let received = Rc::new(RefCell::new(None::<ipaste_core::model::AppSettings>));
+    let received = Rc::new(RefCell::new(
+        None::<(
+            ipaste_core::model::AppSettings,
+            ipaste_ocr::types::OcrLanguage,
+        )>,
+    ));
     let hide = Rc::new(|_cx: &mut gpui::App| true);
     let restore = Rc::new(|_cx: &mut gpui::App| {});
     let open_result: ipaste_gpui::screenshot_ocr::OcrResultOpener = {
         let received = Rc::clone(&received);
-        Rc::new(move |_cx: &mut gpui::App, settings, _clip, _png| {
-            *received.borrow_mut() = Some(settings.clone());
-        })
+        Rc::new(
+            move |_cx: &mut gpui::App, settings, language, _clip, _png| {
+                *received.borrow_mut() = Some((settings.clone(), language));
+            },
+        )
     };
     let flow = cx.new(|_| {
         ScreenshotFlowView::new(
@@ -663,10 +860,21 @@ fn result_window_receives_the_latest_settings_after_an_engine_change(cx: &mut Te
 
     // 运行中切换到 OpenAI 兼容并配置接口
     select_cloud_engine(&f.app_ctx, true);
-    // 与生产接线一致：触发前用最新快照刷新流程设置
-    let latest = f.app_ctx.commands().snapshot().recv().unwrap().settings;
-    cx.update(|app| flow.update(app, |view, _cx| view.apply_settings(&latest)));
-    cx.update(|app| ipaste_gpui::screenshot_ocr::start_screenshot_ocr(app, &flow));
+    let commands = f.app_ctx.commands();
+    commands
+        .update_ocr_language_preference("ja".into())
+        .recv()
+        .unwrap();
+    let latest = commands.settings().recv().unwrap();
+    #[cfg(target_os = "windows")]
+    cx.update(|app| {
+        ipaste_gpui::screenshot_ocr::trigger_screenshot_ocr(app, &flow, &commands, &latest, None)
+    });
+    #[cfg(not(target_os = "windows"))]
+    cx.update(|app| {
+        flow.update(app, |view, _cx| view.apply_settings(&latest));
+        ipaste_gpui::screenshot_ocr::start_screenshot_ocr(app, &flow);
+    });
 
     let _ = wait_for_selecting(cx, &flow);
     let overlay: AnyWindowHandle = cx.update(|app| overlay_windows(app)[0].into());
@@ -674,7 +882,13 @@ fn result_window_receives_the_latest_settings_after_an_engine_change(cx: &mut Te
     drag_select(&mut ocx);
 
     wait_until(cx, |_| received.borrow().is_some());
-    let used = received.borrow().clone().expect("结果窗应收到设置");
+    let (used, language) = received.borrow().clone().expect("结果窗应收到设置");
+    let expected = if cfg!(target_os = "windows") {
+        ipaste_ocr::types::OcrLanguage::Ja
+    } else {
+        ipaste_ocr::types::OcrLanguage::Auto
+    };
+    assert_eq!(language, expected);
     assert_eq!(
         used.ocr_engine,
         ipaste_core::model::OcrEngine::Openai,

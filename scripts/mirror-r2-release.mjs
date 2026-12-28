@@ -65,7 +65,7 @@ uploadFile(
   "public, max-age=31536000, immutable",
 );
 uploadFile(patchedManifestPath, manifestKey, "application/json", "public, max-age=60");
-if (ocrPrefix && !channel.isNativeGpui) {
+if (ocrPrefix && !channel.usesTargetManifest) {
   await uploadOcrAssets(ocrPrefix);
 }
 pruneOldReleases(keyPrefix, Number.parseInt(process.env.R2_KEEP_RELEASES ?? "3", 10));
@@ -294,19 +294,6 @@ function cacheControlForOcrAsset(file) {
     : "public, max-age=31536000, immutable";
 }
 
-function parentUrl(url) {
-  const parsed = new URL(url);
-  const segments = parsed.pathname.split("/");
-  segments.pop();
-  parsed.pathname = segments.join("/") || "/";
-  return parsed.toString().replace(/\/$/, "");
-}
-
-function appendUrl(baseUrl, ...segments) {
-  const base = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
-  return `${base}${segments.map((segment) => encodeURIComponent(segment)).join("/")}`;
-}
-
 function normalizedBaseUrl(url) {
   return url.endsWith("/") ? url : `${url}/`;
 }
@@ -345,10 +332,6 @@ function joinKey(...parts) {
     .map((part) => trimSlashes(part))
     .filter(Boolean)
     .join("/");
-}
-
-function normalizePrefix(prefix) {
-  return prefix === "." ? "" : trimSlashes(prefix);
 }
 
 function trimSlashes(value) {

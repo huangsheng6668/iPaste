@@ -1,18 +1,20 @@
 #!/usr/bin/env node
 /**
- * iPaste GPUI 迁移合成 1k/5k/50k 数据夹具与隔离 SQLite 基准脚本（Task 0.1 / 0.2）。
+ * iPaste GPUI 迁移合成数据、隔离 SQLite 查询和原生离屏绘制基准。
  *
  * 约束：
- * - 仅使用 Node 24 内置模块（node:sqlite / node:crypto / node:fs / node:os / node:path / node:perf_hooks / node:zlib）；
+ * - 使用 Node 24 内置模块，离屏基准另外运行工作区已构建的 GPUI 预览程序；
  * - 严格拒绝写入或读取任何真实用户数据目录（%APPDATA%\com.ipaste.desktop 等）；
  * - 全部历史记录、分类条目、图片均为确定性合成数据，不接触真实剪贴板或系统凭据；
  * - 仅输出数量、路径、架构与延迟统计，不打印任何用户文本或密钥。
  *
  * 用法：
  *   node scripts/native-migration-bench.mjs --generate --size 5000 --out <isolated_dir> [--with-legacy-actions]
+ *   node scripts/native-migration-bench.mjs --bench-offscreen [--release] [--reopen | --reopen-count N] [--reuse] [--sizes 5000,50000] [--warmup 1] [--iterations 20] [--json]
  *   node scripts/native-migration-bench.mjs --bench-sqlite [--sizes 1000,5000,50000] [--warmup 10] [--iterations 100] [--json]
  */
 
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -21,39 +23,60 @@ import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { deflateSync } from "node:zlib";
 
+function parseCount(flag, raw, minimum = 1) {
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < minimum) {
+    throw new Error(`${flag} expects an integer >= ${minimum}, received ${raw}`);
+  }
+  return value;
+}
+
 function parseArgs(argv) {
   const opts = {
     mode: null,
     size: 5000,
     out: null,
     withLegacyActions: false,
-    sizes: [1000, 5000, 50000],
-    warmup: 10,
-    iterations: 100,
+    sizes: null,
+    warmup: null,
+    iterations: null,
     json: false,
+    release: false,
+    reopenCount: 0,
+    reuse: false,
+    interactions: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--generate") {
       opts.mode = "generate";
+    } else if (arg === "--bench-offscreen") {
+      opts.mode = "bench-offscreen";
     } else if (arg === "--bench-sqlite") {
       opts.mode = "bench-sqlite";
     } else if (arg === "--size") {
-      opts.size = Number.parseInt(argv[++i], 10);
+      opts.size = parseCount(arg, argv[++i]);
     } else if (arg === "--out") {
       opts.out = argv[++i];
     } else if (arg === "--with-legacy-actions") {
       opts.withLegacyActions = true;
     } else if (arg === "--sizes") {
-      opts.sizes = argv[++i]
-        .split(",")
-        .map((s) => Number.parseInt(s.trim(), 10))
-        .filter((n) => Number.isFinite(n) && n > 0);
+      opts.sizes = (argv[++i] ?? "").split(",").map((s) => parseCount(arg, s.trim()));
     } else if (arg === "--warmup") {
-      opts.warmup = Number.parseInt(argv[++i], 10);
+      opts.warmup = parseCount(arg, argv[++i], 0);
     } else if (arg === "--iterations") {
-      opts.iterations = Number.parseInt(argv[++i], 10);
+      opts.iterations = parseCount(arg, argv[++i]);
+    } else if (arg === "--release") {
+      opts.release = true;
+    } else if (arg === "--interactions") {
+      opts.interactions = true;
+    } else if (arg === "--reuse") {
+      opts.reuse = true;
+    } else if (arg === "--reopen" || arg === "--reopen-count") {
+      if (opts.reopenCount) throw new Error("Specify the reopen count only once");
+      opts.reopenCount = arg === "--reopen" ? 1 : parseCount(arg, argv[++i]);
+      if (opts.reopenCount > 2000) throw new Error("--reopen-count must not exceed 2000");
     } else if (arg === "--json") {
       opts.json = true;
     } else if (arg === "--help" || arg === "-h") {
@@ -63,6 +86,21 @@ function parseArgs(argv) {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
+  const offscreen = opts.mode === "bench-offscreen";
+  if (opts.reuse && !opts.reopenCount) throw new Error("--reuse requires --reopen or --reopen-count");
+  if (!offscreen && (opts.release || opts.reopenCount)) {
+    throw new Error("--release, --reopen and --reopen-count require --bench-offscreen");
+  }
+  if (opts.interactions && (!offscreen || opts.reopenCount || opts.warmup !== null || opts.iterations !== null)) {
+    throw new Error("--interactions requires --bench-offscreen, fixed 10 warmups / 100 samples and no --reopen");
+  }
+  if (opts.interactions && opts.sizes?.some((size) => size < 5000)) {
+    throw new Error("--interactions needs at least 5000 synthetic rows");
+  }
+  opts.sizes ??= offscreen ? [5000, 50000] : [1000, 5000, 50000];
+  // Each repeated-open sample is one process, including its initial frame.
+  opts.warmup ??= opts.reopenCount > 1 ? 0 : offscreen ? 1 : 10;
+  opts.iterations ??= opts.reopenCount > 1 ? 1 : offscreen ? 20 : 100;
   return opts;
 }
 
@@ -71,6 +109,8 @@ function printUsage() {
     [
       "Usage:",
       "  node scripts/native-migration-bench.mjs --generate --size <N> --out <dir> [--with-legacy-actions]",
+      "  node scripts/native-migration-bench.mjs --bench-offscreen [--release] [--reopen | --reopen-count N] [--reuse] [--sizes 5000,50000] [--warmup 1] [--iterations 20] [--json]",
+      "  node scripts/native-migration-bench.mjs --bench-offscreen --interactions [--release] [--sizes 5000,50000] [--json]",
       "  node scripts/native-migration-bench.mjs --bench-sqlite [--sizes 1000,5000,50000] [--warmup 10] [--iterations 100] [--json]",
     ].join("\n"),
   );
@@ -312,7 +352,7 @@ function isoSecondsFromBase(baseEpochMs, offsetSeconds) {
   return new Date(baseEpochMs - offsetSeconds * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
-function generateFixture({ size, outDir, withLegacyActions }) {
+function generateFixture({ size, outDir, withLegacyActions, baseEpochMs = Date.UTC(2026, 11, 19, 12) }) {
   const safeDir = assertSafeIsolatedDir(outDir);
   const imageDir = path.join(safeDir, "clip-images");
   mkdirSync(imageDir, { recursive: true });
@@ -326,7 +366,6 @@ function generateFixture({ size, outDir, withLegacyActions }) {
   try {
     createSchema(db, withLegacyActions);
 
-    const baseEpochMs = Date.UTC(2026, 11, 19, 12, 0, 0);
     const longFiller = "synthetic_long_payload_segment_0123456789abcdef_".repeat(170); // ~8KB
 
     const insertClip = db.prepare(`
@@ -511,7 +550,7 @@ function summarize(samples) {
 }
 
 function benchQueriesOnDb(db, warmup, iterations) {
-  // 对齐 src-tauri/src/store/clips.rs 的核心查询
+  // 对齐 crates/ipaste-core/src/store.rs 的核心查询
   const stmtEmptyCounts = db.prepare(`
     SELECT COALESCE(SUM(1), 0) AS total,
            COALESCE(SUM(CASE WHEN clip_type != 'image' THEN 1 ELSE 0 END), 0) AS text_cnt,
@@ -715,14 +754,170 @@ function runBenchSqlite({ sizes, warmup, iterations, json }) {
   }
 }
 
+const framePhases = [
+  "context_ms", "gpui_init_ms", "window_ms", "snapshot_wait_ms", "prepare_ms", "draw_ms",
+];
+// The request runs during window creation. Only the wait after creation is additive.
+const frameMetrics = ["elapsed_ms", ...framePhases, "snapshot_ms"];
+
+function measureFrames(binary, { layout, outDir, size }, reopenCount, reuse) {
+  const flags = reopenCount > 1 ? ["--reopen-count", String(reopenCount)] : reopenCount ? ["--reopen"] : [];
+  if (reuse) flags.push("--reuse");
+  const run = spawnSync(
+    binary,
+    ["--bench-offscreen", ...flags, "--layout", layout, "--data-dir", outDir],
+    { windowsHide: true, timeout: 20000 + reopenCount * 1000, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" },
+  );
+  if (run.error) throw run.error;
+  if (run.status !== 0) {
+    throw new Error(`Preview failed (${size}, ${layout}, exit ${run.status})`);
+  }
+  const lines = run.stdout.trim().split(/\r?\n/);
+  if (lines.length !== reopenCount + 1) {
+    throw new Error(`Expected ${reopenCount + 1} frame(s) for ${size} ${layout}, got ${lines.length}`);
+  }
+  return lines.map((line, i) => validateFrame(JSON.parse(line), size, layout, i > 0, i > 0 && reuse));
+}
+
+function processTrend({ size, layout }, iteration, frames) {
+  const fields = ["private_bytes", "working_set_bytes", "handles", "gdi_objects", "user_objects"];
+  const peak = Object.fromEntries(fields.map((key) => [key, 0]));
+  const checkpoints = [];
+  const step = Math.ceil(frames.length / 10);
+  for (const [i, frame] of frames.entries()) {
+    for (const key of fields) {
+      const value = frame.process?.[key];
+      if (!Number.isSafeInteger(value) || value <= 0) {
+        throw new Error(`Missing Windows ${key} for ${size} ${layout}, reopen ${i + 1}`);
+      }
+      peak[key] = Math.max(peak[key], value);
+    }
+    if (!i || (i + 1) % step === 0 || i + 1 === frames.length) {
+      checkpoints.push({ reopen: i + 1, ...frame.process });
+    }
+  }
+  return { size, layout, iteration, peak, checkpoints };
+}
+
+function validateFrame(sample, size, layout, reopened, reused) {
+  if (
+    sample.reused !== reused ||
+    sample.event !== (reopened ? "offscreen_reopen" : "offscreen_frame") ||
+    (reopened && (sample.context_ms !== 0 || sample.gpui_init_ms !== 0)) ||
+    typeof sample.first_draw !== "boolean" ||
+    sample.snapshot_ms < sample.snapshot_wait_ms ||
+    sample.snapshot_ms > sample.window_ms + sample.snapshot_wait_ms + 0.02 ||
+    sample.total_clips !== size ||
+    sample.clips_loaded !== Math.min(20, size) ||
+    frameMetrics.some((key) => !Number.isFinite(sample[key]) || sample[key] < 0) ||
+    // Each timer is rounded to 0.01 ms, including the overall time.
+    Math.abs(framePhases.reduce((sum, key) => sum + sample[key], 0) - sample.elapsed_ms) > 0.04
+  ) {
+    throw new Error(`Unexpected preview result (${size}, ${layout})`);
+  }
+  return sample;
+}
+
+function measureInteractions(binary, { size, layout, outDir }) {
+  const run = spawnSync(
+    binary,
+    ["--bench-offscreen", "--interactions", "--layout", layout, "--data-dir", outDir],
+    { windowsHide: true, timeout: 100000, encoding: "utf8" },
+  );
+  if (run.error) throw run.error;
+  if (run.status !== 0) throw new Error(`Interaction probe failed (${size}, ${layout}, exit ${run.status})`);
+  const data = JSON.parse(run.stdout);
+  if (data.event !== "panel_interactions" || data.total_clips !== size || data.samples !== 100) {
+    throw new Error("Unexpected interaction sample count or fixture");
+  }
+  return ["result", "result_drawn", "scroll"].map((metric) => {
+    const { p50_ms, p95_ms } = data[metric];
+    if (!Number.isFinite(p50_ms) || !Number.isFinite(p95_ms) || p50_ms < 0 || p95_ms < p50_ms) {
+      throw new Error(`Invalid ${metric} measurement`);
+    }
+    return { size, layout, metric, p50_ms, p95_ms };
+  });
+}
+
+function runBenchOffscreen({ sizes, warmup, iterations, json, release, reopenCount, reuse, interactions }) {
+  const exe = process.platform === "win32" ? "ipaste-gpui.exe" : "ipaste-gpui";
+  const build = release ? "release" : "debug";
+  const binary = path.resolve(import.meta.dirname, "..", "target", build, exe);
+  const tmp = assertSafeIsolatedDir(os.tmpdir());
+  const root = mkdtempSync(path.join(tmp, "ipaste-gpui-frames-"));
+  const results = [];
+  const slowestFrames = [];
+  const firstDraws = [];
+  const processTrends = [];
+  try {
+    // 使用相对当前时间的合成数据，以免启动清理误删超过保留天数的夹具。
+    const baseEpochMs = Date.now();
+    const cases = [...new Set(sizes)].flatMap((size) => {
+      const outDir = path.join(root, String(size));
+      generateFixture({ size, outDir, withLegacyActions: false, baseEpochMs });
+      return ["top", "side"].map((layout) => ({
+        size, layout, outDir, first: [], reopened: [],
+      }));
+    });
+    if (interactions) {
+      const samples = cases.flatMap((item) => measureInteractions(binary, item));
+      if (json) console.log(JSON.stringify({ build, warmup: 10, iterations: 100, results: samples }, null, 2));
+      else console.table(samples);
+      return;
+    }
+    for (let round = 0; round < warmup + iterations; round++) {
+      for (const testCase of cases) {
+        const [first, ...reopened] = measureFrames(binary, testCase, reopenCount, reuse);
+        if (round < warmup) continue;
+        testCase.first.push(first);
+        testCase.reopened.push(...reopened);
+        if (reopenCount > 1 && process.platform === "win32") {
+          processTrends.push(processTrend(testCase, round - warmup + 1, reopened));
+        }
+      }
+    }
+    for (const { size, layout, first, reopened } of cases) {
+      for (const samples of [first, reopened]) {
+        if (!samples.length) continue;
+        // 分段最大值可能来自不同进程，保留总耗时最长的那次完整计时。
+        firstDraws.push({
+          size, layout, event: samples[0].event,
+          ready: samples.filter((s) => s.first_draw).length, samples: samples.length,
+        });
+        const slowest = samples.reduce((a, b) => a.elapsed_ms >= b.elapsed_ms ? a : b);
+        slowestFrames.push({ size, layout, iteration: samples.indexOf(slowest) + 1, ...slowest });
+        for (const metric of frameMetrics) {
+          results.push({ size, layout, event: slowest.event, metric, ...summarize(samples.map((s) => s[metric])) });
+        }
+      }
+    }
+  } finally {
+    if (path.dirname(root) === tmp && path.basename(root).startsWith("ipaste-gpui-frames-")) {
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
+  if (json) {
+    console.log(JSON.stringify({
+      build, reopen: reopenCount > 0, reopenCount, reuse, warmup, iterations, results, firstDraws, slowestFrames, processTrends,
+    }, null, 2));
+  } else {
+    console.table(results);
+    console.log("Initial snapshots ready for the first draw");
+    console.table(firstDraws);
+    console.log("Slowest frame per size and layout (ms)");
+    console.table(slowestFrames);
+    for (const { size, layout, iteration, checkpoints, peak } of processTrends) {
+      console.log(`Process resources at reopen (${size} ${layout}, run ${iteration})`);
+      console.table([...checkpoints, { reopen: "peak", ...peak }]);
+    }
+  }
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.mode === "generate") {
     if (!opts.out) {
       throw new Error("--generate requires --out <dir>");
-    }
-    if (!Number.isFinite(opts.size) || opts.size <= 0) {
-      throw new Error("--size must be a positive integer");
     }
     const meta = generateFixture({
       size: opts.size,
@@ -730,6 +925,8 @@ function main() {
       withLegacyActions: opts.withLegacyActions,
     });
     console.log(JSON.stringify(meta, null, 2));
+  } else if (opts.mode === "bench-offscreen") {
+    runBenchOffscreen(opts);
   } else if (opts.mode === "bench-sqlite") {
     runBenchSqlite(opts);
   } else {

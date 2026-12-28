@@ -520,69 +520,9 @@ fn recognize_ocr_cancellable_passes_cancel_flag_to_engine() {
 
 // —— OpenAI 兼容引擎 ——
 
-/// 启动一个只响应一次的本地 HTTP 模拟服务器，返回它的地址与收到的请求数。
-/// 服务器等对端关闭后再释放套接字（Windows 回环上同时关闭会随机重置连接）。
-fn spawn_cloud_server(
-    status: u16,
-    body: &'static str,
-) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (hits_c, captured_c) = (Arc::clone(&hits), Arc::clone(&captured));
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            while let Ok(n) = stream.read(&mut tmp) {
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
-                    let len: usize = headers
-                        .lines()
-                        .find_map(|l| {
-                            l.split_once(':')
-                                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                                .map(|(_, v)| v.trim().parse().unwrap_or(0))
-                        })
-                        .unwrap_or(0);
-                    if buf.len() >= pos + 4 + len {
-                        break;
-                    }
-                }
-            }
-            hits_c.fetch_add(1, Ordering::SeqCst);
-            captured_c
-                .lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&buf).to_string());
-            let resp = format!(
-                "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
-            // 等到客户端关闭后再释放连接：Windows 回环上若服务端在客户端关闭的同一瞬间
-            // 关闭套接字，连接会被随机重置，客户端收不到响应（详见 openai.rs 的模拟服务器）。
-            let mut sink = [0u8; 1024];
-            while let Ok(n) = stream.read(&mut sink) {
-                if n == 0 {
-                    break;
-                }
-            }
-        }
-    });
-    (format!("http://{addr}"), hits, captured)
-}
+#[path = "../../../crates/test-support/http_mock.rs"]
+mod http_mock;
+use http_mock::HttpMock;
 
 /// 在隔离凭据库里写入一个可用的 OpenAI 兼容接口配置。
 fn configure_cloud_profile(ctx: &AppContext, base_url: String) {
@@ -633,12 +573,13 @@ fn cloud_engine_without_profiles_reports_unconfigured_not_unsupported() {
 
 #[test]
 fn cloud_engine_sends_image_to_configured_endpoint_and_returns_text() {
-    let (base_url, hits, captured) = spawn_cloud_server(
+    let server = HttpMock::new(
         200,
+        "Content-Type: application/json\r\n",
         r#"{"choices":[{"message":{"content":"cloud text 42"}}]}"#,
     );
     let f = start_fixture(Vec::new());
-    configure_cloud_profile(&f.ctx, base_url);
+    configure_cloud_profile(&f.ctx, server.url.clone());
 
     let result = f
         .ctx
@@ -661,8 +602,8 @@ fn cloud_engine_sends_image_to_configured_endpoint_and_returns_text() {
         result.error
     );
     assert_eq!(result.text.trim(), "cloud text 42");
-    assert_eq!(hits.load(Ordering::SeqCst), 1, "应恰好请求一次");
-    let captured = captured.lock().unwrap();
+    assert_eq!(server.requests().len(), 1, "应恰好请求一次");
+    let captured = server.requests();
     let request = captured.first().expect("应捕获到请求");
     assert!(
         request.contains("/chat/completions"),
@@ -681,9 +622,9 @@ fn cloud_engine_sends_image_to_configured_endpoint_and_returns_text() {
 
 #[test]
 fn cloud_engine_reports_auth_failure_without_fallback() {
-    let (base_url, hits, _captured) = spawn_cloud_server(401, r#"{"error":"bad key"}"#);
+    let server = HttpMock::new(401, "", r#"{"error":"bad key"}"#);
     let f = start_fixture(Vec::new());
-    configure_cloud_profile(&f.ctx, base_url);
+    configure_cloud_profile(&f.ctx, server.url.clone());
 
     let result = f
         .ctx
@@ -699,14 +640,14 @@ fn cloud_engine_reports_auth_failure_without_fallback() {
         .expect("识别永远返回 OcrResult");
 
     assert_eq!(result.error, Some(OcrError::AuthError(401)));
-    assert_eq!(hits.load(Ordering::SeqCst), 1, "401 不得重试其他接口");
+    assert_eq!(server.requests().len(), 1, "401 不得重试其他接口");
 }
 
 #[test]
 fn cloud_engine_cancelled_before_start_makes_no_request() {
-    let (base_url, hits, _captured) = spawn_cloud_server(200, "{}");
+    let server = HttpMock::new(200, "Content-Type: application/json\r\n", "{}");
     let f = start_fixture(Vec::new());
-    configure_cloud_profile(&f.ctx, base_url);
+    configure_cloud_profile(&f.ctx, server.url.clone());
 
     let result = f
         .ctx
@@ -723,45 +664,37 @@ fn cloud_engine_cancelled_before_start_makes_no_request() {
         .expect("识别永远返回 OcrResult");
 
     assert_eq!(result.error, Some(OcrError::Cancelled));
-    assert_eq!(hits.load(Ordering::SeqCst), 0, "已取消的识别不得发出请求");
+    assert_eq!(server.requests().len(), 0, "已取消的识别不得发出请求");
 }
 
 /// 云端接口长时间不响应时，其他命令不得被拖住：云端请求运行在独立线程上，
 /// 不占用核心 worker（唯一的后台命令线程）。
 #[test]
 fn stalled_cloud_endpoint_does_not_block_other_commands() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
-    // 只接收请求但永不回复的服务器
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base_url = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let mut buf = [0u8; 1024];
-            // 持有连接直到对端关闭（客户端 60 秒超时前一直阻塞）
-            while let Ok(n) = stream.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-            }
-            let _ = stream.flush();
-        }
-    });
-
+    let server = HttpMock::start(None);
     let f = start_fixture(Vec::new());
-    configure_cloud_profile(&f.ctx, base_url);
+    configure_cloud_profile(&f.ctx, server.url.clone());
     let commands = f.ctx.commands();
 
     // 发起云端识别（会一直等服务器回复），但不等待它的结果
-    let _pending = commands.recognize_ocr(
+    let pending = commands.recognize_ocr(
         21,
         marker_png(),
         OcrMode::Fast,
         OcrEngineId::Openai,
         OcrLanguage::Auto,
     );
+
+    // 先确认云端请求已经到达且没有返回，避免快照抢跑而误通过。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while server.requests().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "云端请求未到达模拟服务"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(pending.try_recv().is_none());
 
     // 与此同时，走核心 worker 的普通命令必须很快返回
     let started = std::time::Instant::now();
@@ -774,5 +707,8 @@ fn stalled_cloud_endpoint_does_not_block_other_commands() {
         elapsed < std::time::Duration::from_secs(5),
         "云端接口卡住时其他命令被拖住了 {elapsed:?}"
     );
-    assert!(snapshot.page.clips.is_empty() || !snapshot.page.clips.is_empty());
+    assert!(snapshot.page.clips.is_empty());
+    assert!(pending.try_recv().is_none());
+    drop(server);
+    let _ = pending.recv().expect("关闭模拟服务后识别任务应结束");
 }

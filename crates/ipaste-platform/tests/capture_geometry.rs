@@ -269,6 +269,64 @@ fn frame_at(display_id: &str, origin: (i32, i32), size: (u32, u32), scale: f64) 
 }
 
 #[test]
+fn integer_mouse_pixels_round_trip_through_gpui_at_fractional_dpi() {
+    for scale in [1.25_f32, 1.5, 1.75, 2.25] {
+        for (first, end) in [(13, 49), (26, 71), (701, 2553), (3833, 3840)] {
+            let start = first as f32 / scale;
+            let extent = end as f32 / scale - start;
+            let selection = LogicalSelection {
+                display_id: "left".into(),
+                left: start.into(),
+                top: start.into(),
+                width: extent.into(),
+                height: extent.into(),
+            };
+            let rect = to_physical_rect(&selection, scale.into(), 3840, 3840);
+            assert_eq!(
+                (rect.x, rect.y, rect.width, rect.height),
+                (first, first, end - first, end - first),
+                "scale={scale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_or_ambiguous_display_frames_never_start_a_capture() {
+    let valid = frame_at("panel", (0, 0), (4, 4), 1.);
+    let mut empty = valid.clone();
+    empty.physical_size = (0, 4);
+    empty.immutable_pixels = Arc::new(Vec::new());
+    let second = frame_at("panel", (-4, 0), (4, 4), 1.25);
+    for frames in [
+        vec![valid.clone(), second],
+        vec![empty],
+        vec![frame_at("panel", (0, 0), (4, 4), f64::NAN)],
+        vec![frame_at("panel", (0, 0), (4, 4), 0.)],
+        vec![frame_at("", (0, 0), (4, 4), 1.)],
+    ] {
+        let mut coord = ScreenshotCoordinator::new(
+            Arc::new(MarkerCapturePort {
+                overlay_visible: Arc::new(AtomicBool::new(false)),
+                frames,
+            }),
+            DEFAULT_MAX_SESSION_FRAME_BYTES,
+        );
+        assert!(coord.begin_session().is_err());
+        assert_eq!(coord.active_frame_bytes(), 0);
+    }
+}
+
+#[test]
+fn invalid_or_extreme_origins_do_not_match_the_primary_monitor() {
+    let frames = [frame_at("a", (0, 0), (20, 20), 1.)];
+    assert_eq!(match_frame(&frames, (f32::NAN, 0.), 1.), None);
+    assert_eq!(match_frame(&frames, (0., 0.), 0.), None);
+    let extreme = [frame_at("b", (i32::MIN, 0), (20, 20), 1.)];
+    assert_eq!(match_frame(&extreme, (4., 0.), 1.), None);
+}
+
+#[test]
 fn single_display_scale_one() {
     let frames = vec![frame_at("primary", (0, 0), (1920, 1080), 1.0)];
     assert_eq!(match_frame(&frames, (0.0, 0.0), 1.0), Some(0));
@@ -348,5 +406,29 @@ fn freezes_every_display_with_non_empty_frames() {
                 left.display_id, right.display_id
             );
         }
+    }
+}
+
+#[test]
+fn mixed_dpi_rounds_outward_and_clips_both_edges() {
+    for (x, w, scale, left, width) in [
+        (1.5, 8., 1.25, 1, 11),
+        (9.5, -8., 1.25, 1, 11),
+        (3., 8., 1.5, 4, 13),
+        (-4., 12., 1.5, 0, 12),
+        (1279., 40., 1.5, 1918, 2),
+    ] {
+        let sel = LogicalSelection {
+            display_id: "secondary".into(),
+            left: x,
+            top: x,
+            width: w,
+            height: w,
+        };
+        let rect = to_physical_rect(&sel, scale, 1920, 1920);
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (left, left, width, width)
+        );
     }
 }

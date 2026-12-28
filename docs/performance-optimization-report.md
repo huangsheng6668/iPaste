@@ -1,5 +1,7 @@
 # iPaste 性能优化分析报告
 
+> 历史报告。以下路径和建议对应退役前的实现。当前构建与验证方法见[原生桌面发布与退役记录](gpui-1.0-rollout-and-retirement.md)。
+>
 > 分析日期：2026-10-15 · 范围：Rust 后端（src-tauri/）、Vue 前端（src/）、构建配置
 > 方法：四路并行代码走读 + 关键结论逐条源码抽查验证（文中行号均已核对）
 
@@ -9,7 +11,7 @@
 |---|------|------|------|------|
 | 1 | 剪贴板轮询每 700ms 无条件全量读取，无变化门控 | `capture/watcher.rs:51-53` | 消除 ~99% 后台读取，图片常驻时不再持续 PNG 重编码 | 极小（约 10 行） |
 | 2 | `visibleItems` 每次重算重建全部条目对象 → 全列表重渲染 | `stores/ipasteStore.ts:68-80` + `components/ClipCard.vue:35-71` | 单次捕获的 O(n) 重渲染 + n 次重量级 computed 降为 O(1) | 小 |
-| 3 | mocr sidecar 每个解码步完整克隆 encoder hidden states | `bin/mocr_engine.rs:201,211,216` | 每张图消除约 180MB 分配 churn | 小 |
+| 3 | mocr sidecar 每个解码步完整克隆 encoder hidden states | [apps/mocr-engine/src/main.rs](../apps/mocr-engine/src/main.rs) | 每张图消除约 180MB 分配 churn | 小 |
 | 4 | Cargo.toml 无 `[profile.release]` | `src-tauri/Cargo.toml` | 体积 -10~30%，运行时 +2~8% | 极小 |
 
 以下按优先级分组详述。
@@ -82,7 +84,7 @@ return segmenter ? [...segmenter.segment(text)].length : Array.from(text).length
 
 ### 3. mocr sidecar：decoder 每步克隆 hidden states
 
-**位置**：`src-tauri/src/bin/mocr_engine.rs:198-238`
+**位置**：[独立推理进程](../apps/mocr-engine/src/main.rs)
 
 **现状**：encoder 输出被 `to_vec()` 成 `Vec<f32>`（约 605KB），greedy 自回归循环（最多 299 步）里每一步 `encoder_hidden_states.clone()` 整份拷贝喂给 ONNX：
 

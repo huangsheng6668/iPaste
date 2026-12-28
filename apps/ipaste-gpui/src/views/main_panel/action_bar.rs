@@ -1,6 +1,6 @@
-//! 主面板底部键盘提示栏（36px 定高 Hairline Ledger 物理微键帽，无冗余文本按钮）。
+//! 主面板底部键盘提示和当前记录的置顶操作。
 
-use gpui::{div, prelude::*, px, FontWeight, IntoElement};
+use gpui::{div, prelude::*, px, App, FontWeight, IntoElement, MouseButton, Window};
 
 use crate::format::primary_mod_label;
 use crate::i18n::PrimaryUiStrings;
@@ -10,6 +10,10 @@ pub fn render_action_bar(
     strings: PrimaryUiStrings,
     zh: bool,
     theme: ThemeTokens,
+    width: f32,
+    pinned: Option<bool>,
+    on_pin: impl Fn(&mut Window, &mut App) + 'static,
+    on_send: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let copy_key = format!("{}+C", primary_mod_label());
 
@@ -28,11 +32,15 @@ pub fn render_action_bar(
             div()
                 .flex()
                 .items_center()
-                .gap(px(12.))
+                .gap(px(8.))
                 .child(hint_item("↵", strings.hint_paste, true, theme))
                 .child(hint_item(&copy_key, strings.hint_copy, false, theme))
-                .child(hint_item("Space", strings.hint_preview, false, theme))
-                .child(hint_item("Del", strings.hint_delete, false, theme)),
+                .when(width >= 480., |row| {
+                    row.child(hint_item("Space", strings.hint_preview, false, theme))
+                })
+                .when(width >= 540., |row| {
+                    row.child(hint_item("Del", strings.hint_delete, false, theme))
+                }),
         )
         .child(
             div()
@@ -40,18 +48,73 @@ pub fn render_action_bar(
                 .items_center()
                 .gap(px(10.))
                 .flex_shrink_0()
-                .child(hint_item(
-                    "Tab",
-                    if zh { "切换" } else { "Switch" },
-                    false,
-                    theme,
-                ))
-                .child(hint_item(
-                    "Esc",
-                    if zh { "关闭" } else { "Close" },
-                    false,
-                    theme,
-                )),
+                .when(width >= 700., |row| {
+                    row.child(hint_item(
+                        "Tab",
+                        if zh { "切换" } else { "Switch" },
+                        false,
+                        theme,
+                    ))
+                    .child(hint_item(
+                        "Esc",
+                        if zh { "关闭" } else { "Close" },
+                        false,
+                        theme,
+                    ))
+                })
+                .when_some(pinned, |row, pinned| {
+                    let label = match (pinned, zh) {
+                        (true, true) => "取消置顶",
+                        (false, true) => "置顶",
+                        (true, false) => "Unpin",
+                        (false, false) => "Pin",
+                    };
+                    row.child(
+                        div()
+                            .debug_selector(|| "panel-send".into())
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .text_size(px(12.))
+                            .text_color(theme.text_2)
+                            .bg(theme.surface_inset)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.surface_hover))
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                on_send(w, cx);
+                            })
+                            .child(if zh { "发送…" } else { "Send…" }),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "panel-pin".into())
+                            .h(px(26.))
+                            .px(px(6.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .bg(if pinned {
+                                theme.accent_soft
+                            } else {
+                                theme.surface_inset
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.surface_hover))
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                on_pin(w, cx);
+                            })
+                            .child(hint_item(
+                                &format!("{}+P", primary_mod_label()),
+                                label,
+                                pinned,
+                                theme,
+                            )),
+                    )
+                }),
         )
 }
 

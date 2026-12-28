@@ -2,7 +2,7 @@
 
 Operational manual for preparing, verifying, staging, and publishing the
 Windows OCR engine assets consumed by the iPaste installer v2
-(`src-tauri/src/ocr/installer.rs`). Everything under `ocr-spike/` is
+(`crates/ipaste-ocr/src/installer/source.rs`). Everything under `ocr-spike/` is
 **gitignored local staging**; only this directory (`scripts/ocr-models/`) is
 committed.
 
@@ -196,7 +196,7 @@ production `IPASTE_OCR_R2_BASE_URL` is a CI secret. **Step 1 of publishing
 below regenerates them with the real URL** — sha256/size/path fields are
 production-real either way; only `baseUrl` changes.
 
-### Manifest contract (must keep passing `validate_ocr_manifest`)
+### Manifest contract (must keep passing `validate_model_manifest`)
 
 - `engine.id` = `"paddle"`, `engine.platform` = `"windows-x64"`,
   `engine.mode` = `fast|best` matching the requested mode
@@ -204,11 +204,11 @@ production-real either way; only `baseUrl` changes.
   concatenates `baseUrl + file.path`)
 - `files[].role` ∈ {`det-model`, `rec-model`, `charset`};
   `files[].name` has no `/`, `\`, `..`; `files[].path` = `paddle/{mode}/<name>`
-  (also the on-disk layout read back by `paddle_model_paths`)
+  (also the on-disk layout read back by `paddle_model_paths_under`)
 - `size` exact bytes, `sha256` lowercase hex; `archive` / `installDir` /
   `entries` fields omitted entirely (v2 = bare file downloads)
 - JSON field names are camelCase (`baseUrl`) per the serde structs in
-  `src-tauri/src/models.rs`
+  `crates/ipaste-ocr/src/installer/source.rs`
 
 ## 4. Publishing procedure
 
@@ -221,10 +221,10 @@ depends on them.
 
 **Release gate.** No Windows app release may be cut until the v2 manifests are
 live (a released build without published v2 assets loses OCR entirely: the
-installer rejects the old v1 manifests via `validate_ocr_manifest`, and the
+installer rejects the old v1 manifests via `validate_model_manifest`, and the
 paddle model objects do not exist at any reachable URL). During publish-day QA,
-the `IPASTE_OCR_R2_BASE_URL` runtime override (read in `ocr_r2_base_urls`,
-`src-tauri/src/ocr/installer.rs`) points a dev build at a preview URL.
+the `IPASTE_OCR_R2_BASE_URL` runtime override (read in `env_ipaste_ocr_r2_base_urls`,
+`apps/ipaste-gpui/src/ocr_runtime.rs`) points a dev build at a preview URL.
 
 Hosting: a dedicated orphan branch `ocr-assets` (layout `ocr/paddle/{mode}/…`
 + `ocr/ipaste-ocr-windows-x64-{mode}.json`) is the GitHub Pages source, served
@@ -311,10 +311,15 @@ R2（免费层 10GB/月足够，但开通需绑卡）。做法：仓库配置五
 
 ## 5. Manga-OCR (mocr) model assets — ONNX edition
 
-Serves the settings-page download for the「日语 · 漫画」profile. The App runs
-these models in-process via the bundled `mocr_engine` sidecar
-(`src-tauri/src/bin/mocr_engine.rs`, onnxruntime) — **no Python required**;
-a local Python env remains only as a developer fallback.
+The standalone [`mocr_engine` process](../../apps/mocr-engine/src/main.rs)
+runs ONNX inference without Python. The GPUI desktop app does not yet
+download these models or dispatch recognition requests to this process.
+Keep the published files available to existing clients.
+
+Build the sidecar on Windows x64 or macOS Apple Silicon with
+`cargo build --locked --release -p mocr-engine --features onnx --bin mocr_engine`.
+Run the offline codec and model-switching tests with
+`cargo test --locked -p mocr-engine`.
 
 ### Artifacts and provenance
 

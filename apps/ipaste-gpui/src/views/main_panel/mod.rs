@@ -1,4 +1,5 @@
 pub mod action_bar;
+pub(crate) mod categories;
 pub mod category_rail;
 pub mod clip_list;
 pub mod clip_row;

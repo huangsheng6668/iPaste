@@ -20,20 +20,22 @@ use ipaste_core::model::{
     CloudOcrPromptMessage, CollectionKind, CoreSnapshot, OcrMode, OpenaiOcrProfile, PasteRequest,
     PasteResult, SearchResult, SettingsPatch,
 };
-use ipaste_core::store::Store;
-use ipaste_core::util::{clean_shortcut_portable, hash_bytes, hash_text, shortcuts_conflict};
+use ipaste_core::store::{PanelRead, Store};
+use ipaste_core::util::{clean_shortcut_portable, hash_bytes, hash_text};
 use ipaste_ocr::installer::source::OcrModelStatus;
 use ipaste_ocr::installer::InstalledModel;
 use ipaste_ocr::types::{OcrEngineId, OcrLanguage, OcrResult};
 use ipaste_platform::capture::LogicalSelection;
 use ipaste_platform::instance::SingleInstanceLock;
+use ipaste_platform::native_hotkey::shortcuts_conflict;
 use ipaste_platform::paths::{AppPaths, DataProfile};
 use ipaste_platform::permissions::{PermissionKind, PermissionSnapshot};
 use ipaste_platform::ports::PlatformPorts;
 
 use crate::events::EventBus;
 use crate::ocr_runtime::{
-    capture_app_error, recognize_with_cloud, OcrShared, ScreenshotBegin, ScreenshotCrop,
+    cancelled_result, capture_app_error, recognize_with_cloud, OcrShared, ScreenshotBegin,
+    ScreenshotCrop,
 };
 
 /// 原生入口身份与版本配置（构造自 Phase 0 兼容矩阵）。
@@ -297,9 +299,20 @@ type WorkJob = Box<dyn FnOnce(&Store, &PlatformPorts, &EventBus) + Send + 'stati
 #[derive(Clone)]
 pub struct AppCommands {
     tx: Arc<Mutex<Option<mpsc::Sender<WorkJob>>>>,
+    hotkeys: Arc<dyn ipaste_platform::ports::HotkeyPort>,
+    paste: Arc<dyn ipaste_platform::ports::PastePort>,
+    clipboard: Arc<dyn ipaste_platform::ports::ClipboardPort>,
+    paste_target: Option<Arc<ipaste_platform::native_paste::PasteTarget>>,
+    // One runtime can have many short-lived panel views. A worker may outlive
+    // the view that submitted its paste, but never a newer panel activation.
+    active_panel: Arc<AtomicU64>,
+    panel_session: Option<u64>,
+    // Shared by panel instances for this runtime only. Never persist queries or clipboard text.
+    last_panel_category: Arc<Mutex<Option<String>>>,
+    production: bool,
+    append_timeout_secs: Arc<AtomicU64>,
     accepting: Arc<AtomicBool>,
-    latest_history_request_id: Arc<AtomicU64>,
-    latest_search_request_id: Arc<AtomicU64>,
+    latest_query_request_id: Arc<AtomicU64>,
     /// 设备同步句柄；同步启动后填入，预览模式下始终为空。
     sync: Arc<Mutex<Option<Arc<crate::sync::SyncShared>>>>,
     /// OCR 运行时共享状态：截图会话、模型管理与本地引擎。
@@ -307,6 +320,11 @@ pub struct AppCommands {
 }
 
 impl AppCommands {
+    #[cfg(windows)]
+    pub(crate) fn is_production(&self) -> bool {
+        self.production
+    }
+
     /// 设备同步句柄（同步未启动时为 `None`）。
     pub fn sync(&self) -> Option<Arc<crate::sync::SyncShared>> {
         self.sync.lock().ok().and_then(|g| g.clone())
@@ -360,15 +378,59 @@ impl AppCommands {
     }
 
     pub fn current_query_request_id(&self) -> u64 {
-        self.latest_history_request_id
-            .load(Ordering::SeqCst)
-            .max(self.latest_search_request_id.load(Ordering::SeqCst))
+        self.latest_query_request_id.load(Ordering::SeqCst)
+    }
+
+    // All panel queries replace the same list. Skip obsolete jobs in the queue,
+    // interrupt long SQLite reads, and suppress their results (including errors).
+    fn dispatch_query<T: Send + 'static>(
+        &self,
+        request_id: u64,
+        read: impl FnOnce(&PanelRead<'_>) -> Result<T, AppError> + Send + 'static,
+    ) -> UiTask<Option<T>> {
+        let latest = Arc::clone(&self.latest_query_request_id);
+        latest.fetch_max(request_id, Ordering::SeqCst);
+        self.dispatch(move |store, _, _| {
+            if request_id != latest.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let active = Arc::clone(&latest);
+            let result = store.panel_read().and_then(|reader| {
+                reader.cancel_when(move || request_id != active.load(Ordering::Relaxed));
+                read(&reader)
+            });
+            if request_id != latest.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            result.map(Some)
+        })
+    }
+
+    /// None means that this profile has no access to login items.
+    pub fn autostart(&self, requested: Option<bool>) -> UiTask<Option<bool>> {
+        let supported = self.production && cfg!(any(windows, target_os = "macos"));
+        self.dispatch(move |_, _, _| {
+            if !supported {
+                return Ok(None);
+            }
+            ipaste_platform::autostart::login_item(requested).map(Some)
+        })
+    }
+
+    pub fn settings(&self) -> UiTask<AppSettings> {
+        self.dispatch(|store, _, _| store.settings())
+    }
+
+    pub(crate) fn panel_snapshot(&self) -> UiTask<ipaste_core::store::PanelSnapshot> {
+        self.dispatch(|store, _, _| store.panel_snapshot())
     }
 
     pub fn snapshot(&self) -> UiTask<CoreSnapshot> {
         self.dispatch(|store, _, _| store.snapshot())
     }
 
+    // Return the page only to its requester. Broadcasting a second copy retains
+    // entire clip bodies indefinitely in previews that have no event pump.
     pub fn list_history_page(
         &self,
         request_id: u64,
@@ -377,22 +439,8 @@ impl AppCommands {
         search: String,
         type_filter: String,
     ) -> UiTask<Option<ClipPage>> {
-        self.latest_history_request_id
-            .fetch_max(request_id, Ordering::SeqCst);
-        let latest = Arc::clone(&self.latest_history_request_id);
-        self.dispatch(move |store, _, events| {
-            if request_id < latest.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            let page = store.list_clips_page(offset, limit, &search, &type_filter)?;
-            if request_id < latest.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            events.publish(AppEvent::HistoryPageLoaded {
-                request_id,
-                page: page.clone(),
-            });
-            Ok(Some(page))
+        self.dispatch_query(request_id, move |reader| {
+            reader.list_clips_page(offset, limit, &search, &type_filter)
         })
     }
 
@@ -404,18 +452,21 @@ impl AppCommands {
         search: String,
         type_filter: String,
     ) -> UiTask<Option<SearchResult>> {
-        self.latest_search_request_id
-            .fetch_max(request_id, Ordering::SeqCst);
-        let latest = Arc::clone(&self.latest_search_request_id);
-        self.dispatch(move |store, _, _| {
-            if request_id < latest.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            let res = store.search_with_fallback(offset, limit, &search, &type_filter)?;
-            if request_id < latest.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            Ok(Some(res))
+        self.dispatch_query(request_id, move |reader| {
+            reader.search_with_fallback(offset, limit, &search, &type_filter)
+        })
+    }
+
+    pub(crate) fn refresh_history(
+        &self,
+        request_id: u64,
+        loaded: usize,
+        previous_total: usize,
+        search: String,
+        type_filter: String,
+    ) -> UiTask<Option<SearchResult>> {
+        self.dispatch_query(request_id, move |reader| {
+            reader.refresh_history(loaded, previous_total, &search, &type_filter)
         })
     }
 
@@ -429,15 +480,50 @@ impl AppCommands {
         collection: CollectionKind,
         text: String,
     ) -> UiTask<ClipItem> {
-        self.dispatch(move |store, _, _| store.update_clip_content(&id, collection, text))
+        self.dispatch(move |store, _, events| {
+            let item = store.update_clip_content(&id, collection, text)?;
+            events.publish(AppEvent::ListRefreshRequested { generation: 0 });
+            Ok(item)
+        })
     }
 
     pub fn list_categories(&self) -> UiTask<Vec<Category>> {
         self.dispatch(|store, _, _| store.list_categories())
     }
 
+    pub fn change_category(
+        &self,
+        change: ipaste_core::store::categories::CategoryChange,
+    ) -> UiTask<Vec<Category>> {
+        self.dispatch(move |store, _, events| {
+            let categories = store.change_category(change)?;
+            events.publish(AppEvent::ListRefreshRequested { generation: 0 });
+            Ok(categories)
+        })
+    }
+
     pub fn list_category_items(&self, category_id: String) -> UiTask<Vec<CategoryItem>> {
         self.dispatch(move |store, _, _| store.list_category_items(&category_id))
+    }
+
+    pub fn search_category_items(
+        &self,
+        request_id: u64,
+        category_id: String,
+        query: String,
+    ) -> UiTask<Option<Vec<CategoryItem>>> {
+        let latest = Arc::clone(&self.latest_query_request_id);
+        self.dispatch_query(request_id, move |reader| {
+            let mut items = reader.list_category_items(&category_id)?;
+            let query = crate::search::normalize_query(&query);
+            if !query.is_empty() {
+                items.retain(|item| {
+                    request_id == latest.load(Ordering::Relaxed)
+                        && crate::search::matches_normalized(&item.into(), &query)
+                });
+            }
+            Ok(items)
+        })
     }
 
     pub fn save_clip_to_category(
@@ -448,17 +534,35 @@ impl AppCommands {
         self.dispatch(move |store, _, _| store.save_clip_to_category(&clip_id, &category_id))
     }
 
+    pub fn set_history_pinned(&self, id: String, pinned: bool) -> UiTask<bool> {
+        self.dispatch(move |store, _, _| store.set_history_pinned(&id, pinned))
+    }
+
+    pub fn set_category_item_pinned(
+        &self,
+        category_id: String,
+        id: String,
+        pinned: bool,
+    ) -> UiTask<bool> {
+        self.dispatch(move |store, _, _| store.set_category_item_pinned(&category_id, &id, pinned))
+    }
+
     pub fn delete_clip(&self, id: String) -> UiTask<bool> {
         self.dispatch(move |store, _, _| store.delete_clip(&id))
     }
 
-    pub fn delete_category_item(&self, id: String) -> UiTask<bool> {
-        self.dispatch(move |store, _, _| store.delete_category_item(&id))
+    pub fn delete_category_item(&self, category_id: String, id: String) -> UiTask<bool> {
+        self.dispatch(move |store, _, _| store.delete_category_item(&category_id, &id))
     }
 
     pub fn update_settings(&self, patch: SettingsPatch) -> UiTask<AppSettings> {
+        let timeout = self.append_timeout_secs.clone();
         self.dispatch(move |store, _, events| {
             let settings = store.apply_settings_patch(patch)?;
+            timeout.store(
+                settings.append_copy_timeout_minutes as u64 * 60,
+                Ordering::Relaxed,
+            );
             events.publish(AppEvent::SettingsUpdated {
                 settings: settings.clone(),
             });
@@ -477,7 +581,13 @@ impl AppCommands {
                 ));
             }
             ports.hotkeys.update_main_shortcut(&cleaned)?;
-            let settings = store.update_shortcut(cleaned)?;
+            let settings = match store.update_shortcut(cleaned) {
+                Ok(settings) => settings,
+                Err(err) => {
+                    ports.hotkeys.update_main_shortcut(&current.shortcut)?;
+                    return Err(err);
+                }
+            };
             events.publish(AppEvent::SettingsUpdated {
                 settings: settings.clone(),
             });
@@ -495,7 +605,13 @@ impl AppCommands {
                 ));
             }
             ports.hotkeys.update_ocr_shortcut(&cleaned)?;
-            let settings = store.update_ocr_shortcut(cleaned)?;
+            let settings = match store.update_ocr_shortcut(cleaned) {
+                Ok(settings) => settings,
+                Err(err) => {
+                    ports.hotkeys.update_ocr_shortcut(&current.ocr_shortcut)?;
+                    return Err(err);
+                }
+            };
             events.publish(AppEvent::SettingsUpdated {
                 settings: settings.clone(),
             });
@@ -505,7 +621,14 @@ impl AppCommands {
 
     /// 录制快捷键期间临时暂停/恢复全局热键监听，避免按下旧组合键误唤起主面板。
     pub fn set_hotkeys_enabled(&self, enabled: bool) -> UiTask<()> {
-        self.dispatch(move |_store, ports, _| ports.hotkeys.set_enabled(enabled))
+        // Pausing must reach the hotkey pump even while a query, paste or a
+        // registration awaiting its UI reply is occupying the worker.
+        if !self.accepting.load(Ordering::SeqCst) {
+            return UiTask::failed(AppError::internal("应用正在关闭，不再接收新请求"));
+        }
+        let (sender, task) = UiTask::channel();
+        sender.send(self.hotkeys.set_enabled(enabled));
+        task
     }
 
     /// 查询系统辅助功能与屏幕录制权限实时状态。
@@ -526,7 +649,18 @@ impl AppCommands {
         self.dispatch(move |_store, ports, _| ports.permissions.open_system_settings(kind))
     }
 
-    /// 更新 OCR 识别语言偏好（如 `auto` / `zh-CN` / `en` / `ja` / `ko`）。
+    /// 读取截图和查看器共用的脱敏 OCR 配置与语言偏好。
+    pub fn viewer_ocr_settings(&self) -> UiTask<(AppSettings, OcrLanguage)> {
+        self.dispatch(|store, _, _| {
+            let language = store
+                .ocr_language_preference()?
+                .as_deref()
+                .and_then(OcrLanguage::from_code)
+                .unwrap_or(OcrLanguage::Auto);
+            Ok((store.settings()?, language))
+        })
+    }
+
     pub fn update_ocr_language_preference(&self, lang: String) -> UiTask<String> {
         self.dispatch(move |store, _, _| store.update_ocr_language_preference(&lang))
     }
@@ -591,8 +725,30 @@ impl AppCommands {
     }
 
     pub fn apply_clip(&self, request_id: u64, request: PasteRequest) -> UiTask<PasteResult> {
+        let target = self.paste_target.clone();
+        let active = self.active_panel.clone();
+        let session = self.panel_session;
+        let accepting = self.accepting.clone();
+        let current = move || {
+            accepting.load(Ordering::SeqCst)
+                && session.is_none_or(|id| active.load(Ordering::SeqCst) == id)
+        };
+        // A query, store write or another paste may still be occupying the worker.
+        // Sample the OS sequence number only, never clipboard data on the UI thread.
+        let submitted = self.clipboard.current_change_id();
         self.dispatch(move |_store, ports, events| {
-            let result = ports.paste.apply_clip(&request)?;
+            let can_write =
+                || submitted.is_none() || submitted == ports.clipboard.current_change_id();
+            let result = ports
+                .paste
+                .apply_clip_if_current(&request, target.as_deref(), &can_write, &current)
+                .inspect_err(|_| {
+                    events.publish(AppEvent::ErrorRaised {
+                        request_id: Some(request_id),
+                        code: "paste_failed".into(),
+                        message: "剪贴板写入失败".into(),
+                    });
+                })?;
             events.publish(AppEvent::PasteCompleted {
                 request_id,
                 result: result.clone(),
@@ -626,6 +782,42 @@ impl AppCommands {
         })
     }
 
+    pub(crate) fn clipboard_revision(&self) -> Option<u64> {
+        self.clipboard.current_change_id()
+    }
+
+    // 只有截图自动复制才需要此限制。手动点击复制始终代表用户最新的意图。
+    pub(crate) fn copy_ocr_result_if_current(
+        &self,
+        text: String,
+        revision: Option<u64>,
+        cancel: Arc<AtomicBool>,
+    ) -> UiTask<bool> {
+        let accepting = self.accepting.clone();
+        self.dispatch(move |_, ports, _| {
+            let request = PasteRequest {
+                history_id: String::new(),
+                clip_type: "text".into(),
+                text,
+            };
+            let ready = || {
+                accepting.load(Ordering::Acquire)
+                    && !cancel.load(Ordering::Acquire)
+                    && (revision.is_none() || revision == ports.clipboard.current_change_id())
+            };
+            let write = ports.clipboard.write_for_paste(&request, &ready)?;
+            Ok(matches!(
+                write,
+                ipaste_platform::ports::PasteWrite::Written(_)
+            ))
+        })
+    }
+
+    pub(crate) fn local_ocr_ready(&self, mode: OcrMode) -> UiTask<bool> {
+        let ocr = Arc::clone(&self.ocr);
+        UiTask::spawn_typed(move || ocr.local_models_ready(mode))
+    }
+
     /// 查询本地 OCR 模型安装状态（逐文件哈希校验属阻塞 I/O，走独立线程）。
     pub fn ocr_model_status(&self, mode: OcrMode) -> UiTask<OcrModelStatus> {
         let ocr = Arc::clone(&self.ocr);
@@ -638,9 +830,18 @@ impl AppCommands {
         mode: OcrMode,
         on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     ) -> UiTask<InstalledModel> {
+        self.install_ocr_models_cancellable(mode, on_progress, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn install_ocr_models_cancellable(
+        &self,
+        mode: OcrMode,
+        on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+        cancel: Arc<AtomicBool>,
+    ) -> UiTask<InstalledModel> {
         let ocr = Arc::clone(&self.ocr);
         UiTask::spawn_blocking(move || {
-            ocr.install_models(mode, on_progress)
+            ocr.install_models_cancellable(mode, on_progress, cancel)
                 .map_err(|error| error.to_string())
         })
     }
@@ -756,19 +957,35 @@ impl AppCommands {
     pub fn recognize_ocr_cancellable(
         &self,
         generation: u64,
-        png: Vec<u8>,
+        png: impl Into<Arc<Vec<u8>>>,
         mode: OcrMode,
         engine: OcrEngineId,
         language: OcrLanguage,
         cancel: Arc<AtomicBool>,
     ) -> UiTask<OcrResult> {
+        if cancel.load(Ordering::Acquire) {
+            let (sender, task) = UiTask::channel();
+            sender.send(Ok(cancelled_result(generation, engine)));
+            return task;
+        }
+        // The result window retains the image for retries. Make any full-size
+        // copy needed by a local engine on its worker, outside the GPUI thread.
+        let png = png.into();
         if engine == OcrEngineId::Openai {
             // 两段式：核心 worker 只负责读取明文配置（很快），随后把配置按值移交给
             // 专用线程发起网络请求。这样即使云端接口长时间无响应，也不会占住
             // 唯一的 worker 线程而拖住其他命令。密钥全程只在后台线程之间按值传递。
-            let config = self.dispatch(move |store, _ports, _events| store.cloud_ocr_unmasked());
+            let pending = Arc::clone(&cancel);
+            let config = self.dispatch(move |store, _, _| {
+                if pending.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                store.cloud_ocr_unmasked().map(Some)
+            });
             return UiTask::spawn_blocking(move || {
-                let config = config.recv().map_err(|err| err.to_string())?;
+                let Some(config) = config.recv().map_err(|err| err.to_string())? else {
+                    return Ok(cancelled_result(generation, engine));
+                };
                 Ok(recognize_with_cloud(
                     generation, &png, language, &config, &cancel,
                 ))
@@ -776,16 +993,56 @@ impl AppCommands {
         }
         let ocr = Arc::clone(&self.ocr);
         UiTask::spawn_blocking(move || {
-            Ok(ocr.recognize(generation, png, mode, engine, language, cancel))
+            if cancel.load(Ordering::Acquire) {
+                return Ok(cancelled_result(generation, engine));
+            }
+            Ok(ocr.recognize(
+                generation,
+                Arc::unwrap_or_clone(png),
+                mode,
+                engine,
+                language,
+                cancel,
+            ))
         })
     }
 
+    pub(crate) fn last_panel_category(&self) -> Option<String> {
+        self.last_panel_category.lock().ok()?.clone()
+    }
+
+    pub(crate) fn remember_panel_category(&self, id: Option<String>) {
+        if let Ok(mut last) = self.last_panel_category.lock() {
+            *last = id;
+        }
+    }
+
+    pub(crate) fn forget_panel_target(&mut self) {
+        self.paste_target = None;
+        if let Some(id) = self.panel_session {
+            // A delayed blur from the old view must not revoke the new view.
+            let next = id.wrapping_add(1);
+            if self
+                .active_panel
+                .compare_exchange(id, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                self.panel_session = Some(next);
+            }
+        }
+    }
+
     /// 在主面板显示前记录当前外部焦点窗口/应用，用于后续回贴恢复焦点。
-    pub fn capture_frontmost_target(&self) {
-        std::mem::drop(self.dispatch(move |_store, ports, _| {
-            ports.paste.capture_frontmost_target();
-            Ok(())
-        }));
+    pub fn for_panel(&self) -> Self {
+        let session = self
+            .active_panel
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        Self {
+            panel_session: Some(session),
+            paste_target: self.paste.capture_frontmost_target().map(Arc::new),
+            ..self.clone()
+        }
     }
 
     /// 仅当隔离库为空时写入 8 条多类型合成示例记录与 2 个演示分类，方便冒烟测试。
@@ -915,9 +1172,19 @@ impl AppContext {
 
         let commands = AppCommands {
             tx: Arc::new(Mutex::new(Some(tx))),
+            hotkeys: Arc::clone(&ports.hotkeys),
+            paste: Arc::clone(&ports.paste),
+            clipboard: Arc::clone(&ports.clipboard),
+            paste_target: None,
+            active_panel: Arc::new(AtomicU64::new(0)),
+            panel_session: None,
+            last_panel_category: Arc::default(),
+            production: config.data_profile.is_production(),
+            append_timeout_secs: Arc::new(AtomicU64::new(
+                ipaste_core::util::DEFAULT_APPEND_COPY_TIMEOUT_MINUTES as u64 * 60,
+            )),
             accepting,
-            latest_history_request_id: Arc::new(AtomicU64::new(0)),
-            latest_search_request_id: Arc::new(AtomicU64::new(0)),
+            latest_query_request_id: Arc::new(AtomicU64::new(0)),
             sync: Arc::new(Mutex::new(None)),
             ocr: Arc::new(OcrShared::new(
                 paths.ocr_dir.clone(),
@@ -929,7 +1196,12 @@ impl AppContext {
         let sync = if config.data_profile.is_production() {
             let clipboard: Arc<dyn ipaste_platform::ports::ClipboardPort> =
                 Arc::clone(&ports.clipboard);
-            crate::sync::start(store.clone(), Arc::clone(&ports.credentials), clipboard)
+            crate::sync::start(
+                store.clone(),
+                Arc::clone(&ports.credentials),
+                clipboard,
+                events.wakeup(),
+            )
         } else {
             crate::sync::SyncOwner::inactive()
         };
@@ -941,43 +1213,32 @@ impl AppContext {
             let poll_ports = Arc::clone(&ports);
             let poll_events = events.clone();
             let poll_sync = sync.shared();
+            let timeout = commands.append_timeout_secs.clone();
             let h = thread::Builder::new()
                 .name("ipaste-clipboard-poller".to_string())
                 .spawn(move || {
-                    let mut last_change_id = poll_ports.clipboard.current_change_id();
-                    let mut last_hash: Option<String> = None;
+                    let mut cursor = crate::capture::Cursor::new(poll_ports.clipboard.as_ref());
+                    if let Ok(settings) = poll_store.settings() {
+                        timeout.store(
+                            settings.append_copy_timeout_minutes as u64 * 60,
+                            Ordering::Relaxed,
+                        );
+                    }
                     while poll_flag.load(Ordering::Relaxed) {
-                        thread::sleep(std::time::Duration::from_millis(250));
+                        thread::park_timeout(std::time::Duration::from_millis(250));
                         if !poll_flag.load(Ordering::Relaxed) {
                             break;
                         }
-                        let cur_change_id = poll_ports.clipboard.current_change_id();
-                        if cur_change_id.is_some() && cur_change_id == last_change_id {
-                            continue;
-                        }
-                        last_change_id = cur_change_id;
-                        if poll_ports.clipboard.is_self_write(cur_change_id, None) {
-                            continue;
-                        }
-                        let Ok(Some(item)) = poll_ports.clipboard.read_current() else {
-                            continue;
-                        };
-                        if last_hash.as_deref() == Some(item.content_hash.as_str()) {
-                            continue;
-                        }
-                        if poll_ports
-                            .clipboard
-                            .is_self_write(cur_change_id, Some(item.content_hash.as_str()))
-                        {
-                            last_hash = Some(item.content_hash);
-                            continue;
-                        }
-                        last_hash = Some(item.content_hash.clone());
-                        if let Ok((clip, total_count, true)) = poll_store.insert_captured_item(item)
-                        {
-                            poll_sync.fan_out(clip.clone());
-                            poll_events.publish(AppEvent::ClipboardCaptured { clip, total_count });
-                        }
+                        poll_sync.expire_append(std::time::Duration::from_secs(
+                            timeout.load(Ordering::Relaxed),
+                        ));
+                        cursor.poll(
+                            poll_ports.clipboard.as_ref(),
+                            &poll_store,
+                            &poll_events,
+                            &poll_sync,
+                            &*poll_sync,
+                        );
                     }
                 })
                 .ok();
@@ -1043,7 +1304,12 @@ impl AppContext {
             log.push("stop_ingress");
         }
         self.clipboard_polling.store(false, Ordering::SeqCst);
-        self.ports.hotkeys.unregister_all();
+        if let Ok(poller) = self.clipboard_poller.lock() {
+            if let Some(handle) = poller.as_ref() {
+                handle.thread().unpark();
+            }
+        }
+        self.ports.hotkeys.shutdown();
         if let Ok(mut log) = self.shutdown_log.lock() {
             log.push("unregister_platform");
         }
@@ -1093,5 +1359,66 @@ impl AppContext {
 impl Drop for AppContext {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod ocr_command_tests {
+    use super::*;
+
+    #[test]
+    fn queued_auto_copy_rechecks_cancellation_and_revision_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::app::start_preview_context(dir.path().to_owned()).unwrap();
+        let commands = app.commands();
+        let (release, blocked) = mpsc::channel();
+        let wait = commands.dispatch(move |_, _, _| {
+            blocked
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            Ok(())
+        });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let queued = commands.copy_ocr_result_if_current("old".into(), None, cancelled.clone());
+        cancelled.store(true, Ordering::Release);
+        release.send(()).unwrap();
+        wait.recv().unwrap();
+        assert!(!queued.recv().unwrap());
+        let active = Arc::new(AtomicBool::new(false));
+        assert!(!commands
+            .copy_ocr_result_if_current("stale".into(), Some(42), active.clone())
+            .recv()
+            .unwrap());
+        assert!(commands
+            .copy_ocr_result_if_current("ok".into(), commands.clipboard_revision(), active)
+            .recv()
+            .unwrap());
+        assert!(
+            commands
+                .copy_text("explicit".into())
+                .recv()
+                .unwrap()
+                .copied_to_clipboard
+        );
+    }
+
+    #[test]
+    fn pre_cancelled_ocr_returns_without_loading_an_image_or_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::app::start_preview_context(dir.path().to_owned()).unwrap();
+        for engine in [OcrEngineId::Local, OcrEngineId::Openai, OcrEngineId::Manga] {
+            let task = app.commands().recognize_ocr_cancellable(
+                3,
+                vec![],
+                OcrMode::Fast,
+                engine,
+                OcrLanguage::Auto,
+                Arc::new(AtomicBool::new(true)),
+            );
+            assert_eq!(
+                task.try_recv().unwrap().unwrap(),
+                cancelled_result(3, engine)
+            );
+        }
     }
 }

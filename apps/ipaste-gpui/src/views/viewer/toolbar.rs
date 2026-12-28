@@ -184,7 +184,7 @@ pub fn render_viewer_toolbar(
                     theme,
                     move |w, cx| on_copy(ViewerToolbarAction::Copy, w, cx),
                 ))
-                .when(!is_image, |el| {
+                .when(state.can_save(), |el| {
                     el.child(toolbar_btn(
                         "save",
                         strings.viewer_save,
@@ -224,6 +224,7 @@ fn toolbar_btn(
         theme.text_1
     };
     let mut el = div()
+        .debug_selector(move || icon_name.into())
         .h(px(28.))
         .px(px(10.))
         .rounded(px(CONTROL_RADIUS))

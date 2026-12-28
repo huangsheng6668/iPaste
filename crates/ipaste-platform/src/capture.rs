@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub const MIN_SELECTION_PHYSICAL: u32 = 8;
 pub const DEFAULT_MAX_SESSION_FRAME_BYTES: usize = 128 * 1024 * 1024;
 /// 逻辑原点换算出的物理原点与冻结帧物理原点的最大允许偏差（两轴都必须命中）。
-const FRAME_MATCH_TOLERANCE_PX: i32 = 2;
+const FRAME_MATCH_TOLERANCE_PX: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicalRect {
@@ -96,11 +96,18 @@ pub fn match_frame(
     logical_origin: (f32, f32),
     scale_factor: f32,
 ) -> Option<usize> {
+    if !scale_factor.is_finite()
+        || scale_factor <= 0.1
+        || !logical_origin.0.is_finite()
+        || !logical_origin.1.is_finite()
+    {
+        return None;
+    }
     let target_x = (logical_origin.0 * scale_factor).round() as i32;
     let target_y = (logical_origin.1 * scale_factor).round() as i32;
     frames.iter().position(|frame| {
-        (frame.physical_origin.0 - target_x).abs() <= FRAME_MATCH_TOLERANCE_PX
-            && (frame.physical_origin.1 - target_y).abs() <= FRAME_MATCH_TOLERANCE_PX
+        frame.physical_origin.0.abs_diff(target_x) <= FRAME_MATCH_TOLERANCE_PX
+            && frame.physical_origin.1.abs_diff(target_y) <= FRAME_MATCH_TOLERANCE_PX
     })
 }
 
@@ -112,7 +119,7 @@ pub fn normalize_selection(left: f64, top: f64, width: f64, height: f64) -> (f64
 }
 
 /// 逻辑像素选区 × 显示器缩放 → 显示器内物理像素矩形，clamp 到显示器边界。
-/// 原点向下取整、尺寸向上取整：宁可多截 1px，不丢边界文字。
+/// 分别向外取整左右边界。起点带有小数时，只对尺寸向上取整仍可能漏掉最后一列像素。
 pub fn to_physical_rect(
     selection: &LogicalSelection,
     scale_factor: f64,
@@ -130,10 +137,28 @@ pub fn to_physical_rect(
         selection.width,
         selection.height,
     );
-    let x = ((x * scale).floor().max(0.0) as u32).min(monitor_width);
-    let y = ((y * scale).floor().max(0.0) as u32).min(monitor_height);
-    let width = ((w * scale).ceil().max(0.0) as u32).min(monitor_width.saturating_sub(x));
-    let height = ((h * scale).ceil().max(0.0) as u32).min(monitor_height.saturating_sub(y));
+    let axis = |start: f64, length: f64, limit: u32| {
+        if !start.is_finite() || !length.is_finite() || length <= 0.0 {
+            return (0, 0);
+        }
+        // GPUI stores both endpoints and their difference as f32. Multiplying
+        // back by 125% can turn pixel 13 into 12.9999995. Snap only within
+        // the rounding error of that round trip, before rounding outwards.
+        let edge = |logical: f64| {
+            let value = logical * scale;
+            let nearest = value.round();
+            if (value - nearest).abs() <= f64::from(f32::EPSILON) * value.abs() {
+                nearest
+            } else {
+                value
+            }
+        };
+        let first = (edge(start).floor() as u32).min(limit);
+        let end = (edge(start + length).ceil() as u32).min(limit);
+        (first, end.saturating_sub(first))
+    };
+    let (x, width) = axis(x, w, monitor_width);
+    let (y, height) = axis(y, h, monitor_height);
     PhysicalRect {
         x,
         y,
@@ -181,7 +206,22 @@ impl ScreenshotCoordinator {
             return Err(CaptureError::NoDisplays);
         }
         let mut total_bytes = 0usize;
+        let mut display_ids = std::collections::HashSet::new();
         for frame in &frames {
+            // crop_selection locates the source by id. Never let a second
+            // display silently select pixels from the first one.
+            if frame.display_id.is_empty() || !display_ids.insert(&frame.display_id) {
+                return Err(CaptureError::DisplayTopologyChanged(
+                    frame.display_id.clone(),
+                ));
+            }
+            if frame.physical_size.0 == 0
+                || frame.physical_size.1 == 0
+                || !frame.scale_factor.is_finite()
+                || frame.scale_factor <= 0.1
+            {
+                return Err(CaptureError::InvalidFrameBuffer);
+            }
             let expected = frame
                 .expected_byte_len()
                 .ok_or(CaptureError::InvalidFrameBuffer)?;

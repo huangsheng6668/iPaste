@@ -1,5 +1,14 @@
 //! Primary UI GPUI 窗口级集成测试（在 TestAppContext 上验证主面板、查看器与设置窗口渲染与状态契约）。
 
+#[path = "primary_ui_windows/categories.rs"]
+mod categories;
+#[path = "primary_ui_windows/lifecycle.rs"]
+mod lifecycle;
+#[path = "primary_ui_windows/models.rs"]
+mod models;
+#[path = "primary_ui_windows/settings_writes.rs"]
+mod settings_writes;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -66,6 +75,20 @@ fn main_panel_virtualizes_large_page_and_switches_layout_geometry(cx: &mut TestA
         rendered > 0 && rendered < 40,
         "500 条记录的虚拟列表单帧不应构造全部离屏行，实际构造 {rendered} 行"
     );
+
+    for width in [420., 479., 480., 560., 720.] {
+        cx.simulate_resize(size(px(width), px(480.)));
+        cx.run_until_parked();
+        let list = cx.debug_bounds("panel-list").expect("列表应可见");
+        assert!(list.size.width >= px(160.) && list.size.height > px(0.));
+        if width < 480. {
+            assert!(list.size.width > px(width - 40.));
+        } else {
+            let inspector = cx.debug_bounds("panel-inspector").expect("检查器应可见");
+            assert!(list.origin.x + list.size.width <= inspector.origin.x);
+            assert!(inspector.origin.x + inspector.size.width <= px(width));
+        }
+    }
 
     // 验证 560×620 与 720×620 布局尺寸切换
     assert_eq!(
@@ -490,6 +513,9 @@ fn launch_options_parse_and_safe_data_dir_guard() {
     use ipaste_gpui::app::{assert_safe_isolated_data_dir, InitialWindow, LaunchOptions};
     use std::path::Path;
 
+    let login = LaunchOptions::parse(["--background"]).unwrap();
+    assert!(login.background && !login.is_isolated_preview());
+    assert!(!LaunchOptions::default().background);
     let opts = LaunchOptions::parse([
         "--data-dir",
         "fixture-dir",
@@ -500,7 +526,6 @@ fn launch_options_parse_and_safe_data_dir_guard() {
         "side",
         "--window",
         "settings",
-        "--bench-ready-exit",
     ])
     .expect("parse options");
     assert_eq!(opts.data_dir.as_deref(), Some(Path::new("fixture-dir")));
@@ -509,7 +534,53 @@ fn launch_options_parse_and_safe_data_dir_guard() {
     assert!(opts.frameless);
     assert_eq!(opts.layout_override, Some(PanelLayout::Side));
     assert_eq!(opts.initial_window, InitialWindow::Settings);
-    assert!(opts.bench_ready_exit);
+    assert!(!opts.bench_ready_exit);
+    for flag in ["--bench-ready-exit", "--bench-offscreen"] {
+        let bench = LaunchOptions::parse([flag]).unwrap();
+        assert!(bench.is_isolated_preview());
+        assert_eq!(bench.bench_ready_exit, flag == "--bench-ready-exit");
+        assert_eq!(bench.bench_offscreen, flag == "--bench-offscreen");
+        assert!(LaunchOptions::parse([flag, "--window", "settings"]).is_err());
+    }
+    assert!(LaunchOptions::parse(["--bench-ready-exit", "--bench-offscreen"]).is_err());
+    let reopen = LaunchOptions::parse(["--bench-offscreen", "--reopen"]).unwrap();
+    assert!(reopen.is_isolated_preview() && reopen.bench_reopen_count == 1);
+    let interactions = [
+        "--bench-offscreen",
+        "--interactions",
+        "--data-dir",
+        "fixture-dir",
+    ];
+    let bench = LaunchOptions::parse(interactions).unwrap();
+    assert!(bench.bench_interactions && bench.is_isolated_preview());
+    assert!(LaunchOptions::parse(["--interactions"]).is_err());
+    assert!(LaunchOptions::parse(["--bench-offscreen", "--interactions"]).is_err());
+    for flag in ["--reopen", "--seed-demo", "--bench-ready-exit"] {
+        assert!(LaunchOptions::parse(interactions.into_iter().chain([flag])).is_err());
+    }
+    assert!(LaunchOptions::parse(["--reuse"]).is_err());
+    assert!(LaunchOptions::parse(["--bench-offscreen", "--reuse"]).is_err());
+    assert!(LaunchOptions::parse(["--reuse", "--reopen"]).is_err());
+    assert!(LaunchOptions::parse(interactions.into_iter().chain(["--reuse"])).is_err());
+    let reuse = LaunchOptions::parse(["--bench-offscreen", "--reuse", "--reopen"]).unwrap();
+    assert!(reuse.bench_reuse && reuse.is_isolated_preview());
+    assert_eq!(reuse.bench_reopen_count, 1);
+    let count = ["--bench-offscreen", "--reopen-count"];
+    for value in ["1", "500", "2000"] {
+        let opts = LaunchOptions::parse(count.into_iter().chain([value])).unwrap();
+        assert!(opts.is_isolated_preview());
+        assert_eq!(opts.bench_reopen_count, value.parse::<u32>().unwrap());
+    }
+    for value in ["0", "-1", "2001", "3.5", "x"] {
+        assert!(LaunchOptions::parse(count.into_iter().chain([value])).is_err());
+    }
+    assert!(LaunchOptions::parse(count).is_err());
+    assert!(LaunchOptions::parse(["--reopen-count", "100"]).is_err());
+    for flag in ["--reopen", "--interactions"] {
+        assert!(LaunchOptions::parse(count.into_iter().chain(["2", flag])).is_err());
+    }
+    assert!(LaunchOptions::parse(["--reopen"]).is_err());
+    assert!(LaunchOptions::parse(["--bench-ready-exit", "--reopen"]).is_err());
 
     assert!(LaunchOptions::parse(["--unknown"]).is_err());
 
@@ -744,6 +815,17 @@ fn settings_window_persists_data_ocr_shortcuts_and_refreshes_permissions(cx: &mu
     });
     wait_for_condition(scx, |scx| {
         scx.read(|app| settings.read(app).bootstrap_loaded)
+    });
+
+    // Isolated previews cannot inspect or change the real login item.
+    for requested in [None, Some(true), Some(false)] {
+        assert_eq!(commands.autostart(requested).recv().unwrap(), None);
+    }
+    wait_for_condition(scx, |v| {
+        v.read(|a| {
+            settings.read(a).login_item
+                == ipaste_gpui::views::settings::general::LoginItem::Unavailable
+        })
     });
 
     // 数据与保留：自定义天数与追加复制超时持久化，非法值被拒绝
@@ -1224,6 +1306,39 @@ fn main_panel_paginates_across_multiple_pages_via_scroll_and_page_down(cx: &mut 
         Some(129)
     );
 
+    let refresh_deep_page = |pcx: &mut VisualTestContext| {
+        let (selected, top) = pcx.read(|app| {
+            let s = &panel.read(app).state;
+            (
+                s.selected_id.clone(),
+                s.row_id(s.scroll_anchor).unwrap().to_owned(),
+            )
+        });
+        pcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.process_events(
+                    vec![ipaste_core::events::AppEvent::ListRefreshRequested { generation: 3 }],
+                    false,
+                    None,
+                    window,
+                    cx,
+                );
+            })
+        });
+        wait_for_condition(pcx, |pcx| pcx.read(|app| !panel.read(app).state.loading));
+        pcx.read(|app| {
+            let s = &panel.read(app).state;
+            assert_eq!(s.selected_id, selected, "后台刷新不能切换已选中的条目");
+            assert_eq!(
+                s.row_id(s.scroll_anchor),
+                Some(top.as_str()),
+                "应保留首个可见条目"
+            );
+            assert_eq!(s.row_count(), 130);
+        });
+    };
+    refresh_deep_page(pcx);
+
     // 搜索结果同样支持追加分页（80 -> 130）而不丢失第一页
     pcx.update(|window, cx| {
         panel.update(cx, |p, cx| {
@@ -1252,8 +1367,114 @@ fn main_panel_paginates_across_multiple_pages_via_scroll_and_page_down(cx: &mut 
         })
     });
     assert_eq!(pcx.read(|app| panel.read(app).state.page.clips.len()), 130);
+    pcx.update(|w, cx| {
+        panel.update(cx, |p, cx| {
+            let id = p.state.row_id(116).unwrap().to_owned();
+            p.dispatch_and_run(PanelEvent::SelectItem(id), w, cx);
+            p.scroll_list_by(12, w, cx);
+        })
+    });
+    refresh_deep_page(pcx);
 
+    // A large sync can push the old selection beyond the refreshed prefix.
+    // Do not redirect the next shortcut to the first new row.
+    let original = pcx.read(|app| panel.read(app).state.row_id(129).unwrap().to_owned());
+    pcx.update(|w, cx| {
+        panel.update(cx, |p, cx| {
+            let id = p.state.row_id(129).unwrap().to_owned();
+            p.dispatch_and_run(PanelEvent::SelectItem(id), w, cx);
+        })
+    });
+    let seed = Store::open(
+        app_ctx.paths().store_paths(),
+        Arc::new(InMemoryCredentialStore::new()),
+    )
+    .unwrap();
+    seed.connect()
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<110)
+         INSERT INTO clips(id,clip_type,content_hash,preview_text,text,last_captured_at)
+         SELECT 'batch-'||i,'text','batch-hash-'||i,'paginate-clip-batch','paginate-clip-batch-'||i,
+         '2099-01-01T00:00:00Z' FROM seq",
+        )
+        .unwrap();
+    pcx.update(|window, cx| {
+        panel.update(cx, |p, cx| {
+            p.dispatch_and_run(PanelEvent::Refresh, window, cx)
+        })
+    });
+    wait_for_condition(pcx, |pcx| pcx.read(|app| !panel.read(app).state.loading));
+    pcx.update(|_, cx| {
+        panel.update(cx, |p, cx| {
+            assert_eq!(p.state.page.total_count, 240);
+            assert!(p.state.page.has_more);
+            assert!(p.state.selected_id.is_none());
+            for cmd in [
+                PanelCommand::Delete,
+                PanelCommand::Activate,
+                PanelCommand::Copy,
+            ] {
+                assert!(p.dispatch(PanelEvent::Command(cmd), cx).is_empty());
+            }
+        })
+    });
+    // A second refresh must not silently select the first row either.
+    pcx.update(|w, cx| panel.update(cx, |p, cx| p.dispatch_and_run(PanelEvent::Refresh, w, cx)));
+    wait_for_condition(pcx, |v| v.read(|app| !panel.read(app).state.loading));
+    assert!(pcx.read(|app| panel.read(app).state.selected_id.is_none()));
+    pcx.update(|w, cx| {
+        panel.update(cx, |p, cx| {
+            p.dispatch_and_run(PanelEvent::LoadMoreHistory, w, cx)
+        })
+    });
+    wait_for_condition(pcx, |v| v.read(|app| !panel.read(app).state.loading_more));
+    assert_eq!(
+        pcx.read(|app| panel.read(app).state.selected_id.clone()),
+        Some(original)
+    );
     app_ctx.shutdown();
+}
+
+#[gpui::test]
+fn rapid_reopen_releases_old_panels_even_with_queries_in_flight(cx: &mut TestAppContext) {
+    use gpui::{AppContext, VisualTestContext, WindowOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let app = ipaste_gpui::app::start_preview_context(dir.path().to_owned()).unwrap();
+    let commands = app.commands();
+    commands.seed_demo_if_empty().recv().unwrap();
+    let mut closed = Vec::new();
+    let mut inputs = Vec::new();
+    for i in 0..100 {
+        let win = cx
+            .update(|app| {
+                app.open_window(WindowOptions::default(), |w, app| {
+                    app.new(|cx| MainPanelWindow::new(Some(commands.clone()), w, cx))
+                })
+            })
+            .unwrap();
+        let panel = win.root(cx).unwrap();
+        closed.push(panel.downgrade());
+        inputs.push(cx.update(|cx| panel.read(cx).search_input.downgrade()));
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|w, cx| {
+            panel.update(cx, |p, cx| {
+                p.dispatch_and_run(PanelEvent::SearchTextChanged(format!("gone-{i}")), w, cx)
+            });
+            w.remove_window();
+        });
+    }
+    let (panel, vcx) =
+        cx.add_window_view(|w, cx| MainPanelWindow::new(Some(commands.clone()), w, cx));
+    wait_for_condition(vcx, |v| v.read(|a| !panel.read(a).state.loading));
+    vcx.run_until_parked();
+    assert!(closed.iter().all(|old| old.upgrade().is_none()));
+    assert!(inputs.iter().all(|old| old.upgrade().is_none()));
+    let batch = vec![ipaste_core::events::AppEvent::ListRefreshRequested { generation: 100 }];
+    vcx.update(|w, cx| panel.update(cx, |p, cx| p.process_events(batch, false, None, w, cx)));
+    wait_for_condition(vcx, |v| v.read(|a| !panel.read(a).state.loading));
+    assert_eq!(vcx.read(|a| panel.read(a).state.row_count()), 8);
+    app.shutdown();
 }
 
 #[gpui::test]
@@ -1463,6 +1684,13 @@ fn clipboard_image_renders_in_inspector_and_viewer_supports_zoom_rotate_copy(
     });
     pcx.run_until_parked();
 
+    commands
+        .update_settings(ipaste_core::model::SettingsPatch {
+            language: Some(ipaste_core::model::Language::En),
+            ..Default::default()
+        })
+        .recv()
+        .unwrap();
     // 打开查看器并加载图片，验证解码、缩放、旋转、重置与复制链路
     let (viewer, vcx) = cx.add_window_view(|window, cx| {
         ClipViewerWindow::new_with_commands(Some(commands.clone()), window, cx)
@@ -1502,6 +1730,19 @@ fn clipboard_image_renders_in_inspector_and_viewer_supports_zoom_rotate_copy(
         assert!(v.image_error.is_none());
     });
 
+    // 反复旋转后，旧渲染图应随换帧释放。
+    for _ in 0..8 {
+        let old = vcx.read(|app| Arc::downgrade(viewer.read(app).render_image.as_ref().unwrap()));
+        vcx.update(|_, cx| {
+            viewer.update(cx, |v, cx| {
+                v.dispatch(ViewerEvent::RotateClockwise, cx);
+            })
+        });
+        wait_for_condition(vcx, |v| v.read(|a| !viewer.read(a).image_loading));
+        redraw(vcx);
+        assert!(old.upgrade().is_none());
+    }
+
     // 放大并顺时针旋转 90°，验证旋转后宽高互换为 32x64
     vcx.update(|_window, cx| {
         viewer.update(cx, |v, cx| {
@@ -1529,6 +1770,87 @@ fn clipboard_image_renders_in_inspector_and_viewer_supports_zoom_rotate_copy(
         assert_eq!(v.pan_offset, (0.0, 0.0));
         assert!(v.state.error.is_none());
     });
+
+    wait_for_condition(vcx, |v| {
+        v.read(|app| viewer.read(app).language == ipaste_core::model::Language::En)
+    });
+    // 图片按用户当前选择的语言送入结果窗，不复制、不创建额外历史。
+    commands
+        .update_ocr_language_preference("ja".into())
+        .recv()
+        .unwrap();
+    vcx.simulate_resize(size(px(420.), px(480.)));
+    redraw(vcx);
+    let cloud = vcx.debug_bounds("viewer-ocr-cloud").unwrap();
+    vcx.simulate_click(cloud.center(), Modifiers::default());
+    wait_for_condition(vcx, |v| {
+        v.read(|app| {
+            viewer.read(app).state.error.as_deref()
+                == Some("Configure cloud OCR in Settings first.")
+        })
+    });
+    assert!(vcx.read(|app| app
+        .windows()
+        .iter()
+        .all(|h| h.downcast::<OcrResultWindow>().is_none())));
+    redraw(vcx);
+    #[cfg(not(windows))]
+    assert!(vcx.debug_bounds("viewer-ocr-local").is_none());
+    #[cfg(windows)]
+    {
+        let local = vcx.debug_bounds("viewer-ocr-local").unwrap();
+        let cloud = vcx.debug_bounds("viewer-ocr-cloud").unwrap();
+        assert!(local.right() <= cloud.left() && cloud.right() <= px(420.));
+        vcx.simulate_click(local.center(), Modifiers::default());
+        vcx.simulate_keystrokes("o");
+        wait_for_condition(vcx, |v| {
+            v.read(|app| {
+                app.windows()
+                    .iter()
+                    .filter_map(|h| h.downcast::<OcrResultWindow>())
+                    .any(|h| h.read(app).is_ok_and(|view| view.missing_models))
+            })
+        });
+        let (result_window, generation) = vcx.read(|app| {
+            let results: Vec<_> = app
+                .windows()
+                .iter()
+                .filter_map(|h| h.downcast::<OcrResultWindow>())
+                .collect();
+            assert_eq!(results.len(), 1);
+            let state = &results[0].read(app).unwrap().state;
+            assert_eq!(state.item_id.as_deref(), Some(inserted.id.as_str()));
+            assert_eq!(state.selected_language, OcrLanguage::Ja);
+            assert_eq!(state.selected_engine, OcrEngineId::Local);
+            assert!(!state.auto_copy_on_complete);
+            assert!(state.last_clipboard_write.is_none());
+            (results[0], state.generation)
+        });
+        // 失败后允许原窗重试，后续请求不会再开第二个结果窗口。
+        vcx.simulate_keystrokes("o");
+        wait_for_condition(vcx, |v| {
+            v.read(|app| {
+                let result = result_window.read(app).unwrap();
+                result.state.generation == generation + 1 && result.missing_models
+            })
+        });
+        assert!(vcx.read(|app| viewer.read(app).state.error.is_none()));
+    }
+    assert_eq!(commands.snapshot().recv().unwrap().page.total_count, 1);
+
+    // Closing must release the displayed frame even if another entity handle
+    // still exists. A later load must not reuse the old image.
+    let old = vcx.read(|app| Arc::downgrade(viewer.read(app).render_image.as_ref().unwrap()));
+    vcx.update(|_, cx| {
+        viewer.update(cx, |v, cx| {
+            v.dispatch(ViewerEvent::RequestClose, cx);
+            assert!(v.render_image.is_none());
+            assert!(v.rendered_size.is_none());
+            assert!(!v.image_loading);
+        });
+    });
+    redraw(vcx);
+    assert!(old.upgrade().is_none());
 
     // 不存在的图片路径必须优雅降级为错误态，不 panic
     let mut missing_item = inserted;
@@ -1567,6 +1889,70 @@ fn clipboard_image_renders_in_inspector_and_viewer_supports_zoom_rotate_copy(
     assert!(vcx.read(|app| viewer.read(app).render_image.is_none()));
 
     app_ctx.shutdown();
+}
+
+#[gpui::test]
+fn pause_capture_tracks_tray_state_and_survives_reopening_panel(cx: &mut TestAppContext) {
+    cx.update(ipaste_gpui::bind_keys);
+    let dir = tempfile::tempdir().unwrap();
+    let app = ipaste_gpui::app::start_preview_context(dir.path().to_owned()).unwrap();
+    let sync = app.sync();
+    sync.set_append_copy(true);
+    let (panel, win) =
+        cx.add_window_view(|w, cx| MainPanelWindow::new(Some(app.commands()), w, cx));
+    wait_for_condition(win, |v| v.read(|a| !panel.read(a).state.loading));
+    win.simulate_resize(size(px(420.), px(480.)));
+    redraw(win);
+    let button = win.debug_bounds("panel-capture").unwrap();
+    win.simulate_click(button.center(), Modifiers::default());
+    win.run_until_parked();
+    assert!(sync.capture_paused());
+    assert!(!sync.append_enabled());
+    assert!(!win.read(|a| panel.read(a).state.is_listening));
+    win.update(|w, _| w.remove_window());
+    win.run_until_parked();
+    let (again, win) =
+        cx.add_window_view(|w, cx| MainPanelWindow::new(Some(app.commands()), w, cx));
+    wait_for_condition(win, |v| v.read(|a| !again.read(a).state.loading));
+    assert!(!win.read(|a| again.read(a).state.is_listening));
+    win.simulate_keystrokes("ctrl-shift-p");
+    assert!(!sync.capture_paused());
+    let resumed = win.read(|a| again.read(a).state.toast.clone());
+    sync.set_capture_paused(true);
+    win.update(|w, cx| again.update(cx, |p, cx| p.process_events(vec![], false, None, w, cx)));
+    assert!(!win.read(|a| again.read(a).state.is_listening));
+    let paused = win.read(|a| again.read(a).state.toast.clone());
+    assert!(
+        paused.is_some() && paused != resumed,
+        "tray changes must replace a stale status"
+    );
+}
+
+#[gpui::test]
+fn viewer_ocr_ignores_late_missing_model_and_never_auto_copies(cx: &mut TestAppContext) {
+    let (result, win) = cx.add_window_view(OcrResultWindow::new);
+    win.update(|_, cx| {
+        result.update(cx, |r, cx| {
+            r.start_for_viewer(vec![], "saved-image".into(), OcrLanguage::Ja, cx);
+            let mut old = ocr_completed(r.state.generation, "");
+            old.error = Some(ipaste_ocr::types::OcrError::ModelNotInstalled);
+            r.dispatch(OcrUiEvent::SelectLanguage(OcrLanguage::En), cx);
+            r.dispatch(OcrUiEvent::RecognitionCompleted(old), cx);
+            assert!(!r.missing_models);
+            assert!(r.state.recognizing);
+            assert!(r
+                .dispatch(
+                    OcrUiEvent::RecognitionCompleted(ocr_completed(
+                        r.state.generation,
+                        "recognized"
+                    )),
+                    cx
+                )
+                .is_empty());
+            assert_eq!(r.state.text, "recognized");
+            assert!(r.state.last_clipboard_write.is_none());
+        })
+    });
 }
 
 /// 记录 sink 收到的结果（每个手势应恰好投递一次）。
@@ -1713,6 +2099,12 @@ fn ocr_result_window_shows_text_and_copies_once(cx: &mut TestAppContext) {
                     "hello".to_string()
                 )]
             );
+            assert!(w
+                .dispatch(
+                    OcrUiEvent::RecognitionCompleted(ocr_completed(generation, "duplicate")),
+                    cx,
+                )
+                .is_empty());
         });
     });
     wcx.run_until_parked();
@@ -1963,7 +2355,8 @@ fn missing_models_error_offers_settings(cx: &mut TestAppContext) {
         wcx.debug_bounds("ocr-result-open-settings").is_some(),
         "未安装模型时应显示「打开设置」"
     );
-    assert!(wcx.debug_bounds("ocr-result-copy").is_some());
+    assert!(wcx.debug_bounds("ocr-result-copy").is_none());
+    assert!(wcx.debug_bounds("ocr-result-retry").is_some());
 }
 
 /// 结果窗三段布局（标题行 / 正文 / 操作栏）在 640×520 内依次堆叠、互不重叠，
@@ -2088,6 +2481,7 @@ fn missing_models_state_is_typed_not_text_matched(cx: &mut TestAppContext) {
             assert!(!w.missing_models, "EngineFailed 不是缺模型");
 
             // 文案相同但来自截图失败的 show_error ⇒ 不是缺模型
+            w.start_for_screenshot(vec![1, 2, 3], cx);
             w.dispatch(
                 OcrUiEvent::RecognitionCompleted({
                     let mut r = ocr_completed(w.state.generation, "");
@@ -2113,8 +2507,14 @@ fn ocr_result_controls_are_reachable_by_tab(cx: &mut TestAppContext) {
     let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
     wcx.simulate_resize(size(px(640.), px(520.)));
     wcx.run_until_parked();
-    // 测试用构造函数不自动聚焦；与 `open_ocr_result_window` 一致先聚焦根视图
-    wcx.update(|window, cx| w.update(cx, |w, _cx| w.focus_root(window)));
+    wcx.update(|window, cx| {
+        w.update(cx, |w, cx| {
+            w.start_for_screenshot(vec![1], cx);
+            let result = ocr_completed(w.state.generation, "ready");
+            w.dispatch(OcrUiEvent::RecognitionCompleted(result), cx);
+            w.focus_root(window);
+        })
+    });
 
     let focused_id = |wcx: &mut gpui::VisualTestContext| {
         wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx))
@@ -2191,7 +2591,7 @@ fn ocr_result_missing_models_action_buttons_follow_visual_tab_order(cx: &mut Tes
             Some("language-en"),
             Some("language-ja"),
             Some("open-settings"),
-            Some("copy"),
+            Some("retry"),
             Some("close"),
         ]
     );
@@ -2204,6 +2604,106 @@ fn ocr_result_missing_models_action_buttons_follow_visual_tab_order(cx: &mut Tes
 }
 
 /// Task 9 修复 3：键盘激活已聚焦的「关闭」等同点击——关闭窗口并置位在途取消标志。
+#[gpui::test]
+fn ocr_result_selectors_fit_inside_the_header(cx: &mut TestAppContext) {
+    let (_view, wcx) = cx.add_window_view(OcrResultWindow::new);
+    for width in [640., 360., 320.] {
+        wcx.simulate_resize(size(px(width), px(460.)));
+        redraw(wcx);
+        let header = wcx.debug_bounds("ocr-result-title-row").unwrap();
+        let controls = [
+            "ocr-engine-Local",
+            "ocr-engine-Manga",
+            "ocr-engine-Openai",
+            "language-auto",
+            "language-zh-Hans",
+            "language-zh-Hant",
+            "language-en",
+            "language-ja",
+        ];
+        let bounds = controls.map(|name| {
+            wcx.debug_bounds(name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        });
+        for (i, rect) in bounds.iter().enumerate() {
+            assert!(
+                rect.left() >= header.left()
+                    && rect.right() <= header.right()
+                    && rect.bottom() <= header.bottom(),
+                "{width} {} out of bounds: {rect:?} in {header:?}",
+                controls[i]
+            );
+            for (j, other) in bounds[..i].iter().enumerate() {
+                assert!(
+                    !rect.intersects(other),
+                    "{width} {} overlaps {}: {rect:?} {other:?}",
+                    controls[i],
+                    controls[j]
+                );
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn ocr_keyboard_cancel_and_retry_keep_the_image_and_ignore_stale_results(cx: &mut TestAppContext) {
+    let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
+    wcx.simulate_resize(size(px(360.), px(460.)));
+    wcx.update(|window, cx| {
+        w.update(cx, |w, cx| {
+            w.start_for_viewer(vec![1], "viewer".into(), OcrLanguage::Ja, cx);
+            w.start_for_screenshot_with_id(vec![2], "shot".into(), cx);
+            assert!(w.state.auto_copy_on_complete);
+            window.focus(&w.focus.action[1]);
+        })
+    });
+    wcx.run_until_parked();
+    let (generation, flag) = wcx.read(|app| {
+        let view = w.read(app);
+        (view.state.generation, view.in_flight_cancel().unwrap())
+    });
+    assert!(wcx.debug_bounds("ocr-result-cancel").is_some());
+    wcx.simulate_keystrokes("enter");
+    wcx.run_until_parked();
+    assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+    assert!(wcx.read(|app| w.read(app).state.cancelled));
+    assert_eq!(
+        wcx.update(|window, cx| w.read(cx).focused_control_id(window, cx)),
+        Some("retry")
+    );
+    let retry = wcx.debug_bounds("ocr-result-retry").unwrap();
+    let close = wcx.debug_bounds("ocr-result-close").unwrap();
+    assert!(retry.left() >= px(0.) && retry.right() <= close.left() && close.right() <= px(360.));
+    wcx.simulate_keystrokes("enter");
+    wcx.run_until_parked();
+    wcx.update(|_, cx| {
+        w.update(cx, |w, cx| {
+            assert!(w.state.recognizing && !w.state.cancelled);
+            assert_eq!(w.state.item_id.as_deref(), Some("shot"));
+            let next = w.state.generation;
+            assert!(next > generation);
+            assert!(w
+                .dispatch(
+                    OcrUiEvent::RecognitionCompleted(ocr_completed(generation, "late")),
+                    cx
+                )
+                .is_empty());
+            assert!(w.state.recognizing && w.state.text.is_empty());
+            assert_eq!(
+                w.dispatch(
+                    OcrUiEvent::RecognitionCompleted(ocr_completed(next, "current")),
+                    cx
+                ),
+                vec![ipaste_gpui::ocr_state::OcrUiEffect::WriteClipboard(
+                    "current".into()
+                )]
+            );
+        })
+    });
+    wcx.run_until_parked();
+    assert!(wcx.debug_bounds("ocr-result-copy").is_some());
+}
+
 #[gpui::test]
 fn keyboard_activation_of_focused_close_cancels_recognition(cx: &mut TestAppContext) {
     let (w, wcx) = cx.add_window_view(OcrResultWindow::new);
@@ -2368,9 +2868,346 @@ fn settings_ocr_section_shows_model_card(cx: &mut TestAppContext) {
             win.handle_ocr_action(OcrAction::RemoveModels, window, cx);
             assert_eq!(win.model_install_state, ModelInstallState::ConfirmRemove);
             win.handle_ocr_action(OcrAction::RemoveModels, window, cx);
-            // 无命令层：StartRemove 无法派发 Removed，确认态保持
-            assert_eq!(win.model_install_state, ModelInstallState::ConfirmRemove);
+            // 删除尚未完成时不接受第三次请求。
+            assert_eq!(win.model_install_state, ModelInstallState::Removing);
+            win.handle_ocr_action(OcrAction::RemoveModels, window, cx);
+            assert_eq!(win.model_install_state, ModelInstallState::Removing);
             win.set_model_install_state(ModelInstallState::Ready(status(true)), cx);
         });
     });
+}
+
+#[gpui::test]
+fn switching_category_must_not_delete_old_selection(cx: &mut TestAppContext) {
+    use ipaste_gpui::keyboard::PanelCommand as Cmd;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = ipaste_gpui::app::start_preview_context(dir.path().to_owned()).unwrap();
+    let commands = app.commands();
+    commands.seed_demo_if_empty().recv().unwrap();
+    let (view, vcx) =
+        cx.add_window_view(|w, cx| MainPanelWindow::new(Some(commands.clone()), w, cx));
+    wait_for_condition(vcx, |v| {
+        v.read(|app| view.read(app).state.categories.len() == 2)
+    });
+    let categories = vcx.read(|app| view.read(app).state.categories.clone());
+    let read_items = |i: usize| {
+        commands
+            .list_category_items(categories[i].id.clone())
+            .recv()
+            .unwrap()
+    };
+    let before = (read_items(0), read_items(1));
+    assert_eq!((before.0.len(), before.1.len()), (1, 1));
+    let select = |index| PanelEvent::Command(Cmd::SelectCategoryIndex { index });
+    vcx.update(|w, cx| {
+        view.update(cx, |p, cx| p.dispatch_and_run(select(1), w, cx));
+    });
+    wait_for_condition(vcx, |v| {
+        v.read(|app| view.read(app).state.selected_id.as_ref() == Some(&before.0[0].id))
+    });
+    vcx.update(|w, cx| {
+        view.update(cx, |p, cx| {
+            p.dispatch_and_run(select(2), w, cx);
+            assert!(p.state.loading);
+            p.dispatch_and_run(PanelEvent::Command(Cmd::Delete), w, cx);
+        });
+    });
+    assert_eq!((read_items(0), read_items(1)), before);
+    // Switch straight back to A before the result for B reaches the window.
+    vcx.update(|w, cx| {
+        view.update(cx, |p, cx| {
+            p.dispatch_and_run(select(1), w, cx);
+            for cmd in [Cmd::Delete, Cmd::Copy, Cmd::Activate, Cmd::OpenViewer] {
+                assert!(p.dispatch(PanelEvent::Command(cmd), cx).is_empty());
+            }
+        })
+    });
+    wait_for_condition(vcx, |v| v.read(|app| !view.read(app).state.loading));
+    assert_eq!(
+        vcx.read(|a| view.read(a).state.selected_id.clone()),
+        Some(before.0[0].id.clone())
+    );
+    vcx.update(|w, cx| {
+        view.update(cx, |p, cx| {
+            p.dispatch_and_run(PanelEvent::Command(Cmd::Delete), w, cx)
+        });
+    });
+    wait_for_condition(vcx, |v| v.read(|a| view.read(a).state.row_count() == 0));
+    assert!(read_items(0).is_empty());
+    assert_eq!(read_items(1), before.1);
+    assert_eq!(
+        commands
+            .get_item(
+                before.0[0].clip_snapshot_id.clone(),
+                CollectionKind::History
+            )
+            .recv()
+            .unwrap()
+            .unwrap()
+            .text,
+        before.0[0].text
+    );
+    app.shutdown();
+}
+
+#[gpui::test]
+fn saving_before_load_must_preserve_text(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = ipaste_gpui::app::start_preview_context(dir.path().to_owned()).unwrap();
+    let commands = app.commands();
+    commands.seed_demo_if_empty().recv().unwrap();
+    let item = commands
+        .snapshot()
+        .recv()
+        .unwrap()
+        .page
+        .clips
+        .into_iter()
+        .find(|c| c.clip_type == "text" && !c.text.is_empty())
+        .unwrap();
+    let (view, vcx) = cx.add_window_view(|w, cx| {
+        ClipViewerWindow::new_with_commands(Some(commands.clone()), w, cx)
+    });
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.dispatch(
+                ViewerEvent::Open(ViewerHandoff {
+                    item_id: item.id.clone(),
+                    collection: CollectionKind::History,
+                    original_history_id: Some(item.id.clone()),
+                    request_id: 1,
+                }),
+                cx,
+            );
+            assert!(v.state.loading);
+        });
+    });
+    vcx.simulate_keystrokes("ctrl-s");
+    vcx.run_until_parked();
+    let after = commands
+        .get_item(item.id.clone(), CollectionKind::History)
+        .recv()
+        .unwrap()
+        .unwrap();
+    app.shutdown();
+    assert_eq!(after, item);
+}
+
+#[gpui::test]
+fn category_search_and_fallback_keep_snapshot_identity(cx: &mut TestAppContext) {
+    use ipaste_gpui::keyboard::PanelCommand as Cmd;
+    use ipaste_gpui::main_panel_state::{PanelCollection, PanelEffect};
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = ipaste_gpui::app::start_preview_context(dir.path().to_owned()).unwrap();
+    let commands = app.commands();
+    commands.seed_demo_if_empty().recv().unwrap();
+    let snapshot = commands.snapshot().recv().unwrap();
+    let cat = snapshot.categories[0].id.clone();
+    let saved = commands
+        .list_category_items(cat.clone())
+        .recv()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let term = saved.text.clone();
+    assert!(commands
+        .delete_clip(saved.clip_snapshot_id.clone())
+        .recv()
+        .unwrap());
+    let shared = commands.sync().unwrap();
+    shared.set_append_copy(true);
+    let (view, vcx) =
+        cx.add_window_view(|w, cx| MainPanelWindow::new(Some(commands.clone()), w, cx));
+    wait_for_condition(vcx, |v| v.read(|app| !view.read(app).state.loading));
+    assert!(vcx.read(|app| view.read(app).state.is_append_copy_enabled));
+    let run = |vcx: &mut gpui::VisualTestContext, ev| {
+        vcx.update(|w, cx| view.update(cx, |p, cx| p.dispatch_and_run(ev, w, cx)));
+        wait_for_condition(vcx, |v| v.read(|app| !view.read(app).state.loading));
+    };
+    run(
+        vcx,
+        PanelEvent::Command(Cmd::SelectCategoryIndex { index: 1 }),
+    );
+    run(vcx, PanelEvent::SearchTextChanged("no-such-token".into()));
+    assert_eq!(vcx.read(|app| view.read(app).state.row_count()), 0);
+    run(vcx, PanelEvent::SearchTextChanged(term));
+    assert_eq!(vcx.read(|app| view.read(app).state.row_count()), 1);
+    run(
+        vcx,
+        PanelEvent::Command(Cmd::SelectCategoryIndex { index: 0 }),
+    );
+    let effects = vcx.update(|_, cx| {
+        view.update(cx, |p, cx| {
+            p.dispatch(PanelEvent::Command(Cmd::OpenViewer), cx)
+        })
+    });
+    assert_eq!(
+        effects,
+        vec![PanelEffect::OpenViewer {
+            id: saved.id.clone(),
+            collection: PanelCollection::Category { id: cat }
+        }]
+    );
+    commands
+        .update_clip_content(saved.id, CollectionKind::Category, "fresh".into())
+        .recv()
+        .unwrap();
+    vcx.update(|w, cx| {
+        view.update(cx, |p, cx| {
+            p.process_events(app.subscribe().drain(), false, None, w, cx)
+        })
+    });
+    wait_for_condition(vcx, |v| v.read(|app| !view.read(app).state.loading));
+    assert_eq!(vcx.read(|app| view.read(app).state.row_count()), 0);
+    app.shutdown();
+}
+
+#[gpui::test]
+fn panel_ime_commit_cancel_and_refresh_keep_search_in_sync(cx: &mut TestAppContext) {
+    use gpui::{EntityInputHandler, Focusable};
+    cx.update(ipaste_gpui::bind_keys);
+    let dir = tempfile::tempdir().unwrap();
+    let app = ipaste_gpui::app::start_preview_context(dir.path().to_owned()).unwrap();
+    let cmds = app.commands();
+    cmds.seed_demo_if_empty().recv().unwrap();
+    let (panel, vcx) = cx.add_window_view(|w, cx| MainPanelWindow::new(Some(cmds.clone()), w, cx));
+    wait_for_condition(vcx, |v| v.read(|app| !panel.read(app).state.loading));
+    let input = vcx.read(|a| panel.read(a).search_input.clone());
+    let before = cmds.snapshot().recv().unwrap().page;
+    vcx.update(|w, cx| {
+        w.focus(&input.read(cx).focus_handle(cx));
+        input.update(cx, |i, cx| {
+            i.replace_and_mark_text_in_range(None, "输入中", None, w, cx)
+        });
+        panel.update(cx, |p, cx| p.dispatch_and_run(PanelEvent::Refresh, w, cx));
+    });
+    wait_for_condition(vcx, |v| v.read(|a| !panel.read(a).state.loading));
+    assert!(vcx.read(|a| input.read(a).is_composing()));
+    vcx.simulate_keystrokes("enter backspace delete");
+    vcx.run_until_parked();
+    assert!(vcx.read(|a| input.read(a).is_composing()));
+    assert_eq!(cmds.snapshot().recv().unwrap().page, before);
+    vcx.update(|w, cx| input.update(cx, |i, cx| i.unmark_text(w, cx)));
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|a| panel.read(a).state.search_text.clone()),
+        "输入中"
+    );
+    vcx.update(|w, cx| {
+        input.update(cx, |i, cx| {
+            i.replace_and_mark_text_in_range(Some(0..2), "拼音", None, w, cx)
+        })
+    });
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert_eq!(vcx.read(|a| input.read(a).text().to_owned()), "输入中");
+    assert_eq!(
+        vcx.read(|a| panel.read(a).state.search_text.clone()),
+        "输入中"
+    );
+    app.shutdown();
+}
+
+#[gpui::test]
+fn viewer_multiline_edits_save_only_the_snapshot(cx: &mut TestAppContext) {
+    use gpui::Focusable;
+    cx.update(ipaste_gpui::bind_keys);
+    let dir = tempfile::tempdir().unwrap();
+    let app = ipaste_gpui::app::start_preview_context(dir.path().to_owned()).unwrap();
+    let cmds = app.commands();
+    cmds.seed_demo_if_empty().recv().unwrap();
+    let category = cmds.snapshot().recv().unwrap().categories[0].id.clone();
+    let saved = cmds
+        .list_category_items(category)
+        .recv()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let (view, vcx) =
+        cx.add_window_view(|w, cx| ClipViewerWindow::new_with_commands(Some(cmds.clone()), w, cx));
+    vcx.update(|w, cx| {
+        view.update(cx, |v, cx| {
+            v.dispatch(
+                ViewerEvent::Open(ViewerHandoff {
+                    item_id: saved.id.clone(),
+                    collection: CollectionKind::Category,
+                    original_history_id: None,
+                    request_id: 1,
+                }),
+                cx,
+            );
+            let result = cmds
+                .get_item(saved.id.clone(), CollectionKind::Category)
+                .recv();
+            v.dispatch(
+                ViewerEvent::ItemLoaded {
+                    request_id: 1,
+                    result,
+                },
+                cx,
+            );
+            w.focus(&v.editor.read(cx).focus_handle(cx));
+        })
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("enter a b c");
+    vcx.run_until_parked();
+    use gpui::EntityInputHandler;
+    vcx.update(|w, cx| {
+        view.read(cx).editor.clone().update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "かな", None, w, cx);
+        })
+    });
+    vcx.simulate_keystrokes("ctrl-s");
+    vcx.run_until_parked();
+    assert_eq!(
+        cmds.get_item(saved.id.clone(), CollectionKind::Category)
+            .recv()
+            .unwrap()
+            .unwrap()
+            .text,
+        saved.text
+    );
+    vcx.update(|w, cx| {
+        view.read(cx)
+            .editor
+            .clone()
+            .update(cx, |input, cx| input.unmark_text(w, cx))
+    });
+    vcx.run_until_parked();
+    let expected = format!("{}\nabcかな", saved.text);
+    assert_eq!(
+        vcx.read(|app| view.read(app).state.draft_text.clone()),
+        expected
+    );
+    for width in [420., 720.] {
+        vcx.simulate_resize(size(px(width), px(480.)));
+        vcx.run_until_parked();
+        let save = vcx.debug_bounds("save").expect("编辑后保存按钮应可见");
+        let body = vcx.debug_bounds("viewer-text-body").expect("正文区应可见");
+        assert!(save.origin.x >= px(0.) && save.origin.x + save.size.width <= px(width));
+        assert!(save.origin.y + save.size.height <= body.origin.y);
+        assert!(body.size.height > px(0.) && body.origin.y + body.size.height <= px(480.));
+    }
+    vcx.simulate_keystrokes("ctrl-s");
+    wait_for_condition(vcx, |v| v.read(|app| !view.read(app).state.is_dirty));
+    assert_eq!(
+        cmds.get_item(saved.id, CollectionKind::Category)
+            .recv()
+            .unwrap()
+            .unwrap()
+            .text,
+        expected
+    );
+    assert_eq!(
+        cmds.get_item(saved.clip_snapshot_id, CollectionKind::History)
+            .recv()
+            .unwrap()
+            .unwrap()
+            .text,
+        saved.text
+    );
+    app.shutdown();
 }

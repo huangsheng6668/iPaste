@@ -19,11 +19,13 @@ struct EventQueueInner {
 #[derive(Clone, Debug)]
 pub struct EventBus {
     inner: Arc<Mutex<EventQueueInner>>,
+    wakeup: Arc<tokio::sync::Notify>,
 }
 
 impl EventBus {
     pub fn new(capacity: usize) -> Self {
         Self {
+            wakeup: Arc::default(),
             inner: Arc::new(Mutex::new(EventQueueInner {
                 capacity: capacity.max(1),
                 queue: VecDeque::new(),
@@ -33,7 +35,17 @@ impl EventBus {
         }
     }
 
+    /// A single permit is enough: the app drains all queues after waking.
+    pub fn wakeup(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.wakeup)
+    }
+
     pub fn publish(&self, event: AppEvent) {
+        self.enqueue(event);
+        self.wakeup.notify_one();
+    }
+
+    fn enqueue(&self, event: AppEvent) {
         let Ok(mut guard) = self.inner.lock() else {
             return;
         };

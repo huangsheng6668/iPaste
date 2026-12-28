@@ -6,7 +6,12 @@ use crate::assets::icon;
 use crate::format::is_code_snippet;
 use crate::theme::{mono_font_family, ThemeTokens, CARD_RADIUS};
 
-pub fn render_text_editor(draft_text: &str, theme: ThemeTokens) -> impl IntoElement {
+pub fn render_text_editor(
+    draft_text: &str,
+    input: Option<gpui::Entity<crate::TextInputWindow>>,
+    focused: bool,
+    theme: ThemeTokens,
+) -> impl IntoElement {
     let lines = draft_text.lines().count().max(1);
     let chars = draft_text.chars().count();
     let bytes = draft_text.len();
@@ -20,11 +25,19 @@ pub fn render_text_editor(draft_text: &str, theme: ThemeTokens) -> impl IntoElem
         .text_size(px(if code_like { 12.5 } else { 13.5 }))
         .line_height(px(21.))
         .text_color(theme.text_1)
-        .overflow_hidden();
+        .id("viewer-text-body")
+        .debug_selector(|| "viewer-text-body".into())
+        .overflow_y_scroll();
 
     if code_like {
         content = content.font_family(mono_font_family());
     }
+
+    let content = if let Some(input) = input {
+        content.child(input)
+    } else {
+        content.child(draft_text.to_owned())
+    };
 
     div()
         .flex_1()
@@ -42,7 +55,11 @@ pub fn render_text_editor(draft_text: &str, theme: ThemeTokens) -> impl IntoElem
                 .min_h(px(0.))
                 .rounded(px(CARD_RADIUS))
                 .border_1()
-                .border_color(theme.border_hairline)
+                .border_color(if focused {
+                    theme.border_accent
+                } else {
+                    theme.border_hairline
+                })
                 .bg(theme.surface)
                 .flex()
                 .flex_col()
@@ -88,11 +105,7 @@ pub fn render_text_editor(draft_text: &str, theme: ThemeTokens) -> impl IntoElem
                                 .child("UTF-8 · Inert"),
                         ),
                 )
-                .child(content.child(if draft_text.is_empty() {
-                    "(Empty clip)".to_string()
-                } else {
-                    draft_text.to_string()
-                }))
+                .child(content)
                 .child(
                     div()
                         .w_full()

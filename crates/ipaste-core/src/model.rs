@@ -11,8 +11,6 @@ pub enum CollectionKind {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub enum PanelOpenBehavior {
     History,
     LastSelected,
@@ -41,8 +39,6 @@ impl PanelOpenBehavior {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub enum PanelLayout {
     Top,
     Side,
@@ -71,8 +67,6 @@ impl PanelLayout {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub enum OcrMode {
     Fast,
     Best,
@@ -101,8 +95,6 @@ impl OcrMode {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub enum OcrEngine {
     Local,
     Manga,
@@ -133,8 +125,6 @@ impl OcrEngine {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub enum Language {
     #[serde(rename = "system")]
     System,
@@ -189,8 +179,6 @@ impl Language {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub struct ClipItem {
     pub id: String,
     pub clip_type: String,
@@ -206,8 +194,6 @@ pub struct ClipItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub struct ClipPage {
     pub clips: Vec<ClipItem>,
     pub has_more: bool,
@@ -219,8 +205,6 @@ pub struct ClipPage {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub struct Category {
     pub id: String,
     pub name: String,
@@ -232,8 +216,6 @@ pub struct Category {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub struct CategoryItem {
     pub id: String,
     pub category_id: String,
@@ -252,8 +234,6 @@ pub struct CategoryItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub struct CategoryHitGroup {
     pub category: Category,
     pub items: Vec<CategoryItem>,
@@ -261,8 +241,6 @@ pub struct CategoryHitGroup {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub enum SearchResult {
     History { page: ClipPage },
     CategoryHits { groups: Vec<CategoryHitGroup> },
@@ -270,8 +248,6 @@ pub enum SearchResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub struct CloudSettings {
     pub api_address: String,
     /// 面向 UI 始终为脱敏掩码或空串；明文永不通过公开 DTO 返回。
@@ -282,8 +258,6 @@ pub struct CloudSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub struct CloudOcrPromptMessage {
     pub role: String,
     pub content: String,
@@ -304,8 +278,6 @@ pub fn default_openai_ocr_prompts() -> Vec<CloudOcrPromptMessage> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub struct OpenaiOcrProfile {
     pub id: String,
     pub name: String,
@@ -320,8 +292,6 @@ pub struct OpenaiOcrProfile {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub struct CloudOcrSettings {
     pub openai_base_url: String,
     pub openai_model: String,
@@ -335,8 +305,6 @@ pub struct CloudOcrSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub struct AppSettings {
     pub shortcut: String,
     pub ocr_shortcut: String,
@@ -393,8 +361,6 @@ pub struct CapturedClipboardItem {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts-rs", ts(export))]
 pub enum AutoSyncMode {
     Off,
     TextOnly,

@@ -20,6 +20,9 @@ pub struct OcrResultStrings {
     pub title: &'static str,
     pub recognizing: &'static str,
     pub empty: &'static str,
+    pub cancelled: &'static str,
+    pub cancel: &'static str,
+    pub retry: &'static str,
     pub copy: &'static str,
     pub close: &'static str,
     pub open_settings: &'static str,
@@ -31,6 +34,9 @@ pub fn ocr_result_strings(zh: bool) -> OcrResultStrings {
             title: "OCR 结果",
             recognizing: "识别中…",
             empty: "未识别到文字",
+            cancelled: "已取消识别",
+            cancel: "取消识别",
+            retry: "重试",
             copy: "复制",
             close: "关闭",
             open_settings: "打开设置",
@@ -40,6 +46,9 @@ pub fn ocr_result_strings(zh: bool) -> OcrResultStrings {
             title: "OCR Result",
             recognizing: "Recognizing…",
             empty: "No text recognized",
+            cancelled: "Recognition cancelled",
+            cancel: "Cancel",
+            retry: "Retry",
             copy: "Copy",
             close: "Close",
             open_settings: "Open Settings",
@@ -54,8 +63,20 @@ pub type ResultPanelCallback = Rc<dyn Fn(OcrResultPanelAction, &mut Window, &mut
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OcrResultPanelAction {
     Copy,
+    Cancel,
+    Retry,
     Close,
     OpenSettings,
+}
+
+fn primary_action(state: &OcrUiState) -> OcrResultPanelAction {
+    if state.recognizing {
+        OcrResultPanelAction::Cancel
+    } else if state.item_id.is_some() && state.text.is_empty() {
+        OcrResultPanelAction::Retry
+    } else {
+        OcrResultPanelAction::Copy
+    }
 }
 
 /// 只读结果展示（查看器内嵌面板：无操作栏、不可聚焦）。
@@ -63,6 +84,8 @@ pub fn render_result_display(state: &OcrUiState, theme: ThemeTokens) -> impl Int
     let strings = ocr_result_strings(true);
     let body = if state.recognizing {
         strings.recognizing.to_string()
+    } else if state.cancelled {
+        strings.cancelled.to_string()
     } else if let Some(ref err) = state.error {
         err.clone()
     } else if state.text.is_empty() {
@@ -128,7 +151,10 @@ pub fn activatable(
             let key = event.keystroke.key.as_str();
             if key.eq_ignore_ascii_case("enter") || key == "space" {
                 cx.stop_propagation();
-                on_key(window, cx);
+                // 长按不能连续触发操作，尤其不能自动越过模型删除的二次确认。
+                if !event.is_held {
+                    on_key(window, cx);
+                }
             }
         })
         .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
@@ -144,7 +170,7 @@ pub fn activatable(
 }
 
 /// 结果窗所有可聚焦控件的焦点句柄。Tab 顺序与视觉顺序一致：
-/// 引擎（仅已接线）→ 语言 → 打开设置（仅缺模型时）→ 复制 → 关闭。
+/// 引擎（仅已接线）→ 语言 → 打开设置（仅缺模型时）→ 取消、重试或复制 → 关闭。
 #[derive(Clone)]
 pub struct OcrResultFocusHandles {
     /// 根视图：Esc 关闭。
@@ -153,7 +179,7 @@ pub struct OcrResultFocusHandles {
     pub engine: [FocusHandle; 3],
     /// 顺序同 [`OcrLanguage::ALL`]。
     pub language: Vec<FocusHandle>,
-    /// 顺序：打开设置、复制、关闭。
+    /// 顺序：打开设置、当前主操作、关闭。
     pub action: [FocusHandle; 3],
 }
 
@@ -169,10 +195,19 @@ impl OcrResultFocusHandles {
 
     /// 当前聚焦控件的稳定名称（焦点环渲染与测试共用），例如
     /// `engine-Local` / `language-en` / `open-settings` / `copy` / `close` / `root`。
-    pub fn focused_id(&self, focused: Option<&FocusHandle>) -> Option<&'static str> {
+    pub fn focused_id(
+        &self,
+        focused: Option<&FocusHandle>,
+        state: &OcrUiState,
+    ) -> Option<&'static str> {
         let target = focused?;
         const ENGINES: [&str; 3] = ["engine-Local", "engine-Manga", "engine-Openai"];
-        const ACTIONS: [&str; 3] = ["open-settings", "copy", "close"];
+        let primary = match primary_action(state) {
+            OcrResultPanelAction::Cancel => "cancel",
+            OcrResultPanelAction::Retry => "retry",
+            _ => "copy",
+        };
+        let actions = ["open-settings", primary, "close"];
         if let Some(i) = self.engine.iter().position(|h| h == target) {
             return Some(ENGINES[i]);
         }
@@ -180,7 +215,7 @@ impl OcrResultFocusHandles {
             return Some(OcrLanguage::ALL[i].control_id());
         }
         if let Some(i) = self.action.iter().position(|h| h == target) {
-            return Some(ACTIONS[i]);
+            return Some(actions[i]);
         }
         (target == &self.root).then_some("root")
     }
@@ -312,6 +347,8 @@ pub fn render_result_panel(
     let is_error = state.error.is_some();
     let body = if state.recognizing {
         strings.recognizing.to_string()
+    } else if state.cancelled {
+        strings.cancelled.to_string()
     } else if let Some(ref err) = state.error {
         err.clone()
     } else if state.text.is_empty() {
@@ -329,8 +366,15 @@ pub fn render_result_panel(
     };
     let show_open_settings = !state.recognizing && missing_models;
     // 「打开设置」只在缺模型时渲染：其后的按钮 Tab 序号相应前移，保持连续
-    let copy_tab = first_tab_index + usize::from(show_open_settings);
+    let primary_tab = first_tab_index + usize::from(show_open_settings);
     let button_focus = &focus.action;
+    let show_primary = state.item_id.is_some();
+    let action = primary_action(state);
+    let (id, label, icon_name) = match action {
+        OcrResultPanelAction::Cancel => ("ocr-result-cancel", strings.cancel, "x"),
+        OcrResultPanelAction::Retry => ("ocr-result-retry", strings.retry, "refresh-cw"),
+        _ => ("ocr-result-copy", strings.copy, "copy"),
+    };
 
     div()
         .w_full()
@@ -383,20 +427,22 @@ pub fn render_result_panel(
                         theme,
                     ))
                 })
-                .child(action_button(
-                    ActionButton {
-                        id: "ocr-result-copy",
-                        label: strings.copy,
-                        icon_name: "copy",
-                        primary: true,
-                        focus: button_focus[1].clone(),
-                        tab_index: copy_tab,
-                        focused: focused.as_ref() == Some(&button_focus[1]),
-                        on_action: Rc::clone(&on_action),
-                        action: OcrResultPanelAction::Copy,
-                    },
-                    theme,
-                ))
+                .when(show_primary, |row| {
+                    row.child(action_button(
+                        ActionButton {
+                            id,
+                            label,
+                            icon_name,
+                            primary: true,
+                            focus: button_focus[1].clone(),
+                            tab_index: primary_tab,
+                            focused: focused.as_ref() == Some(&button_focus[1]),
+                            on_action: Rc::clone(&on_action),
+                            action,
+                        },
+                        theme,
+                    ))
+                })
                 .child(action_button(
                     ActionButton {
                         id: "ocr-result-close",
@@ -404,7 +450,7 @@ pub fn render_result_panel(
                         icon_name: "x",
                         primary: false,
                         focus: button_focus[2].clone(),
-                        tab_index: copy_tab + 1,
+                        tab_index: primary_tab + usize::from(show_primary),
                         focused: focused.as_ref() == Some(&button_focus[2]),
                         on_action: Rc::clone(&on_action),
                         action: OcrResultPanelAction::Close,

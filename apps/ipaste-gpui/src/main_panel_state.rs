@@ -14,6 +14,8 @@ use ipaste_core::model::{
 use crate::keyboard::PanelCommand;
 use crate::search::TypeFilter;
 
+pub(crate) const HISTORY_PAGE_LIMIT: usize = 80;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PanelCollection {
     #[default]
@@ -115,31 +117,67 @@ impl MainPanelState {
     }
 
     /// 由 `selected_id` 实时派生当前选中位置。
-    pub fn selected_index(&self) -> Option<usize> {
-        let id = self.selected_id.as_deref()?;
-        self.visible_ids().iter().position(|x| x == id)
+    pub fn row_count(&self) -> usize {
+        match self.collection {
+            PanelCollection::Category { .. } => self.category_items.len(),
+            PanelCollection::History if self.fallback_groups.is_empty() => self.page.clips.len(),
+            PanelCollection::History => self.fallback_groups.iter().map(|g| g.items.len()).sum(),
+        }
     }
 
-    /// 在列表变化后按不变量修复选中项：若原 ID 仍在可见列表则保持不变，否则选就近项。
-    pub fn reconcile_selection(&mut self, previous_index: Option<usize>) {
-        let ids = self.visible_ids();
-        if ids.is_empty() {
-            self.selected_id = None;
-            return;
+    pub fn snapshot_at(&self, mut index: usize) -> Option<&CategoryItem> {
+        if matches!(self.collection, PanelCollection::Category { .. }) {
+            return self.category_items.get(index);
         }
-        if let Some(ref cur) = self.selected_id {
-            if ids.iter().any(|id| id == cur) {
-                return;
+        for group in &self.fallback_groups {
+            if index < group.items.len() {
+                return group.items.get(index);
             }
+            index -= group.items.len();
         }
-        let target_idx = previous_index.unwrap_or(0).min(ids.len().saturating_sub(1));
-        self.selected_id = Some(ids[target_idx].clone());
+        None
+    }
+
+    pub fn row_id(&self, index: usize) -> Option<&str> {
+        if self.collection == PanelCollection::History && self.fallback_groups.is_empty() {
+            self.page.clips.get(index).map(|c| c.id.as_str())
+        } else {
+            self.snapshot_at(index).map(|i| i.id.as_str())
+        }
+    }
+
+    pub fn selected_index(&self) -> Option<usize> {
+        self.row_index(self.selected_id.as_deref()?)
+    }
+
+    pub(crate) fn row_index(&self, id: &str) -> Option<usize> {
+        match self.collection {
+            PanelCollection::Category { .. } => self.category_items.iter().position(|i| i.id == id),
+            PanelCollection::History if self.fallback_groups.is_empty() => {
+                self.page.clips.iter().position(|i| i.id == id)
+            }
+            PanelCollection::History => self
+                .fallback_groups
+                .iter()
+                .flat_map(|g| &g.items)
+                .position(|i| i.id == id),
+        }
+    }
+
+    pub fn reconcile_selection(&mut self, previous_index: Option<usize>) {
+        if self.selected_index().is_none() {
+            let index = previous_index
+                .unwrap_or(0)
+                .min(self.row_count().saturating_sub(1));
+            self.selected_id = self.row_id(index).map(str::to_owned);
+        }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelEvent {
     SearchTextChanged(String),
+    Refresh,
     SelectItem(String),
     SetTypeFilter(TypeFilter),
     Command(PanelCommand),
@@ -169,7 +207,10 @@ pub enum PanelEvent {
     RowRemoved {
         id: String,
     },
-    LoadError(String),
+    LoadError {
+        request_id: u64,
+        message: String,
+    },
     ActionToast(String),
     DismissToast,
     BeginCategoryDrag {
@@ -205,6 +246,7 @@ pub enum PanelEffect {
     QueryCategory {
         request_id: u64,
         category_id: String,
+        search: String,
     },
     FocusSearchInput,
     HidePanel,
@@ -225,28 +267,76 @@ pub enum PanelEffect {
         collection: PanelCollection,
     },
     PersistCategoryOrder {
+        original: Vec<String>,
         order: Vec<String>,
     },
 }
 
+/// A different query invalidates all actions on the old selection. Paging is separate.
+fn query_current(state: &mut MainPanelState) -> Vec<PanelEffect> {
+    state.search_request_id = state.search_request_id.wrapping_add(1);
+    state.loading = true;
+    state.loading_more = false;
+    state.error = None;
+    state.quick_preview = QuickPreviewState::default();
+    let request_id = state.search_request_id;
+    let search = state.search_text.clone();
+    vec![match &state.collection {
+        PanelCollection::History => PanelEffect::QueryHistory {
+            request_id,
+            offset: 0,
+            search,
+            type_filter: state.type_filter,
+        },
+        PanelCollection::Category { id } => PanelEffect::QueryCategory {
+            request_id,
+            category_id: id.clone(),
+            search,
+        },
+    }]
+}
+
+impl MainPanelState {
+    /// The history tab can also show saved snapshots after a search miss.
+    pub(crate) fn selected_source(&self) -> Option<PanelCollection> {
+        if self.loading || self.error.is_some() {
+            return None;
+        }
+        let selected = self.selected_id.as_ref()?;
+        match &self.collection {
+            PanelCollection::History if self.fallback_groups.is_empty() => self
+                .page
+                .clips
+                .iter()
+                .any(|c| c.id == *selected)
+                .then_some(PanelCollection::History),
+            PanelCollection::History => self
+                .fallback_groups
+                .iter()
+                .flat_map(|g| &g.items)
+                .find(|i| i.id == *selected)
+                .map(|i| PanelCollection::Category {
+                    id: i.category_id.clone(),
+                }),
+            PanelCollection::Category { id } => self
+                .category_items
+                .iter()
+                .any(|i| i.id == *selected && i.category_id == *id)
+                .then(|| self.collection.clone()),
+        }
+    }
+}
+
 pub fn reduce_panel(state: &mut MainPanelState, event: PanelEvent) -> Vec<PanelEffect> {
     match event {
+        PanelEvent::Refresh => query_current(state),
         PanelEvent::SearchTextChanged(text) => {
+            state.selected_id = None;
             state.search_text = text;
-            state.search_request_id = state.search_request_id.wrapping_add(1);
-            state.loading = true;
-            state.loading_more = false;
-            state.error = None;
-            state.quick_preview.pending_item_id = None;
-            vec![PanelEffect::QueryHistory {
-                request_id: state.search_request_id,
-                offset: 0,
-                search: state.search_text.clone(),
-                type_filter: state.type_filter,
-            }]
+            query_current(state)
         }
         PanelEvent::SelectItem(id) => {
-            if state.visible_ids().iter().any(|x| x == &id) {
+            if !state.loading && state.row_index(&id).is_some() {
                 state.selected_id = Some(id);
                 state.quick_preview.pending_item_id = None;
             }
@@ -256,17 +346,11 @@ pub fn reduce_panel(state: &mut MainPanelState, event: PanelEvent) -> Vec<PanelE
             if state.type_filter == filter {
                 return Vec::new();
             }
+            if !matches!(state.collection, PanelCollection::History) {
+                return Vec::new();
+            }
             state.type_filter = filter;
-            state.search_request_id = state.search_request_id.wrapping_add(1);
-            state.loading = true;
-            state.loading_more = false;
-            state.error = None;
-            vec![PanelEffect::QueryHistory {
-                request_id: state.search_request_id,
-                offset: 0,
-                search: state.search_text.clone(),
-                type_filter: state.type_filter,
-            }]
+            query_current(state)
         }
         PanelEvent::Command(cmd) => reduce_command(state, cmd),
         PanelEvent::LoadMoreHistory => trigger_load_more(state),
@@ -312,7 +396,6 @@ pub fn reduce_panel(state: &mut MainPanelState, event: PanelEvent) -> Vec<PanelE
                     } else {
                         state.page = page;
                         state.scroll_anchor = 0;
-                        state.selected_id = None;
                     }
                 }
                 SearchResult::CategoryHits { groups } => {
@@ -323,7 +406,8 @@ pub fn reduce_panel(state: &mut MainPanelState, event: PanelEvent) -> Vec<PanelE
                         state.page.has_more = false;
                         state.page.total_count = 0;
                         state.scroll_anchor = 0;
-                        state.selected_id = None;
+                        state.page.text_count = 0;
+                        state.page.image_count = 0;
                         state.fallback_groups = groups;
                     }
                 }
@@ -344,11 +428,13 @@ pub fn reduce_panel(state: &mut MainPanelState, event: PanelEvent) -> Vec<PanelE
             }
             let prev_idx = state.selected_index();
             state.loading = false;
+            state.error = None;
             state.category_items = items;
             state.reconcile_selection(prev_idx);
             Vec::new()
         }
         PanelEvent::CategoriesLoaded { categories } => {
+            state.drag = None;
             state.category_order = categories.iter().map(|c| c.id.clone()).collect();
             state.categories = categories;
             // 若当前所选分类已被删除，回退到历史
@@ -363,9 +449,46 @@ pub fn reduce_panel(state: &mut MainPanelState, event: PanelEvent) -> Vec<PanelE
         }
         PanelEvent::ClipCapturedAtTop { clip, total_count } => {
             let prev_idx = state.selected_index();
-            state.page.clips.retain(|c| c.id != clip.id);
-            state.page.clips.insert(0, clip);
+            let added = total_count > state.page.all_count;
             state.page.all_count = total_count;
+            if state.search_text.trim().is_empty() {
+                if added {
+                    if clip.clip_type == "image" {
+                        state.page.image_count += 1;
+                    } else {
+                        state.page.text_count += 1;
+                    }
+                }
+                if crate::search::matches_type(&clip.clip_type, state.type_filter) {
+                    if added {
+                        state.page.total_count += 1;
+                    }
+                    // 常驻面板只保留已加载的页。新捕获可以更新列表，只有用户翻页才扩展容量。
+                    let rows = &mut state.page.clips;
+                    let limit = rows.len().max(HISTORY_PAGE_LIMIT);
+                    rows.retain(|c| c.id != clip.id);
+                    let index = if clip.is_pinned {
+                        0
+                    } else {
+                        rows.partition_point(|item| item.is_pinned)
+                    };
+                    if rows.len() == limit {
+                        state.page.has_more = true;
+                        // 整页都是置顶条目时，新的普通条目应留在下一页。
+                        if index == limit {
+                            return Vec::new();
+                        }
+                        rows.pop();
+                    }
+                    rows.insert(index, clip);
+                    if prev_idx.is_some() && state.selected_index().is_none() {
+                        // 选中行被推入下一页，不能把删除或粘贴改指向其他条目。
+                        state.selected_id = None;
+                        state.quick_preview = QuickPreviewState::default();
+                        return Vec::new();
+                    }
+                }
+            }
             state.reconcile_selection(prev_idx);
             Vec::new()
         }
@@ -392,10 +515,21 @@ pub fn reduce_panel(state: &mut MainPanelState, event: PanelEvent) -> Vec<PanelE
             state.reconcile_selection(prev_idx);
             Vec::new()
         }
-        PanelEvent::LoadError(msg) => {
-            state.loading = false;
-            state.loading_more = false;
-            state.error = Some(msg);
+        PanelEvent::LoadError {
+            request_id,
+            message: msg,
+        } => {
+            if request_id != state.search_request_id {
+                return Vec::new();
+            }
+            if state.loading_more {
+                // Only the next page failed. The existing rows still belong to the current scope.
+                state.loading_more = false;
+                state.toast = Some(msg);
+            } else {
+                state.loading = false;
+                state.error = Some(msg);
+            }
             Vec::new()
         }
         PanelEvent::ActionToast(msg) => {
@@ -439,8 +573,10 @@ pub fn reduce_panel(state: &mut MainPanelState, event: PanelEvent) -> Vec<PanelE
         }
         PanelEvent::CommitCategoryDrag => {
             if let Some(drag) = state.drag.take() {
-                state.category_order = drag.working_order.clone();
+                // Keep navigation on the committed order until the write completes.
+                state.category_order = drag.original_order.clone();
                 return vec![PanelEffect::PersistCategoryOrder {
+                    original: drag.original_order,
                     order: drag.working_order,
                 }];
             }
@@ -486,6 +622,7 @@ fn can_load_more_history(state: &MainPanelState) -> bool {
     matches!(state.collection, PanelCollection::History)
         && state.fallback_groups.is_empty()
         && state.page.has_more
+        && state.error.is_none()
         && !state.loading
         && !state.loading_more
 }
@@ -506,18 +643,27 @@ fn trigger_load_more(state: &mut MainPanelState) -> Vec<PanelEffect> {
 }
 
 fn merge_history_page(current: &mut ClipPage, incoming: ClipPage) {
-    let incoming_empty = incoming.clips.is_empty();
-    let prev_len = current.clips.len();
-    let mut merged = std::mem::take(&mut current.clips);
-    for clip in incoming.clips {
-        if !merged.iter().any(|c| c.id == clip.id) {
-            merged.push(clip);
+    // Keep the deduplication set bounded by one incoming page, even after
+    // scrolling through thousands of rows. The first copy of each ID wins.
+    let mut pending: std::collections::HashSet<_> =
+        incoming.clips.iter().map(|c| c.id.clone()).collect();
+    for clip in &current.clips {
+        pending.remove(&clip.id);
+        if pending.is_empty() {
+            break;
         }
     }
-    let appended_any = merged.len() > prev_len;
+    let appended_any = !pending.is_empty();
+    let mut merged = std::mem::take(&mut current.clips);
+    merged.extend(
+        incoming
+            .clips
+            .into_iter()
+            .filter(|clip| pending.remove(&clip.id)),
+    );
     *current = ClipPage {
         clips: merged,
-        has_more: incoming.has_more && !incoming_empty && appended_any,
+        has_more: incoming.has_more && appended_any,
         ..incoming
     };
 }
@@ -525,8 +671,8 @@ fn merge_history_page(current: &mut ClipPage, incoming: ClipPage) {
 fn reduce_command(state: &mut MainPanelState, cmd: PanelCommand) -> Vec<PanelEffect> {
     match cmd {
         PanelCommand::Move { delta } => {
-            let ids = state.visible_ids();
-            if ids.is_empty() {
+            let len = state.row_count();
+            if len == 0 {
                 state.selected_id = None;
                 return Vec::new();
             }
@@ -535,88 +681,58 @@ fn reduce_command(state: &mut MainPanelState, cmd: PanelCommand) -> Vec<PanelEff
             let has_more_history = matches!(state.collection, PanelCollection::History)
                 && state.fallback_groups.is_empty()
                 && state.page.has_more;
-            let next = if has_more_history && delta > 0 && raw_next >= ids.len() as i32 {
+            let next = if has_more_history && delta > 0 && raw_next >= len as i32 {
                 // 仍有下一页时向下到达末尾不回绕到顶部，停留在末尾并立即加载下一页
-                ids.len().saturating_sub(1)
+                len.saturating_sub(1)
             } else {
-                raw_next.rem_euclid(ids.len() as i32) as usize
+                raw_next.rem_euclid(len as i32) as usize
             };
-            state.selected_id = Some(ids[next].clone());
+            state.selected_id = state.row_id(next).map(str::to_owned);
             state.quick_preview.pending_item_id = None;
-            if delta > 0 && next.saturating_add(10) >= ids.len() {
+            if delta > 0 && next.saturating_add(10) >= len {
                 return trigger_load_more(state);
             }
             Vec::new()
         }
         PanelCommand::PageMove { delta } => {
-            let ids = state.visible_ids();
-            if ids.is_empty() {
+            let len = state.row_count();
+            if len == 0 {
                 state.selected_id = None;
                 return Vec::new();
             }
             let step = state.page_step.max(1) as i32;
             let cur = state.selected_index().unwrap_or(0) as i32;
-            let next = (cur + delta.saturating_mul(step))
-                .clamp(0, ids.len().saturating_sub(1) as i32) as usize;
-            state.selected_id = Some(ids[next].clone());
+            let next =
+                (cur + delta.saturating_mul(step)).clamp(0, len.saturating_sub(1) as i32) as usize;
+            state.selected_id = state.row_id(next).map(str::to_owned);
             state.quick_preview.pending_item_id = None;
-            if delta > 0 && next.saturating_add(10) >= ids.len() {
+            if delta > 0 && next.saturating_add(10) >= len {
                 return trigger_load_more(state);
             }
             Vec::new()
         }
-        PanelCommand::Activate => {
-            if state.loading {
-                // 新查询结果尚未到达前不得用旧选中项误执行 Enter
+        PanelCommand::Activate
+        | PanelCommand::Copy
+        | PanelCommand::Delete
+        | PanelCommand::OpenViewer => {
+            let Some(collection) = state.selected_source() else {
                 return Vec::new();
-            }
+            };
             let Some(id) = state.selected_id.clone() else {
                 return Vec::new();
             };
-            vec![PanelEffect::ActivateItem {
-                id,
-                collection: state.collection.clone(),
+            vec![match cmd {
+                PanelCommand::Activate => PanelEffect::ActivateItem { id, collection },
+                PanelCommand::Copy => PanelEffect::CopyItem { id, collection },
+                PanelCommand::Delete => PanelEffect::DeleteItem { id, collection },
+                PanelCommand::OpenViewer => PanelEffect::OpenViewer { id, collection },
+                _ => unreachable!(),
             }]
         }
-        PanelCommand::Copy => {
-            let Some(id) = state.selected_id.clone() else {
-                return Vec::new();
-            };
-            vec![PanelEffect::CopyItem {
-                id,
-                collection: state.collection.clone(),
-            }]
-        }
-        PanelCommand::Delete => {
-            let Some(id) = state.selected_id.clone() else {
-                return Vec::new();
-            };
-            vec![PanelEffect::DeleteItem {
-                id,
-                collection: state.collection.clone(),
-            }]
-        }
-        PanelCommand::OpenViewer => {
-            let Some(id) = state.selected_id.clone() else {
-                return Vec::new();
-            };
-            vec![PanelEffect::OpenViewer {
-                id,
-                collection: state.collection.clone(),
-            }]
-        }
-        PanelCommand::ToggleType { delta } => {
-            state.type_filter = state.type_filter.cycle(delta);
-            state.search_request_id = state.search_request_id.wrapping_add(1);
-            state.loading = true;
-            state.loading_more = false;
-            vec![PanelEffect::QueryHistory {
-                request_id: state.search_request_id,
-                offset: 0,
-                search: state.search_text.clone(),
-                type_filter: state.type_filter,
-            }]
-        }
+        PanelCommand::ToggleType { delta } => reduce_panel(
+            state,
+            PanelEvent::SetTypeFilter(state.type_filter.cycle(delta)),
+        ),
         PanelCommand::CycleCategory { delta } => {
             let total_tabs = 1 + state.category_order.len();
             let cur_tab = match &state.collection {
@@ -636,15 +752,7 @@ fn reduce_command(state: &mut MainPanelState, cmd: PanelCommand) -> Vec<PanelEff
         PanelCommand::Escape => {
             if !state.search_text.is_empty() {
                 state.search_text.clear();
-                state.search_request_id = state.search_request_id.wrapping_add(1);
-                state.loading = true;
-                state.loading_more = false;
-                vec![PanelEffect::QueryHistory {
-                    request_id: state.search_request_id,
-                    offset: 0,
-                    search: String::new(),
-                    type_filter: state.type_filter,
-                }]
+                query_current(state)
             } else {
                 vec![PanelEffect::HidePanel]
             }
@@ -654,35 +762,89 @@ fn reduce_command(state: &mut MainPanelState, cmd: PanelCommand) -> Vec<PanelEff
 }
 
 fn select_tab_by_index(state: &mut MainPanelState, index: usize) -> Vec<PanelEffect> {
-    if index == 0 {
-        state.collection = PanelCollection::History;
-        state.search_request_id = state.search_request_id.wrapping_add(1);
-        state.loading = true;
-        state.loading_more = false;
-        return vec![PanelEffect::QueryHistory {
-            request_id: state.search_request_id,
-            offset: 0,
-            search: state.search_text.clone(),
-            type_filter: state.type_filter,
-        }];
-    }
-    let Some(cat_id) = state.category_order.get(index - 1).cloned() else {
+    let collection = if index == 0 {
+        PanelCollection::History
+    } else if let Some(id) = state.category_order.get(index - 1) {
+        PanelCollection::Category { id: id.clone() }
+    } else {
         return Vec::new();
     };
-    state.collection = PanelCollection::Category { id: cat_id.clone() };
-    state.search_request_id = state.search_request_id.wrapping_add(1);
-    state.loading = true;
-    state.loading_more = false;
-    state.scroll_anchor = 0;
-    vec![PanelEffect::QueryCategory {
-        request_id: state.search_request_id,
-        category_id: cat_id,
-    }]
+    if collection != state.collection {
+        state.selected_id = None;
+        state.category_items.clear();
+        state.scroll_anchor = 0;
+    }
+    state.collection = collection;
+    query_current(state)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captures_preserve_the_pinned_prefix_and_selected_id() {
+        let mut state = MainPanelState::default();
+        let pinned = ClipItem {
+            is_pinned: true,
+            ..mk_clip("pinned")
+        };
+        for clip in [
+            pinned.clone(),
+            mk_clip("first"),
+            mk_clip("second"),
+            mk_clip("first"),
+        ] {
+            reduce_panel(
+                &mut state,
+                PanelEvent::ClipCapturedAtTop {
+                    clip,
+                    total_count: 3,
+                },
+            );
+        }
+        assert_eq!(state.row_id(0), Some("pinned"));
+        assert_eq!(state.row_id(1), Some("first"));
+        assert_eq!(state.row_id(2), Some("second"));
+        assert_eq!(state.selected_id.as_deref(), Some("pinned"));
+        reduce_panel(
+            &mut state,
+            PanelEvent::ClipCapturedAtTop {
+                clip: pinned,
+                total_count: 3,
+            },
+        );
+        assert_eq!(state.row_count(), 3);
+        assert_eq!(state.row_id(0), Some("pinned"));
+    }
+
+    #[test]
+    fn captures_at_a_full_pinned_page_preserve_order_and_next_offset() {
+        let mut state = MainPanelState::default();
+        let capture = |s: &mut MainPanelState, clip, total_count| {
+            reduce_panel(s, PanelEvent::ClipCapturedAtTop { clip, total_count });
+        };
+        for i in 0..HISTORY_PAGE_LIMIT {
+            let mut clip = mk_clip(&i.to_string());
+            clip.is_pinned = true;
+            capture(&mut state, clip, i + 1);
+        }
+        let first = state.page.clips[0].clone();
+        capture(&mut state, first, HISTORY_PAGE_LIMIT);
+        assert!(!state.page.has_more, "重复捕获不能产生空分页");
+        let ids = state.visible_ids();
+        capture(&mut state, mk_clip("normal"), HISTORY_PAGE_LIMIT + 1);
+        assert_eq!(state.visible_ids(), ids);
+        assert_eq!(state.page.total_count, HISTORY_PAGE_LIMIT + 1);
+        assert!(state.page.has_more);
+        assert!(matches!(
+            reduce_panel(&mut state, PanelEvent::LoadMoreHistory).as_slice(),
+            [PanelEffect::QueryHistory {
+                offset: HISTORY_PAGE_LIMIT,
+                ..
+            }]
+        ));
+    }
 
     fn mk_clip(id: &str) -> ClipItem {
         ClipItem {
@@ -708,6 +870,102 @@ mod tests {
             text_count: ids.len(),
             image_count: 0,
         }
+    }
+
+    #[test]
+    fn overlapping_pages_keep_the_first_copy_and_stop_when_nothing_is_new() {
+        let mut current = mk_page(&["old", "existing"]);
+        let mut incoming = mk_page(&["existing", "new", "new", "old", "last"]);
+        incoming.has_more = true;
+        incoming.clips[2].text = "second copy".into();
+        merge_history_page(&mut current, incoming.clone());
+        assert_eq!(
+            current.clips,
+            mk_page(&["old", "existing", "new", "last"]).clips
+        );
+        assert!(current.has_more);
+        merge_history_page(&mut current, incoming);
+        assert!(!current.has_more);
+        assert_eq!(current.clips.len(), 4);
+    }
+
+    #[test]
+    fn new_scope_blocks_old_actions_even_on_failure_but_not_during_paging() {
+        let mut s = MainPanelState {
+            page: mk_page(&["old"]),
+            selected_id: Some("old".into()),
+            loading_more: true,
+            ..Default::default()
+        };
+        let actions = [
+            PanelCommand::Delete,
+            PanelCommand::Copy,
+            PanelCommand::Activate,
+            PanelCommand::OpenViewer,
+        ];
+        for cmd in actions {
+            assert_eq!(reduce_panel(&mut s, PanelEvent::Command(cmd)).len(), 1);
+        }
+        reduce_panel(
+            &mut s,
+            PanelEvent::LoadError {
+                request_id: 0,
+                message: "next page".into(),
+            },
+        );
+        assert!(!s.loading_more && s.error.is_none());
+        assert_eq!(s.toast.as_deref(), Some("next page"));
+        assert_eq!(
+            reduce_panel(&mut s, PanelEvent::Command(PanelCommand::Copy)).len(),
+            1
+        );
+        reduce_panel(&mut s, PanelEvent::SearchTextChanged("new".into()));
+        reduce_panel(
+            &mut s,
+            PanelEvent::LoadError {
+                request_id: 0,
+                message: "late".into(),
+            },
+        );
+        assert!(s.loading && s.error.is_none());
+        for cmd in actions {
+            assert!(reduce_panel(&mut s, PanelEvent::Command(cmd)).is_empty());
+        }
+        reduce_panel(
+            &mut s,
+            PanelEvent::LoadError {
+                request_id: 1,
+                message: "current".into(),
+            },
+        );
+        assert!(!s.loading);
+        s.page.has_more = true;
+        assert!(reduce_panel(&mut s, PanelEvent::LoadMoreHistory).is_empty());
+        for cmd in actions {
+            assert!(reduce_panel(&mut s, PanelEvent::Command(cmd)).is_empty());
+        }
+    }
+
+    #[test]
+    fn filtered_capture_counts_only_new_content_and_respects_type() {
+        let mut s = MainPanelState {
+            type_filter: TypeFilter::Image,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            reduce_panel(
+                &mut s,
+                PanelEvent::ClipCapturedAtTop {
+                    clip: mk_clip("text"),
+                    total_count: 1,
+                },
+            );
+        }
+        assert!(s.visible_ids().is_empty());
+        assert_eq!(
+            (s.page.all_count, s.page.total_count, s.page.text_count),
+            (1, 0, 1)
+        );
     }
 
     #[test]
@@ -768,6 +1026,33 @@ mod tests {
         // 删除最后一项 "a" → None
         reduce_panel(&mut state, PanelEvent::RowRemoved { id: "a".into() });
         assert_eq!(state.selected_id, None);
+    }
+
+    #[test]
+    fn twenty_searches_ignore_out_of_order_pages_and_errors() {
+        let mut state = MainPanelState::default();
+        for i in 1..=20 {
+            reduce_panel(&mut state, PanelEvent::SearchTextChanged(i.to_string()));
+        }
+        for request_id in (1..=20).rev() {
+            let event = if request_id % 2 == 0 {
+                PanelEvent::SearchResultLoaded {
+                    request_id,
+                    result: SearchResult::History {
+                        page: mk_page(&[&request_id.to_string()]),
+                    },
+                    append: false,
+                }
+            } else {
+                PanelEvent::LoadError {
+                    request_id,
+                    message: "late failure".into(),
+                }
+            };
+            reduce_panel(&mut state, event);
+            assert_eq!(state.selected_id.as_deref(), Some("20"));
+            assert!(!state.loading && state.error.is_none());
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! 跨设备局域网同步（协议 v6，iroh QUIC 承担传输加密，UDP 负责局域网发现）。
 //!
-//! 本目录与旧 Tauri 版 `src-tauri/src/lan_sync` 同源：线格式、设备身份与配对记录
+//! 与历史版本兼容：线格式、设备身份与配对记录
 //! 完全一致，两版应用可以互通。Tauri 命令层与窗口相关代码没有搬过来，由宿主应用
 //! 通过 [`LanEventSink`] 和 [`DeviceLinkRegistry`] 自行接线。
 

@@ -11,12 +11,12 @@ on:
         required: true
         type: string
       channel:
-        description: "发布通道（默认 legacy-tauri 兼容旧流程）"
+        description: "发布通道（默认 stable，使用 latest.json）"
         required: false
         type: choice
-        default: legacy-tauri
+        default: stable
         options:
-          - legacy-tauri
+          - stable
           - native-gpui-preview
           - native-gpui
 
@@ -40,5 +40,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.tag }}
-          RELEASE_CHANNEL: ${{ inputs.channel || 'legacy-tauri' }}
+          RELEASE_CHANNEL: ${{ inputs.channel || 'stable' }}
         run: node scripts/finalize-release.mjs

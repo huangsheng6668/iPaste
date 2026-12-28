@@ -26,13 +26,13 @@ impl Render for TrayKeepAliveWindow {
 
 /// 确保托盘保活窗口存在（幂等）。
 #[cfg(target_os = "windows")]
-pub fn ensure_tray_keep_alive_window(cx: &mut App) {
+pub fn ensure_tray_keep_alive_window(cx: &mut App) -> bool {
     let exists = cx
         .windows()
         .iter()
         .any(|handle| handle.downcast::<TrayKeepAliveWindow>().is_some());
     if exists {
-        return;
+        return true;
     }
 
     let options = WindowOptions {
@@ -43,9 +43,28 @@ pub fn ensure_tray_keep_alive_window(cx: &mut App) {
         ..Default::default()
     };
     // 创建失败时窗口行为退回修复前（关闭最后一个窗口即退出），不阻断启动
-    let _ = cx.open_window(options, |_, cx| cx.new(|_| TrayKeepAliveWindow));
+    cx.open_window(options, |_, cx| cx.new(|_| TrayKeepAliveWindow))
+        .is_ok()
 }
 
 /// macOS 的 AppKit 在最后一个窗口关闭后默认保持应用运行，无需保活窗口。
 #[cfg(not(target_os = "windows"))]
-pub fn ensure_tray_keep_alive_window(_cx: &mut App) {}
+pub fn ensure_tray_keep_alive_window(_cx: &mut App) -> bool {
+    true
+}
+
+/// If tray initialization fails, act like a normal desktop app. Closing the
+/// panel while capturing a screenshot is a temporary transition, not a quit.
+pub fn should_exit_without_tray(cx: &App, taking_screenshot: bool) -> bool {
+    if taking_screenshot {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        cx.windows()
+            .iter()
+            .all(|h| h.downcast::<TrayKeepAliveWindow>().is_some())
+    }
+    #[cfg(not(target_os = "windows"))]
+    cx.windows().is_empty()
+}

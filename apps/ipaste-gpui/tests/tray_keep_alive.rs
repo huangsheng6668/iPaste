@@ -7,7 +7,9 @@
 #![cfg(target_os = "windows")]
 
 use gpui::{div, Context, IntoElement, Render, TestAppContext, Window};
-use ipaste_gpui::windows::keep_alive::{ensure_tray_keep_alive_window, TrayKeepAliveWindow};
+use ipaste_gpui::windows::keep_alive::{
+    ensure_tray_keep_alive_window, should_exit_without_tray, TrayKeepAliveWindow,
+};
 
 struct StubWindow;
 
@@ -43,6 +45,17 @@ fn keep_alive_window_survives_closing_every_other_window(cx: &mut TestAppContext
         "最后一个可见窗口关闭后保活窗口必须仍在，否则平台会结束消息循环"
     );
     assert_eq!(keep_alive_count(scx), 1);
+}
+
+#[gpui::test]
+fn missing_tray_exits_only_after_last_visible_window_and_screenshot(cx: &mut TestAppContext) {
+    assert!(cx.update(ensure_tray_keep_alive_window));
+    let (_, panel) = cx.add_window_view(|_, _| StubWindow);
+    assert!(!panel.read(|cx| should_exit_without_tray(cx, false)));
+    panel.update(|window, _| window.remove_window());
+    panel.run_until_parked();
+    assert!(!cx.update(|cx| should_exit_without_tray(cx, true)));
+    assert!(cx.update(|cx| should_exit_without_tray(cx, false)));
 }
 
 #[gpui::test]

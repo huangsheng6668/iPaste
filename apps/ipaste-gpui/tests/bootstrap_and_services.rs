@@ -164,6 +164,45 @@ fn old_and_new_entrypoints_share_clip_store_contract() {
 }
 
 #[test]
+fn repeated_page_reads_do_not_retain_clipboard_bodies_in_the_event_queue() {
+    let dir = TempDir::new().unwrap();
+    let config = NativeAppConfig::preview_isolated(dir.path().to_path_buf());
+    let ctx = AppBootstrap::start(config, make_ports(false)).unwrap();
+    let cmds = ctx.commands();
+    cmds.seed_demo_if_empty().recv().unwrap();
+    let events = ctx.subscribe();
+    events.drain();
+    // Preview has no periodic event pump. Go beyond the 64-slot queue capacity.
+    for id in 1..=100 {
+        let page = cmds
+            .list_history_page(id, 0, 20, String::new(), "all".into())
+            .recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.clips.len(), 8);
+    }
+    let queued: Vec<_> = events
+        .drain()
+        .into_iter()
+        .filter_map(|e| match e {
+            AppEvent::HistoryPageLoaded { page, .. } => Some(page),
+            _ => None,
+        })
+        .collect();
+    let bytes: usize = queued
+        .iter()
+        .flat_map(|p| &p.clips)
+        .map(|c| c.text.len())
+        .sum();
+    assert!(
+        queued.is_empty(),
+        "retained {} pages with {bytes} bytes of text",
+        queued.len()
+    );
+    ctx.shutdown();
+}
+
+#[test]
 fn stale_request_result_is_ignored() {
     let dir = TempDir::new().unwrap();
     let config = NativeAppConfig::preview_isolated(dir.path().to_path_buf());
@@ -251,4 +290,279 @@ fn production_bootstrap_refuses_missing_data_root() {
         .expect("生产目录不存在必须 fail closed");
     assert_eq!(err.code(), "path_resolution");
     assert!(!missing_root.exists());
+}
+
+#[test]
+fn shortcut_failures_keep_saved_and_active_shortcuts_in_sync() {
+    #[derive(Default)]
+    struct Keys(std::sync::Mutex<Vec<String>>);
+    impl ipaste_platform::ports::HotkeyPort for Keys {
+        fn update_main_shortcut(&self, shortcut: &str) -> Result<(), AppError> {
+            self.0.lock().unwrap().push(shortcut.to_owned());
+            Ok(())
+        }
+        fn update_ocr_shortcut(&self, _: &str) -> Result<(), AppError> {
+            Err(AppError::invalid_input("occupied"))
+        }
+        fn set_enabled(&self, _: bool) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn unregister_all(&self) {}
+    }
+    let dir = TempDir::new().unwrap();
+    let keys = Arc::new(Keys::default());
+    let mut ports = make_ports(false);
+    ports.hotkeys = keys.clone();
+    let ctx = AppBootstrap::start(
+        NativeAppConfig::preview_isolated(dir.path().to_owned()),
+        ports,
+    )
+    .unwrap();
+    let cmds = ctx.commands();
+    let before = cmds.settings().recv().unwrap();
+    let err = cmds
+        .update_ocr_shortcut("Control+Alt+K".into())
+        .recv()
+        .unwrap_err();
+    assert!(err.to_string().contains("occupied"), "{err}");
+    let db = rusqlite::Connection::open(ctx.paths().store_paths().db_path).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_shortcut BEFORE INSERT ON settings BEGIN SELECT RAISE(ABORT, 'disk full'); END;").unwrap();
+    assert!(cmds
+        .update_main_shortcut("Control+Alt+J".into())
+        .recv()
+        .is_err());
+    let changes = keys.0.lock().unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[1], before.shortcut);
+    assert_eq!(cmds.settings().recv().unwrap(), before);
+    ctx.shutdown();
+}
+
+#[test]
+fn history_and_search_drop_obsolete_work_across_query_kinds() {
+    let dir = TempDir::new().unwrap();
+    let ctx = AppBootstrap::start(
+        NativeAppConfig::preview_isolated(dir.path().to_path_buf()),
+        make_ports(false),
+    )
+    .unwrap();
+    let cmds = ctx.commands();
+    cmds.seed_demo_if_empty().recv().unwrap();
+    let history = |id| {
+        cmds.list_history_page(id, 0, 20, String::new(), "all".into())
+            .recv()
+            .unwrap()
+    };
+    let search = |id| {
+        cmds.search_with_fallback(id, 0, 20, "中文".into(), "all".into())
+            .recv()
+            .unwrap()
+    };
+    assert!(search(10).is_some());
+    assert!(history(9).is_none(), "stale page after typing");
+    assert!(history(12).is_some());
+    assert!(search(11).is_none(), "stale search after clearing");
+    let category = |id| {
+        cmds.search_category_items(id, "saved".into(), "test".into())
+            .recv()
+            .unwrap()
+    };
+    assert!(category(14).is_some());
+    assert!(history(13).is_none());
+    assert!(search(16).is_some());
+    assert!(category(15).is_none());
+    assert_eq!(cmds.current_query_request_id(), 16);
+    ctx.shutdown();
+}
+
+#[test]
+fn queued_paste_does_not_overwrite_a_later_copy() {
+    use ipaste_core::model::PasteRequest;
+    use ipaste_platform::native_paste::NativePastePort;
+    use ipaste_platform::ports::ClipboardPort;
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Mutex,
+    };
+    use std::time::Duration;
+
+    struct Clipboard {
+        revision: AtomicU64,
+        entered: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+        writes: Mutex<Vec<String>>,
+    }
+    impl ClipboardPort for Clipboard {
+        fn current_change_id(&self) -> Option<u64> {
+            Some(self.revision.load(Ordering::SeqCst))
+        }
+        fn read_current(&self) -> Result<Option<CapturedClipboardItem>, AppError> {
+            panic!("only the revision is needed")
+        }
+        fn write_text(&self, text: &str) -> Result<Option<u64>, AppError> {
+            if text == "block-worker" {
+                self.entered.send(()).unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            } else {
+                self.writes.lock().unwrap().push(text.into());
+            }
+            Ok(self.current_change_id())
+        }
+    }
+
+    let (entered, wait) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let clipboard = Arc::new(Clipboard {
+        revision: AtomicU64::new(1),
+        entered,
+        resume: Mutex::new(resume),
+        writes: Mutex::new(Vec::new()),
+    });
+    let mut ports = make_ports(false);
+    ports.clipboard = clipboard.clone();
+    ports.paste = Arc::new(NativePastePort::new(clipboard.clone()));
+    let dir = TempDir::new().unwrap();
+    let ctx = AppBootstrap::start(
+        NativeAppConfig::preview_isolated(dir.path().to_owned()),
+        ports,
+    )
+    .unwrap();
+    let commands = ctx.commands();
+    let events = ctx.subscribe();
+    let request = |text: &str| PasteRequest {
+        history_id: "history".into(),
+        clip_type: "text".into(),
+        text: text.into(),
+    };
+    let block = commands.copy_text("block-worker".into());
+    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    let stale = commands.apply_clip(1, request("old"));
+    clipboard.revision.store(2, Ordering::SeqCst);
+    release.send(()).unwrap();
+    block.recv().unwrap();
+    let stale = stale.recv().unwrap();
+    assert!(
+        clipboard.writes.lock().unwrap().is_empty(),
+        "overwrote a newer copy"
+    );
+    assert!(!stale.copied_to_clipboard && !stale.pasted_to_target);
+    assert!(
+        matches!(events.drain().as_slice(), [AppEvent::PasteCompleted {request_id:1, result}] if result == &stale)
+    );
+    let fresh = commands.apply_clip(2, request("fresh")).recv().unwrap();
+    assert!(fresh.copied_to_clipboard && !fresh.pasted_to_target);
+    assert_eq!(*clipboard.writes.lock().unwrap(), ["fresh"]);
+    ctx.shutdown();
+}
+
+#[test]
+fn recording_and_panel_reopen_take_effect_while_the_worker_is_busy() {
+    use ipaste_core::model::PasteRequest;
+    use ipaste_platform::native_hotkey::{HotkeyCommand, QueuedHotkeyPort};
+    use ipaste_platform::ports::ClipboardPort;
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    struct Gate(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+    impl ClipboardPort for Gate {
+        fn read_current(&self) -> Result<Option<CapturedClipboardItem>, AppError> {
+            unreachable!()
+        }
+        fn write_text(&self, _: &str) -> Result<Option<u64>, AppError> {
+            self.0.send(()).unwrap();
+            self.1
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok(None)
+        }
+    }
+    let (entered, wait) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let keys = Arc::new(QueuedHotkeyPort::new());
+    let mut ports = make_ports(false);
+    ports.clipboard = Arc::new(Gate(entered, Mutex::new(resume)));
+    ports.hotkeys = keys.clone();
+    let dir = TempDir::new().unwrap();
+    let app = AppBootstrap::start(
+        NativeAppConfig::preview_isolated(dir.path().to_owned()),
+        ports,
+    )
+    .unwrap();
+    let commands = app.commands();
+    let first = commands.for_panel();
+    let worker = commands.copy_text("synthetic".into());
+    wait.recv_timeout(Duration::from_secs(4)).unwrap();
+    let request = PasteRequest {
+        history_id: "fixture".into(),
+        clip_type: "text".into(),
+        text: "synthetic".into(),
+    };
+    let stale = first.apply_clip(1, request.clone());
+    let pause = commands.set_hotkeys_enabled(false);
+    let paused = keys.drain_commands();
+    let resume = commands.set_hotkeys_enabled(true);
+    let resumed = keys.drain_commands();
+    let next = commands.for_panel();
+    release.send(()).unwrap();
+    worker.recv().unwrap();
+    pause.recv().unwrap();
+    resume.recv().unwrap();
+    let old = stale.recv().unwrap();
+    assert!(
+        !old.copied_to_clipboard && !old.pasted_to_target,
+        "an old panel still ran its paste"
+    );
+    assert!(matches!(
+        paused.as_slice(),
+        [HotkeyCommand::SetEnabled(false)]
+    ));
+    assert!(matches!(
+        resumed.as_slice(),
+        [HotkeyCommand::SetEnabled(true)]
+    ));
+    assert!(
+        next.apply_clip(2, request)
+            .recv()
+            .unwrap()
+            .copied_to_clipboard
+    );
+    app.shutdown();
+}
+
+#[test]
+fn equivalent_global_shortcuts_never_reach_registration_or_storage() {
+    let dir = TempDir::new().unwrap();
+    let app = AppBootstrap::start(
+        NativeAppConfig::preview_isolated(dir.path().to_owned()),
+        make_ports(false),
+    )
+    .unwrap();
+    let commands = app.commands();
+    commands
+        .update_main_shortcut("Control+Alt+J".into())
+        .recv()
+        .unwrap();
+    let original = commands.settings().recv().unwrap();
+    assert!(commands
+        .update_ocr_shortcut("Option+Ctrl+j".into())
+        .recv()
+        .is_err());
+    assert_eq!(commands.settings().recv().unwrap(), original);
+    commands
+        .update_ocr_shortcut("CmdOrCtrl+Shift+Comma".into())
+        .recv()
+        .unwrap();
+    let saved = commands.settings().recv().unwrap();
+    assert!(commands
+        .update_main_shortcut("Shift+CommandOrControl+,".into())
+        .recv()
+        .is_err());
+    assert_eq!(commands.settings().recv().unwrap(), saved);
+    app.shutdown();
 }

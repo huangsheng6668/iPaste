@@ -283,6 +283,25 @@ impl DeviceLinkRegistry {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        self.run_session_with_ready(conn, node_hex, read, write, dead, None)
+            .await
+    }
+
+    /// A pairing command only waits for admission. The session itself remains
+    /// owned by the sync runtime until the connection or the app shuts down.
+    pub(super) async fn run_session_with_ready<R, W>(
+        self: Arc<Self>,
+        conn: Option<Connection>,
+        node_hex: String,
+        read: R,
+        write: W,
+        dead: oneshot::Receiver<()>,
+        ready: Option<oneshot::Sender<()>>,
+    ) -> u64
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let (control_tx, control_rx) = mpsc::channel(16);
         let my_gen = self.next_gen();
         {
@@ -326,6 +345,10 @@ impl DeviceLinkRegistry {
                             && new.side() != preferred_side
                         {
                             new.close(VarInt::from_u32(0), b"duplicate-session");
+                            // The preferred connection is already live.
+                            if let Some(ready) = ready {
+                                let _ = ready.send(());
+                            }
                             return my_gen;
                         }
                     }
@@ -349,6 +372,9 @@ impl DeviceLinkRegistry {
         }
         self.emit_status(&node_hex, DeviceOnline::Connected);
         self.emit_device_list();
+        if let Some(ready) = ready {
+            let _ = ready.send(());
+        }
         let peer_device_name = self
             .inner
             .store

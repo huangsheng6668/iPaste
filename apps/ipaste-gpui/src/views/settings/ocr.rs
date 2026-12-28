@@ -43,6 +43,9 @@ pub enum OcrAction {
     ResetPrompts,
     ClearAllProfiles,
     InstallModels,
+    ReinstallModels,
+    CancelModelInstall,
+    RetryModelStatus,
     RemoveModels,
 }
 
@@ -50,10 +53,14 @@ pub enum OcrAction {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelInstallState {
     Unknown,
+    Loading,
+    CheckFailed(String),
     Ready(OcrModelStatus),
     Installing { downloaded: u64, total: u64 },
     Failed(String),
+    Cancelling,
     ConfirmRemove,
+    Removing,
 }
 
 /// 模型卡片状态机事件：进入分区 / 状态加载完成 / 安装进度 / 安装结果 / 删除请求。
@@ -65,6 +72,8 @@ pub enum ModelInstallEvent {
     Succeeded,
     Failed(String),
     InstallRequested,
+    ReinstallRequested,
+    CancelRequested,
     RemoveRequested,
     Removed,
 }
@@ -74,6 +83,7 @@ pub enum ModelInstallEvent {
 pub enum ModelInstallEffect {
     LoadStatus,
     StartInstall,
+    CancelInstall,
     StartRemove,
 }
 
@@ -82,67 +92,66 @@ pub fn reduce_model_install(
     state: &mut ModelInstallState,
     event: ModelInstallEvent,
 ) -> Option<ModelInstallEffect> {
-    match event {
-        ModelInstallEvent::SectionEntered => match state {
-            ModelInstallState::Unknown => Some(ModelInstallEffect::LoadStatus),
-            _ => None,
-        },
-        ModelInstallEvent::StatusLoaded(status) => {
-            *state = ModelInstallState::Ready(status);
+    use ModelInstallEffect as Effect;
+    use ModelInstallEvent as Event;
+    use ModelInstallState as State;
+
+    match (&*state, event) {
+        (State::Unknown | State::CheckFailed(_), Event::SectionEntered) => Some(Effect::LoadStatus),
+        (State::Loading, Event::StatusLoaded(status)) => {
+            *state = State::Ready(status);
             None
         }
-        ModelInstallEvent::Progress(downloaded, total) => {
-            if matches!(state, ModelInstallState::Installing { .. }) {
-                *state = ModelInstallState::Installing { downloaded, total };
-            }
+        (State::Loading, Event::Failed(msg)) => {
+            *state = State::CheckFailed(msg);
             None
         }
-        ModelInstallEvent::Succeeded => {
-            if matches!(state, ModelInstallState::Installing { .. }) {
-                Some(ModelInstallEffect::LoadStatus)
-            } else {
-                None
-            }
-        }
-        ModelInstallEvent::Failed(msg) => {
-            if matches!(state, ModelInstallState::Installing { .. }) {
-                *state = ModelInstallState::Failed(msg);
-            }
+        (State::Installing { .. }, Event::Progress(downloaded, total)) => {
+            *state = State::Installing { downloaded, total };
             None
         }
-        ModelInstallEvent::InstallRequested => match state {
-            ModelInstallState::Ready(status) if !status.installed => {
-                *state = ModelInstallState::Installing {
-                    downloaded: 0,
-                    total: 0,
-                };
-                Some(ModelInstallEffect::StartInstall)
-            }
-            ModelInstallState::Failed(_) => {
-                *state = ModelInstallState::Installing {
-                    downloaded: 0,
-                    total: 0,
-                };
-                Some(ModelInstallEffect::StartInstall)
-            }
-            _ => None,
-        },
-        ModelInstallEvent::RemoveRequested => match state {
-            ModelInstallState::Ready(_) => {
-                *state = ModelInstallState::ConfirmRemove;
-                None
-            }
-            ModelInstallState::ConfirmRemove => Some(ModelInstallEffect::StartRemove),
-            _ => None,
-        },
-        ModelInstallEvent::Removed => {
-            if matches!(state, ModelInstallState::ConfirmRemove) {
-                *state = ModelInstallState::Unknown;
-                Some(ModelInstallEffect::LoadStatus)
-            } else {
-                None
-            }
+        (State::Installing { .. }, Event::CancelRequested) => {
+            *state = State::Cancelling;
+            Some(Effect::CancelInstall)
         }
+        (State::Installing { .. }, Event::Succeeded)
+        | (State::Cancelling, Event::Succeeded | Event::Failed(_))
+        | (State::Removing, Event::Removed) => {
+            *state = State::Unknown;
+            Some(Effect::LoadStatus)
+        }
+        (State::Installing { .. }, Event::Failed(msg)) => {
+            *state = State::Failed(msg);
+            None
+        }
+        (
+            State::Ready(OcrModelStatus {
+                installed: false, ..
+            })
+            | State::Failed(_),
+            Event::InstallRequested,
+        )
+        | (
+            State::Ready(OcrModelStatus {
+                installed: true, ..
+            }),
+            Event::ReinstallRequested,
+        ) => {
+            *state = State::Installing {
+                downloaded: 0,
+                total: 0,
+            };
+            Some(Effect::StartInstall)
+        }
+        (State::Ready(status), Event::RemoveRequested) if status.installed => {
+            *state = State::ConfirmRemove;
+            None
+        }
+        (State::ConfirmRemove, Event::RemoveRequested) => {
+            *state = State::Removing;
+            Some(Effect::StartRemove)
+        }
+        _ => None,
     }
 }
 
@@ -171,6 +180,7 @@ impl ModelInstallFocusHandles {
 pub struct OcrFormView<'a> {
     pub ocr_language: &'a str,
     pub selected_profile_id: Option<&'a str>,
+    pub saving_profile: bool,
     pub name_input: Entity<TextInputWindow>,
     pub base_url_input: Entity<TextInputWindow>,
     pub model_input: Entity<TextInputWindow>,
@@ -188,6 +198,7 @@ pub struct OcrFormView<'a> {
 /// 「本地识别模型」卡片：展示安装状态、提供下载/重新下载与二次确认删除，并显示安装字节进度。
 /// 两个控件都是 Tab 停靠点（`tab_stop(true)`），聚焦时显示可见焦点环；删除需再点一次确认。
 fn render_model_install_card(
+    mode: OcrMode,
     state: &ModelInstallState,
     focus: &ModelInstallFocusHandles,
     focused_handle: Option<FocusHandle>,
@@ -202,7 +213,7 @@ fn render_model_install_card(
 
     // 头部徽章：简短状态词。详情行承载完整文案（错误原文 / 字节进度），避免徽章里塞长文本。
     let (pill_text, pill_positive, detail, detail_color) = match state {
-        ModelInstallState::Unknown => (
+        ModelInstallState::Unknown | ModelInstallState::Loading => (
             if zh { "检测中…" } else { "Checking…" }.to_string(),
             false,
             None,
@@ -242,23 +253,38 @@ fn render_model_install_card(
             }
         }
         ModelInstallState::Installing { downloaded, total } => {
-            let percent = if *total > 0 {
-                downloaded.saturating_mul(100) / total
+            let detail = if *total > 0 {
+                let percent = (downloaded.saturating_mul(100) / total).min(100);
+                if zh {
+                    format!("当前文件 {downloaded} / {total} 字节（{percent}%）")
+                } else {
+                    format!("Current file {downloaded} / {total} bytes ({percent}%)")
+                }
+            } else if zh {
+                "正在连接下载源…".to_string()
             } else {
-                0
+                "Connecting…".to_string()
             };
             (
                 if zh { "下载中" } else { "Downloading" }.to_string(),
                 false,
-                Some(if zh {
-                    format!("{downloaded} / {total} 字节（{percent}%）")
-                } else {
-                    format!("{downloaded} / {total} bytes ({percent}%)")
-                }),
+                Some(detail),
                 theme.accent_strong,
             )
         }
-        ModelInstallState::Failed(msg) => (
+        ModelInstallState::Cancelling | ModelInstallState::Removing => (
+            match (state, zh) {
+                (ModelInstallState::Cancelling, true) => "正在取消…",
+                (ModelInstallState::Cancelling, false) => "Cancelling…",
+                (_, true) => "正在删除…",
+                (_, false) => "Removing…",
+            }
+            .to_string(),
+            false,
+            None,
+            theme.text_2,
+        ),
+        ModelInstallState::Failed(msg) | ModelInstallState::CheckFailed(msg) => (
             if zh { "失败" } else { "Failed" }.to_string(),
             false,
             Some(msg.clone()),
@@ -282,31 +308,32 @@ fn render_model_install_card(
     let on_download = on_action.clone();
     let on_delete = on_action.clone();
 
-    // 下载/重新下载：主操作（青绿实底）。安装中禁用为不可点的次要样式。
-    let install_enabled = !matches!(state, ModelInstallState::Installing { .. });
-    let install_label = match state {
-        ModelInstallState::Ready(s) if s.installed => {
-            if zh {
-                "重新下载"
-            } else {
-                "Re-download"
-            }
-        }
-        ModelInstallState::Failed(_) => {
-            if zh {
-                "重新下载"
-            } else {
-                "Retry"
-            }
-        }
-        _ => {
-            if zh {
-                "下载"
-            } else {
-                "Download"
-            }
-        }
+    // 绑定渲染时的意图，延迟的下载事件不能反过来取消刚开始的任务。
+    let (install_label, install_action) = match state {
+        ModelInstallState::Ready(s) if s.installed => (
+            if zh { "重新下载" } else { "Re-download" },
+            Some(OcrAction::ReinstallModels),
+        ),
+        ModelInstallState::Ready(_) => (
+            if zh { "下载" } else { "Download" },
+            Some(OcrAction::InstallModels),
+        ),
+        ModelInstallState::Failed(_) => (
+            if zh { "重试" } else { "Retry" },
+            Some(OcrAction::InstallModels),
+        ),
+        ModelInstallState::CheckFailed(_) => (
+            if zh { "重新检测" } else { "Check again" },
+            Some(OcrAction::RetryModelStatus),
+        ),
+        ModelInstallState::Installing { .. } => (
+            if zh { "取消下载" } else { "Cancel" },
+            Some(OcrAction::CancelModelInstall),
+        ),
+        _ => (if zh { "下载" } else { "Download" }, None),
     };
+    let install_enabled = install_action.is_some();
+    let install_key_action = install_action.clone();
     let download_btn = {
         let on_download = on_download.clone();
         let on_key_download = on_download.clone();
@@ -316,7 +343,7 @@ fn render_model_install_card(
                 .h(px(28.))
                 .px(px(12.))
                 .rounded(px(CONTROL_RADIUS))
-                .cursor_pointer()
+                .when(install_enabled, |el| el.cursor_pointer())
                 .border_1()
                 .bg(if install_enabled {
                     theme.accent_fill
@@ -357,13 +384,13 @@ fn render_model_install_card(
             false,
             theme,
             move |w, cx| {
-                if install_enabled {
-                    on_key_download(OcrAction::InstallModels, w, cx);
+                if let Some(action) = install_key_action.clone() {
+                    on_key_download(action, w, cx);
                 }
             },
             move |w, cx| {
-                if install_enabled {
-                    on_download(OcrAction::InstallModels, w, cx);
+                if let Some(action) = install_action.clone() {
+                    on_download(action, w, cx);
                 }
             },
         )
@@ -399,7 +426,7 @@ fn render_model_install_card(
                 .h(px(28.))
                 .px(px(12.))
                 .rounded(px(CONTROL_RADIUS))
-                .cursor_pointer()
+                .when(delete_active, |el| el.cursor_pointer())
                 .border_1()
                 .border_color(if delete_active {
                     theme.danger_border
@@ -477,13 +504,29 @@ fn render_model_install_card(
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_1)
-                            .child(if zh {
-                                "本地识别模型"
-                            } else {
-                                "Local Models"
+                            .child(match (mode, zh) {
+                                (OcrMode::Fast, true) => "本地识别模型 · 快速",
+                                (OcrMode::Best, true) => "本地识别模型 · 精确",
+                                (OcrMode::Fast, false) => "Local Models · Fast",
+                                (OcrMode::Best, false) => "Local Models · Best",
                             }),
                     )
                     .child(status_pill(&pill_text, pill_positive, theme)),
+            )
+            .when(
+                matches!(state, ModelInstallState::Installing { .. }),
+                |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_2)
+                            .child(if zh {
+                                "切换识别精度或关闭设置窗口会取消本次下载。"
+                            } else {
+                                "Switching precision or closing Settings cancels this download."
+                            }),
+                    )
+                },
             )
             .when_some(detail, |el, detail| {
                 el.child(
@@ -858,7 +901,12 @@ pub fn render_ocr_section(
                     .items_center()
                     .gap(px(8.))
                     .child(action_btn(
-                        if zh { "保存配置" } else { "Save Profile" },
+                        match (zh, form.saving_profile) {
+                            (true, true) => "正在保存…",
+                            (false, true) => "Saving…",
+                            (true, false) => "保存配置",
+                            (false, false) => "Save Profile",
+                        },
                         Some("save"),
                         BtnStyle::Primary,
                         theme,
@@ -1132,6 +1180,7 @@ pub fn render_ocr_section(
                 )),
         )
         .child(render_model_install_card(
+            settings.ocr_mode,
             form.model_install,
             form.model_focus,
             form.focused_handle.clone(),
@@ -1268,8 +1317,8 @@ mod tests {
             reduce_model_install(&mut state, ModelInstallEvent::Succeeded),
             Some(ModelInstallEffect::LoadStatus)
         );
-        // Succeeded 后状态保持 Installing，等待 StatusLoaded 才转 Ready
-        assert!(matches!(state, ModelInstallState::Installing { .. }));
+        // 下载结束后重新检查本地文件，旧进度不能覆盖检测状态
+        assert_eq!(state, ModelInstallState::Unknown);
     }
 
     #[test]
@@ -1290,6 +1339,56 @@ mod tests {
     }
 
     #[test]
+    fn reinstall_is_explicit_and_cancel_waits_for_worker() {
+        use ModelInstallEvent as Event;
+        use ModelInstallState as State;
+        let mut state = State::Ready(status(true));
+        assert_eq!(
+            reduce_model_install(&mut state, Event::ReinstallRequested),
+            Some(ModelInstallEffect::StartInstall)
+        );
+        assert_eq!(
+            reduce_model_install(&mut state, Event::CancelRequested),
+            Some(ModelInstallEffect::CancelInstall)
+        );
+        for event in [
+            Event::InstallRequested,
+            Event::CancelRequested,
+            Event::Progress(50, 100),
+            Event::StatusLoaded(status(false)),
+        ] {
+            assert_eq!(reduce_model_install(&mut state, event), None);
+            assert_eq!(state, State::Cancelling);
+        }
+        assert_eq!(
+            reduce_model_install(&mut state, Event::Failed("cancelled".into())),
+            Some(ModelInstallEffect::LoadStatus)
+        );
+        assert_eq!(state, State::Unknown);
+    }
+
+    #[test]
+    fn status_retry_cannot_start_download_or_remove_an_uninstalled_model() {
+        use ModelInstallEvent as Event;
+        let mut state = ModelInstallState::Loading;
+        reduce_model_install(&mut state, Event::Failed("read failed".into()));
+        assert_eq!(
+            reduce_model_install(&mut state, Event::InstallRequested),
+            None
+        );
+        assert_eq!(
+            reduce_model_install(&mut state, Event::SectionEntered),
+            Some(ModelInstallEffect::LoadStatus)
+        );
+        state = ModelInstallState::Ready(status(false));
+        assert_eq!(
+            reduce_model_install(&mut state, Event::RemoveRequested),
+            None
+        );
+        assert_eq!(state, ModelInstallState::Ready(status(false)));
+    }
+
+    #[test]
     fn remove_requires_confirmation() {
         // 第一次请求：进入确认，无副作用
         let mut state = ModelInstallState::Ready(status(true));
@@ -1302,6 +1401,11 @@ mod tests {
         assert_eq!(
             reduce_model_install(&mut state, ModelInstallEvent::RemoveRequested),
             Some(ModelInstallEffect::StartRemove)
+        );
+        assert_eq!(state, ModelInstallState::Removing);
+        assert_eq!(
+            reduce_model_install(&mut state, ModelInstallEvent::RemoveRequested),
+            None
         );
         // 删除完成：回到 Unknown 并重新加载状态
         assert_eq!(

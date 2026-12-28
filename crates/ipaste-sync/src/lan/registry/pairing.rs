@@ -363,18 +363,26 @@ impl DeviceLinkRegistry {
                 // 重新配对成功：解除此前的「显式断开」标记
                 self.clear_disconnected(&node_hex);
                 drop((send, recv));
-                let dead_rx = Self::watch_conn_death(conn.clone());
-                self.clone()
-                    .run_session(
-                        Some(conn.clone()),
-                        node_hex,
-                        session_recv,
-                        session_send,
-                        dead_rx,
-                    )
-                    .await;
-                conn.close(VarInt::from_u32(0), b"session-end");
-                Ok(())
+                let (ready, registered) = oneshot::channel();
+                let registry = self.clone();
+                tokio::spawn(async move {
+                    let dead = Self::watch_conn_death(conn.clone());
+                    registry
+                        .run_session_with_ready(
+                            Some(conn.clone()),
+                            node_hex,
+                            session_recv,
+                            session_send,
+                            dead,
+                            Some(ready),
+                        )
+                        .await;
+                    conn.close(VarInt::from_u32(0), b"session-end");
+                });
+                match registered.await {
+                    Ok(()) => Ok(()),
+                    Err(_) => fail("配对连接已结束，请检查设备状态".to_string()),
+                }
             }
             LanMessage::PairReject { reason } => {
                 let msg = match reason {

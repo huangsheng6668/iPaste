@@ -222,7 +222,7 @@ jobs:
           mkdir -p dist
           for attempt in 1 2 3; do
             echo "::group::mocr_engine build attempt $attempt"
-            if cargo build --locked --release --target "${{ matrix.rustTargets }}" -p ipaste --bin mocr_engine; then
+            if cargo build --locked --release --target "${{ matrix.rustTargets }}" -p mocr-engine --features onnx --bin mocr_engine; then
               echo "::endgroup::"
               exit 0
             fi
@@ -278,7 +278,7 @@ jobs:
 
           $gpuiExe = (Resolve-Path "target\$triple\release\ipaste-gpui.exe").Path
           $mocrExe = (Resolve-Path "target\$triple\release\mocr_engine.exe").Path
-          $iconIco = (Resolve-Path "src-tauri\icons\icon.ico").Path
+          $iconIco = (Resolve-Path "assets\icons\icon.ico").Path
           $nsiScript = (Resolve-Path "scripts\nsis\ipaste-gpui.nsi").Path
           $outExe = Join-Path $outDir "iPaste_${version}_x64-setup.exe"
 
@@ -329,7 +329,7 @@ jobs:
             cp "target/${triple}/release/mocr_engine" "${app}/Contents/MacOS/mocr_engine"
             chmod +x "${app}/Contents/MacOS/mocr_engine"
           fi
-          cp "src-tauri/icons/icon.icns" "${app}/Contents/Resources/icon.icns"
+          cp "assets/icons/icon.icns" "${app}/Contents/Resources/icon.icns"
 
           cat > "${app}/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>

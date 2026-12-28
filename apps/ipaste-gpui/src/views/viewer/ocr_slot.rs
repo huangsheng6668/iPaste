@@ -1,15 +1,29 @@
-//! 图片查看器内嵌 OCR 面板槽位：集成引擎选择、语言选择、词级覆盖与结果展示。
+//! 图片查看器的整图识别入口。只有用户选择云端时才允许发送图片。
+use gpui::{div, prelude::*, px, App, IntoElement, MouseButton, Window};
+use ipaste_core::model::OcrEngine;
 
-use gpui::{div, prelude::*, px, IntoElement};
+use crate::theme::{ThemeTokens, CONTROL_RADIUS};
 
-use crate::ocr_state::OcrUiState;
-use crate::theme::ThemeTokens;
-use crate::views::ocr::engine_select::{render_engine_select_display_only, WIRED_ENGINES};
-use crate::views::ocr::language_select::render_language_select;
-use crate::views::ocr::result_panel::render_result_display;
-use crate::views::ocr::token_layer::render_token_layer;
-
-pub fn render_ocr_slot(state: &OcrUiState, zh: bool, theme: ThemeTokens) -> impl IntoElement {
+pub fn render_ocr_slot(
+    ready: bool,
+    preparing: bool,
+    zh: bool,
+    theme: ThemeTokens,
+    on_recognize: impl Fn(OcrEngine, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    let local = match (cfg!(windows), zh) {
+        (true, true) => "本地识别 · O",
+        (true, false) => "Local OCR · O",
+        (false, true) => "本地识别不可用",
+        (false, false) => "Local OCR unavailable",
+    };
+    let cloud = if zh { "云端识别" } else { "Cloud OCR" };
+    let label = match (preparing, zh) {
+        (true, true) => "正在准备图片…",
+        (true, false) => "Preparing…",
+        (false, true) => "识别整张图片",
+        (false, false) => "Full image",
+    };
     div()
         .w_full()
         .flex_shrink_0()
@@ -19,29 +33,54 @@ pub fn render_ocr_slot(state: &OcrUiState, zh: bool, theme: ThemeTokens) -> impl
         .border_color(theme.border_hairline)
         .bg(theme.surface_inset)
         .flex()
-        .flex_col()
+        .items_center()
         .gap(px(8.))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                // 查看器内嵌面板尚未接线：Local 保持可选外观，点击暂不处理
-                .child(render_engine_select_display_only(
-                    state.selected_engine,
-                    state.cloud_configured,
-                    theme,
-                    WIRED_ENGINES,
-                    zh,
-                ))
-                .child(render_language_select(state.selected_language, theme)),
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(theme.text_2)
+                .child(label),
         )
-        .child(render_token_layer(
-            &state.words,
-            state.token_geometry_valid,
-            theme,
-        ))
-        .child(render_result_display(state, theme))
+        .children(
+            [
+                (OcrEngine::Local, local, "viewer-ocr-local"),
+                (OcrEngine::Openai, cloud, "viewer-ocr-cloud"),
+            ]
+            .into_iter()
+            .map(|(engine, text, id)| {
+                let ready = ready && (engine != OcrEngine::Local || cfg!(windows));
+                let on_recognize = on_recognize.clone();
+                div()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .text_size(px(12.))
+                    .bg(if engine == OcrEngine::Local {
+                        theme.accent_soft
+                    } else {
+                        theme.surface
+                    })
+                    .text_color(if ready {
+                        theme.accent_strong
+                    } else {
+                        theme.text_faint
+                    })
+                    .when(ready, |el| {
+                        el.debug_selector(move || id.into())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.surface_hover))
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                on_recognize(engine, w, cx);
+                            })
+                    })
+                    .child(text)
+            }),
+        )
 }

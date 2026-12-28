@@ -6,6 +6,7 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use crate::installer::manifest::{
     validate_model_manifest, InstallError, ModelManifest, ModelManifestFile,
 };
 use crate::installer::paths::{ensure_target_within_root, validate_relative_path};
-use crate::installer::{install_engine_models, InstalledModel, ModelArtifactFetcher};
+use crate::installer::{install_with_cache, InstalledModel, ModelArtifactFetcher};
 
 /// GitHub Release 兜底清单源：tag 必须与模型发布流程创建的 `ipaste-ocr-windows-v2` 一致。
 pub const PADDLE_GITHUB_RELEASE_BASE_URL: &str =
@@ -231,10 +232,34 @@ fn validate_published_file(
 /// 分块读取并做长度约束：超出 `max_bytes` 立即中止；`expected_size` 大于 0 时实际字节数必须相等
 /// （为 0 表示长度未知，仅受上限约束）。每读一块调用一次 `on_progress(已读, expected_size)`。
 pub fn read_limited(
+    reader: impl Read,
+    expected_size: u64,
+    max_bytes: u64,
+    on_progress: &dyn Fn(u64, u64),
+) -> Result<Vec<u8>, InstallError> {
+    read_with_cancel(
+        reader,
+        expected_size,
+        max_bytes,
+        on_progress,
+        &AtomicBool::new(false),
+    )
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), InstallError> {
+    if cancel.load(Ordering::Acquire) {
+        Err(InstallError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn read_with_cancel(
     mut reader: impl Read,
     expected_size: u64,
     max_bytes: u64,
     on_progress: &dyn Fn(u64, u64),
+    cancel: &AtomicBool,
 ) -> Result<Vec<u8>, InstallError> {
     if expected_size > max_bytes {
         return Err(InstallError::DownloadFailed(format!(
@@ -245,9 +270,19 @@ pub fn read_limited(
     let mut body = Vec::new();
     let mut read_bytes = 0_u64;
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| InstallError::DownloadFailed(error.to_string()))?;
+        check_cancelled(cancel)?;
+        // 多读一个字节即能发现超长响应，不为小文件继续读完整个请求。
+        let limit = if expected_size == 0 {
+            max_bytes
+        } else {
+            expected_size
+        };
+        let remaining = (limit - read_bytes)
+            .saturating_add(1)
+            .min(buffer.len() as u64);
+        let read = reader.read(&mut buffer[..remaining as usize]);
+        check_cancelled(cancel)?;
+        let read = read.map_err(|error| InstallError::DownloadFailed(error.to_string()))?;
         if read == 0 {
             break;
         }
@@ -256,6 +291,12 @@ pub fn read_limited(
             return Err(InstallError::DownloadFailed(format!(
                 "下载内容超过单文件上限：{max_bytes} 字节"
             )));
+        }
+        if expected_size > 0 && read_bytes > expected_size {
+            return Err(InstallError::SizeMismatch {
+                expected: expected_size,
+                actual: read_bytes,
+            });
         }
         body.extend_from_slice(&buffer[..read]);
         on_progress(read_bytes, expected_size);
@@ -275,6 +316,7 @@ pub fn read_limited(
 /// 并保留默认重定向（GitHub Release 资产会跳转到对象存储）。云端 OCR 客户端的
 /// `no_proxy` 与禁用重定向是其自身安全需求，不适用于这里。
 pub struct HttpFetcher {
+    cancel: Arc<AtomicBool>,
     manifest_client: reqwest::blocking::Client,
     file_client: reqwest::blocking::Client,
     on_progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
@@ -289,7 +331,7 @@ type TestFileTransport = Arc<dyn Fn(&str) -> Result<Vec<u8>, InstallError> + Sen
 
 impl HttpFetcher {
     /// `request_timeout` 只作用于模型文件下载；清单请求固定使用 8 秒总超时。
-    /// 回调入参为当前文件的 `(已读字节, 清单声明大小)`。
+    /// 回调入参为当前模式全部文件的 `(累计已读字节, 清单总大小)`。
     pub fn new(
         connect_timeout: Duration,
         request_timeout: Duration,
@@ -303,6 +345,7 @@ impl HttpFetcher {
                 .map_err(|error| InstallError::DownloadFailed(error.to_string()))
         };
         Ok(Self {
+            cancel: Arc::new(AtomicBool::new(false)),
             manifest_client: build(MANIFEST_REQUEST_TIMEOUT)?,
             file_client: build(request_timeout)?,
             on_progress,
@@ -311,12 +354,19 @@ impl HttpFetcher {
         })
     }
 
+    /// 阻塞请求在返回或超时后检查取消，响应体每次读块前后均检查。
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
     /// 拉取并转换清单：非 HTTPS 地址直接拒绝，响应体限长，转换时严格校验线上布局。
     pub fn fetch_manifest(
         &self,
         url: &str,
         expected_mode: OcrMode,
     ) -> Result<ModelManifest, InstallError> {
+        check_cancelled(&self.cancel)?;
         if !url.trim().starts_with("https://") {
             return Err(InstallError::InsecureUrl);
         }
@@ -332,17 +382,35 @@ impl HttpFetcher {
             )));
         }
         let declared_size = response.content_length().unwrap_or(0);
-        let body = read_limited(response, declared_size, MAX_MANIFEST_BYTES, &|_, _| {})?;
+        let body = read_with_cancel(
+            response,
+            declared_size,
+            MAX_MANIFEST_BYTES,
+            &|_, _| {},
+            &self.cancel,
+        )?;
         let published: PublishedManifest = serde_json::from_slice(&body)
             .map_err(|error| InstallError::DownloadFailed(format!("无法解析模型清单：{error}")))?;
         published_manifest_to_model_manifest(&published, expected_mode)
     }
 
     /// 下载单个模型文件：非 2xx 状态、超限、长度与清单不符均报错。
-    fn download_file(&self, url: &str, file: &ModelManifestFile) -> Result<Vec<u8>, InstallError> {
+    fn download_file(
+        &self,
+        url: &str,
+        file: &ModelManifestFile,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<Vec<u8>, InstallError> {
         #[cfg(test)]
         if let Some(fixture) = &self.fixture {
-            return fixture(url);
+            let bytes = fixture(url)?;
+            return read_with_cancel(
+                bytes.as_slice(),
+                file.size,
+                MAX_MODEL_FILE_BYTES,
+                progress,
+                &self.cancel,
+            );
         }
         let response = self
             .file_client
@@ -356,29 +424,47 @@ impl HttpFetcher {
                 response.status().as_u16()
             )));
         }
-        read_limited(response, file.size, MAX_MODEL_FILE_BYTES, &|done, total| {
-            (self.on_progress)(done, total)
-        })
+        read_with_cancel(
+            response,
+            file.size,
+            MAX_MODEL_FILE_BYTES,
+            progress,
+            &self.cancel,
+        )
     }
 }
 
 /// 把清单条目映射为下载地址后交给 `HttpFetcher`（`install_engine_models` 的端口适配）。
 struct UrlFetcher<'a> {
     http: &'a HttpFetcher,
-    base_url: &'a str,
+    manifest: &'a ModelManifest,
+    total: u64,
 }
 
 impl ModelArtifactFetcher for UrlFetcher<'_> {
+    fn check_cancelled(&self) -> Result<(), InstallError> {
+        check_cancelled(&self.http.cancel)
+    }
+
     fn fetch_file(&self, file: &ModelManifestFile) -> Result<Vec<u8>, InstallError> {
-        self.http
-            .download_file(&file_download_url(self.base_url, &file.relative_path), file)
+        // install_with_cache 按清单顺序逐个下载，前序文件已完成长度与哈希校验。
+        let offset: u64 = self
+            .manifest
+            .files
+            .iter()
+            .take_while(|entry| entry.relative_path != file.relative_path)
+            .map(|entry| entry.size)
+            .sum();
+        let url = file_download_url(&self.manifest.base_url, &file.relative_path);
+        self.http.download_file(&url, file, &|read, _| {
+            (self.http.on_progress)(offset + read, self.total)
+        })
     }
 }
 
-/// 安装单个 OCR 模式的模型：逐源取清单 → staging 下载校验 → 原子落盘 → 写清单缓存。
+/// 安装单个 OCR 模式的模型：逐源取清单 → staging 下载校验 → 提交权重与清单。
 ///
-/// 安装根就是 `ocr_root`：清单的 `relative_path` 已带 `paddle/{mode}/` 前缀。任一步失败都不会
-/// 触碰已装模型，也不会写清单缓存。
+/// 安装根就是 `ocr_root`，清单的 `relative_path` 已带 `paddle/{mode}/` 前缀。
 pub fn install_paddle_models(
     ocr_root: &Path,
     mode: OcrMode,
@@ -386,16 +472,34 @@ pub fn install_paddle_models(
     fetch_manifest: ManifestFetcher<'_>,
     http: &HttpFetcher,
 ) -> Result<InstalledModel, InstallError> {
-    let manifest = fetch_manifest_from_sources(sources, fetch_manifest)?;
-    ensure_manifest_matches_mode(&manifest, mode)?;
-
+    let manifest = fetch_manifest_from_sources(sources, &|url| {
+        check_cancelled(&http.cancel)?;
+        let result = fetch_manifest(url);
+        check_cancelled(&http.cancel)?;
+        let manifest = result?;
+        ensure_manifest_matches_mode(&manifest, mode)?;
+        validate_model_manifest(&manifest, PADDLE_TARGET)?;
+        Ok(manifest)
+    })?;
+    let total = manifest
+        .files
+        .iter()
+        .try_fold(0_u64, |sum, entry| sum.checked_add(entry.size))
+        .ok_or_else(|| InstallError::DownloadFailed("清单总大小超限".into()))?;
     let fetcher = UrlFetcher {
         http,
-        base_url: manifest.base_url.as_str(),
+        manifest: &manifest,
+        total,
     };
-    let installed = install_engine_models(ocr_root, PADDLE_TARGET, &manifest, &fetcher)?;
-    write_manifest_cache(ocr_root, mode, &manifest)?;
-    Ok(installed)
+    let content = serde_json::to_vec_pretty(&manifest)
+        .map_err(|error| InstallError::Io(error.to_string()))?;
+    install_with_cache(
+        ocr_root,
+        PADDLE_TARGET,
+        &manifest,
+        &fetcher,
+        Some((manifest_cache_path(ocr_root, mode)?, content)),
+    )
 }
 
 /// 逐个清单源尝试，全部失败时汇总每个源的错误。
@@ -412,6 +516,7 @@ fn fetch_manifest_from_sources(
     for url in sources {
         match fetch_manifest(url) {
             Ok(manifest) => return Ok(manifest),
+            Err(InstallError::Cancelled) => return Err(InstallError::Cancelled),
             Err(error) => errors.push(format!("{url}：{error}")),
         }
     }
@@ -427,10 +532,13 @@ fn ensure_manifest_matches_mode(
     mode: OcrMode,
 ) -> Result<(), InstallError> {
     let mode_prefix = format!("{PADDLE_MODEL_DIR}/{}/", mode.as_db_str());
-    if manifest
-        .files
-        .iter()
-        .all(|file| file.relative_path.starts_with(&mode_prefix))
+    // 线上清单转换时已验证角色。缓存兼容统一标注为 model 的条目，按实际文件名和相对路径识别。
+    if manifest.files.len() == PADDLE_LAYOUT.len()
+        && PADDLE_LAYOUT.iter().all(|&(_, name)| {
+            manifest.files.iter().any(|file| {
+                file.name == name && file.relative_path.strip_prefix(&mode_prefix) == Some(name)
+            })
+        })
     {
         return Ok(());
     }
@@ -498,24 +606,15 @@ fn manifest_cache_path(ocr_root: &Path, mode: OcrMode) -> Result<PathBuf, Instal
     Ok(mode_dir(ocr_root, mode)?.join(MANIFEST_CACHE_FILE))
 }
 
-/// 安装成功后写入清单缓存（原生 `ModelManifest` 形态）。
-fn write_manifest_cache(
-    ocr_root: &Path,
-    mode: OcrMode,
-    manifest: &ModelManifest,
-) -> Result<(), InstallError> {
-    let path = manifest_cache_path(ocr_root, mode)?;
-    let content = serde_json::to_string_pretty(manifest)
-        .map_err(|error| InstallError::Io(error.to_string()))?;
-    fs::write(&path, content).map_err(|error| InstallError::Io(error.to_string()))
-}
-
 /// 读取缓存清单；缺失、损坏或引擎标识不是当前引擎时视为无缓存。
 fn read_manifest_cache(ocr_root: &Path, mode: OcrMode) -> Option<ModelManifest> {
     let path = manifest_cache_path(ocr_root, mode).ok()?;
     let content = fs::read_to_string(path).ok()?;
     let manifest: ModelManifest = serde_json::from_str(&content).ok()?;
-    if manifest.engine != PADDLE_ENGINE_ID {
+    if manifest.engine != PADDLE_ENGINE_ID
+        || ensure_manifest_matches_mode(&manifest, mode).is_err()
+        || validate_model_manifest(&manifest, PADDLE_TARGET).is_err()
+    {
         return None;
     }
     Some(manifest)
@@ -923,7 +1022,19 @@ mod tests {
             InstallError::SizeMismatch { expected, actual } if expected == 200_001 && actual == 200_000
         ));
 
-        // 超出单文件上限：读到第 2 块即中止
+        let mut oversized = Cursor::new(&payload);
+        let err =
+            read_limited(&mut oversized, 3, 1_000_000, &|_, _| panic!("oversized")).unwrap_err();
+        assert!(matches!(
+            err,
+            InstallError::SizeMismatch {
+                expected: 3,
+                actual: 4
+            }
+        ));
+        assert_eq!(oversized.position(), 4);
+
+        // 声明大小超出单文件上限
         let err = read_limited(Cursor::new(payload), expected, 100_000, &|_, _| {}).unwrap_err();
         assert!(matches!(err, InstallError::DownloadFailed(_)));
 
@@ -941,6 +1052,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bytes, b"unknown-length");
+    }
+
+    #[test]
+    fn install_progress_covers_all_files_and_skips_wrong_mode_source() {
+        let tmp = tempdir().unwrap();
+        let mode = OcrMode::Fast;
+        let fast = published_manifest_to_model_manifest(
+            &published_manifest("fast", b"12", b"345", b"6"),
+            mode,
+        )
+        .unwrap();
+        let best = published_manifest_to_model_manifest(
+            &published_manifest("best", b"a", b"b", b"c"),
+            OcrMode::Best,
+        )
+        .unwrap();
+        let mut http = fixture_http(fixture_urls("fast", b"12", b"345", b"6"));
+        let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = progress.clone();
+        http.on_progress = Arc::new(move |read, total| seen.lock().unwrap().push((read, total)));
+        install_paddle_models(
+            tmp.path(),
+            mode,
+            &["wrong".into(), "valid".into()],
+            &|url| {
+                Ok(if url == "wrong" {
+                    best.clone()
+                } else {
+                    fast.clone()
+                })
+            },
+            &http,
+        )
+        .unwrap();
+        assert_eq!(*progress.lock().unwrap(), vec![(2, 6), (5, 6), (6, 6)]);
+        assert!(paddle_model_status(tmp.path(), mode).installed);
     }
 
     #[test]
@@ -1016,6 +1163,115 @@ mod tests {
     }
 
     #[test]
+    fn cancel_during_read_stops_before_next_chunk() {
+        let cancel = AtomicBool::new(false);
+        let bytes = vec![7u8; 128 * 1024];
+        let mut reader = Cursor::new(&bytes);
+        let result = read_with_cancel(
+            &mut reader,
+            0,
+            bytes.len() as u64,
+            &|_, _| {
+                cancel.store(true, Ordering::Release);
+            },
+            &cancel,
+        );
+        assert_eq!(result, Err(InstallError::Cancelled));
+        assert_eq!(reader.position(), 64 * 1024);
+    }
+
+    #[test]
+    fn cancel_stops_manifest_fallback_and_preserves_installed_model() {
+        let tmp = tempdir().unwrap();
+        let mode = OcrMode::Fast;
+        install_with_fixtures(tmp.path(), mode);
+        let old = paddle_model_status(tmp.path(), mode);
+        let sources = ["first".to_owned(), "second".to_owned()];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let http = fixture_http(HashMap::new()).with_cancel(cancel.clone());
+        let result = install_paddle_models(
+            tmp.path(),
+            mode,
+            &sources,
+            &|url| {
+                assert_eq!(url, "first");
+                cancel.store(true, Ordering::Release);
+                Err(InstallError::DownloadFailed("interrupted".into()))
+            },
+            &http,
+        );
+        assert_eq!(result, Err(InstallError::Cancelled));
+        assert_eq!(paddle_model_status(tmp.path(), mode), old);
+    }
+
+    #[test]
+    fn cancellation_after_last_file_preserves_weights_and_manifest() {
+        let tmp = tempdir().unwrap();
+        let mode = OcrMode::Fast;
+        install_with_fixtures(tmp.path(), mode);
+        let old = paddle_model_status(tmp.path(), mode);
+        let manifest = published_manifest_to_model_manifest(
+            &published_manifest("fast", b"d", b"r", b"c"),
+            mode,
+        )
+        .unwrap();
+        let files = fixture_urls("fast", b"d", b"r", b"c");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut http = fixture_http(HashMap::new()).with_cancel(cancel.clone());
+        let last = manifest.files.last().unwrap().relative_path.clone();
+        http.fixture = Some(Arc::new(move |url| {
+            if url.ends_with(&last) {
+                cancel.store(true, Ordering::Release);
+            }
+            files[url].clone()
+        }));
+        let result = install_paddle_models(
+            tmp.path(),
+            mode,
+            &["first".into()],
+            &|_| Ok(manifest.clone()),
+            &http,
+        );
+        assert_eq!(result, Err(InstallError::Cancelled));
+        assert!(old.installed);
+        assert_eq!(paddle_model_status(tmp.path(), mode), old);
+        assert!(fs::read_dir(tmp.path()).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".staging-")));
+    }
+
+    #[test]
+    fn cache_replacement_failure_rolls_back_model_files() {
+        let tmp = tempdir().unwrap();
+        let mode = OcrMode::Fast;
+        let (det, rec, charset) = install_with_fixtures(tmp.path(), mode);
+        let cache = manifest_cache_path(tmp.path(), mode).unwrap();
+        fs::remove_file(&cache).unwrap();
+        fs::create_dir(&cache).unwrap();
+        let manifest = published_manifest_to_model_manifest(
+            &published_manifest("fast", b"d", b"r", b"c"),
+            mode,
+        )
+        .unwrap();
+        let http = fixture_http(fixture_urls("fast", b"d", b"r", b"c"));
+        let result = install_paddle_models(
+            tmp.path(),
+            mode,
+            &["first".into()],
+            &|_| Ok(manifest.clone()),
+            &http,
+        );
+        assert!(matches!(result, Err(InstallError::Io(_))));
+        let paths = paddle_model_paths_under(tmp.path(), mode).unwrap();
+        assert_eq!(fs::read(paths.det).unwrap(), det);
+        assert_eq!(fs::read(paths.rec).unwrap(), rec);
+        assert_eq!(fs::read(paths.charset).unwrap(), charset);
+        assert!(cache.is_dir());
+    }
+
+    #[test]
     fn failed_download_leaves_previous_models_intact() {
         let tmp = tempdir().unwrap();
         let ocr_root = tmp.path();
@@ -1054,7 +1310,11 @@ mod tests {
 
         // 已装模型内容不变，staging 已清理，失败不落清单缓存
         assert_eq!(fs::read(&paths.det).unwrap(), old_bytes);
-        assert!(!ocr_root.join(".staging-paddle-2.0.0").exists());
+        assert!(fs::read_dir(ocr_root).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".staging-")));
         assert!(!manifest_cache_path(ocr_root, OcrMode::Fast)
             .unwrap()
             .exists());
@@ -1086,6 +1346,23 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, InstallError::DownloadFailed(_)));
         assert!(!ocr_root.join(PADDLE_MODEL_DIR).exists());
+    }
+
+    #[test]
+    fn incomplete_or_cross_mode_cache_does_not_report_installed() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        install_with_fixtures(root, OcrMode::Fast);
+        install_with_fixtures(root, OcrMode::Best);
+        let path = manifest_cache_path(root, OcrMode::Fast).unwrap();
+        let mut manifest = read_manifest_cache(root, OcrMode::Fast).unwrap();
+        manifest.files.pop();
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(!paddle_model_status(root, OcrMode::Fast).installed);
+
+        fs::copy(manifest_cache_path(root, OcrMode::Best).unwrap(), path).unwrap();
+        assert!(!paddle_model_status(root, OcrMode::Fast).installed);
+        assert!(paddle_model_status(root, OcrMode::Best).installed);
     }
 
     #[test]

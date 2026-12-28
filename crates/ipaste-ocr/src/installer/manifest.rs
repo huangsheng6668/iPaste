@@ -10,6 +10,8 @@ pub const KNOWN_MODEL_TARGETS: &[&str] = &["windows-x86_64", "macos-aarch64"];
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[serde(tag = "code", content = "detail", rename_all = "snake_case")]
 pub enum InstallError {
+    #[error("已取消模型下载")]
+    Cancelled,
     #[error("模型清单路径不安全：{0}")]
     UnsafePath(String),
     #[error("模型清单目标平台不受支持：{0}")]

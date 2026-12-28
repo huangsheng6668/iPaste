@@ -7,10 +7,10 @@ use std::sync::Mutex;
 use arboard::{Clipboard, Error as ClipboardError, ImageData};
 use image::{ImageEncoder, Limits};
 use ipaste_core::error::AppError;
-use ipaste_core::model::CapturedClipboardItem;
+use ipaste_core::model::{CapturedClipboardItem, PasteRequest};
 use ipaste_core::util::{detect_clip_type, hash_bytes, hash_text, preview};
 
-use crate::ports::ClipboardPort;
+use crate::ports::{ClipboardPort, PasteWrite};
 
 const IMAGE_FILE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "ico"];
 const IMAGE_MAX_DIMENSION: u32 = 32_768;
@@ -34,15 +34,70 @@ impl NativeClipboardPort {
         Self::default()
     }
 
-    fn record_self_write(&self, change_id: Option<u64>, content_hash: Option<String>) {
-        if let Ok(mut guard) = self.last_write.lock() {
-            if change_id.is_some() {
-                guard.change_id = change_id;
+    fn write_payload(
+        &self,
+        text: &str,
+        image: bool,
+        ready: &dyn Fn() -> bool,
+    ) -> Result<PasteWrite, AppError> {
+        let (hash, pixels) = if image {
+            let bytes = read_bounded_image_bytes(Path::new(text))?;
+            let rgba = decode_bounded_rgba(&bytes)?;
+            let (width, height) = rgba.dimensions();
+            (
+                hash_bytes(&bytes),
+                Some(ImageData {
+                    width: width as usize,
+                    height: height as usize,
+                    bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+                }),
+            )
+        } else {
+            (hash_text(text.trim()), None)
+        };
+
+        // Image decoding can outlive the panel or a newer external copy.
+        // Keep the final check next to the write, inside the marker lock.
+        self.write_marked(hash, ready, || {
+            let mut clipboard = Clipboard::new()
+                .map_err(|e| AppError::internal(format!("无法访问系统剪贴板：{e}")))?;
+            if let Some(image) = pixels {
+                clipboard
+                    .set_image(image)
+                    .map_err(|e| AppError::internal(format!("写入剪贴板图片失败：{e}")))?;
+            } else {
+                clipboard
+                    .set_text(text)
+                    .map_err(|e| AppError::internal(format!("写入系统剪贴板失败：{e}")))?;
             }
-            if content_hash.is_some() {
-                guard.content_hash = content_hash;
-            }
+            Ok(platform_clipboard_change_id())
+        })
+    }
+
+    fn copy(&self, text: &str, image: bool) -> Result<Option<u64>, AppError> {
+        match self.write_payload(text, image, &|| true)? {
+            PasteWrite::Written(id) => Ok(id),
+            PasteWrite::Cancelled => unreachable!("unconditional copy"),
         }
+    }
+
+    // A poll observing a new revision must not see the marker for the previous one.
+    fn write_marked(
+        &self,
+        content_hash: String,
+        ready: &dyn Fn() -> bool,
+        write: impl FnOnce() -> Result<Option<u64>, AppError>,
+    ) -> Result<PasteWrite, AppError> {
+        let mut marker = self.last_write.lock().unwrap_or_else(|e| e.into_inner());
+        if !ready() {
+            return Ok(PasteWrite::Cancelled);
+        }
+        let change_id = write()?;
+        *marker = WriteMarker {
+            change_id,
+            content_hash: Some(content_hash),
+        };
+        Ok(PasteWrite::Written(change_id))
     }
 }
 
@@ -66,19 +121,47 @@ pub fn platform_clipboard_change_id() -> Option<u64> {
     None
 }
 
+#[test]
+fn copying_same_text_again_is_a_new_change() {
+    let port = NativeClipboardPort::new();
+    port.write_marked("x".into(), &|| true, || Ok(Some(10)))
+        .unwrap();
+    assert!(port
+        .write_marked("y".into(), &|| true, || Err(AppError::ClipboardBusy))
+        .is_err());
+    assert!(port.is_self_write(Some(10), None));
+    assert!(port.is_self_write(None, Some("x")));
+    assert!(!port.is_self_write(Some(11), Some("x")));
+}
+
+#[test]
+fn cancelled_image_paste_preserves_the_previous_write_marker() {
+    let port = NativeClipboardPort::new();
+    port.write_marked("old".into(), &|| true, || Ok(Some(8)))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.png");
+    image::RgbaImage::new(8, 8).save(&path).unwrap();
+    let request = PasteRequest {
+        history_id: "fixture".into(),
+        clip_type: "image".into(),
+        text: path.to_string_lossy().into_owned(),
+    };
+    let cancelled = port.write_for_paste(&request, &|| false).unwrap();
+    assert!(matches!(cancelled, PasteWrite::Cancelled));
+    assert!(port.is_self_write(Some(8), None));
+    assert!(port.is_self_write(None, Some("old")));
+}
+
 impl ClipboardPort for NativeClipboardPort {
     fn current_change_id(&self) -> Option<u64> {
         platform_clipboard_change_id()
     }
 
     fn is_self_write(&self, change_id: Option<u64>, content_hash: Option<&str>) -> bool {
-        let Ok(guard) = self.last_write.lock() else {
-            return false;
-        };
+        let guard = self.last_write.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(cur), Some(marked)) = (change_id, guard.change_id) {
-            if cur == marked {
-                return true;
-            }
+            return cur == marked;
         }
         if let (Some(cur_h), Some(marked_h)) = (content_hash, guard.content_hash.as_deref()) {
             if cur_h == marked_h {
@@ -89,8 +172,10 @@ impl ClipboardPort for NativeClipboardPort {
     }
 
     fn read_current(&self) -> Result<Option<CapturedClipboardItem>, AppError> {
-        let mut clipboard =
-            Clipboard::new().map_err(|e| AppError::internal(format!("无法访问系统剪贴板：{e}")))?;
+        let mut clipboard = Clipboard::new().map_err(|e| match e {
+            ClipboardError::ClipboardOccupied => AppError::ClipboardBusy,
+            _ => AppError::internal(format!("无法访问系统剪贴板：{e}")),
+        })?;
 
         #[cfg(target_os = "macos")]
         if let Some(item) = read_image_file_list(&mut clipboard)? {
@@ -100,7 +185,7 @@ impl ClipboardPort for NativeClipboardPort {
         match clipboard.get_image() {
             Ok(img) => return captured_item_from_image(&img).map(Some),
             Err(err) if format_not_available(&err) => {}
-            Err(ClipboardError::ClipboardOccupied) => return Ok(None),
+            Err(ClipboardError::ClipboardOccupied) => return Err(AppError::ClipboardBusy),
             Err(err) => {
                 return Err(AppError::internal(format!("读取剪贴板图片失败：{err}")));
             }
@@ -127,40 +212,25 @@ impl ClipboardPort for NativeClipboardPort {
                 }))
             }
             Err(err) if format_not_available(&err) => Ok(None),
-            Err(ClipboardError::ClipboardOccupied) => Ok(None),
+            Err(ClipboardError::ClipboardOccupied) => Err(AppError::ClipboardBusy),
             Err(err) => Err(AppError::internal(format!("读取剪贴板文本失败：{err}"))),
         }
     }
 
     fn write_text(&self, text: &str) -> Result<Option<u64>, AppError> {
-        let mut clipboard =
-            Clipboard::new().map_err(|e| AppError::internal(format!("无法访问系统剪贴板：{e}")))?;
-        clipboard
-            .set_text(text)
-            .map_err(|e| AppError::internal(format!("写入系统剪贴板失败：{e}")))?;
-        let cid = platform_clipboard_change_id();
-        self.record_self_write(cid, Some(hash_text(text.trim())));
-        Ok(cid)
+        self.copy(text, false)
     }
 
     fn write_image_file(&self, path: &str) -> Result<Option<u64>, AppError> {
-        let p = Path::new(path);
-        let bytes = read_bounded_image_bytes(p)?;
-        let rgba = decode_bounded_rgba(&bytes)?;
-        let (width, height) = rgba.dimensions();
-        let hash = hash_bytes(&bytes);
-        let mut clipboard =
-            Clipboard::new().map_err(|e| AppError::internal(format!("无法访问系统剪贴板：{e}")))?;
-        clipboard
-            .set_image(ImageData {
-                width: width as usize,
-                height: height as usize,
-                bytes: std::borrow::Cow::Owned(rgba.into_raw()),
-            })
-            .map_err(|e| AppError::internal(format!("写入剪贴板图片失败：{e}")))?;
-        let cid = platform_clipboard_change_id();
-        self.record_self_write(cid, Some(hash));
-        Ok(cid)
+        self.copy(path, true)
+    }
+
+    fn write_for_paste(
+        &self,
+        request: &PasteRequest,
+        ready: &dyn Fn() -> bool,
+    ) -> Result<PasteWrite, AppError> {
+        self.write_payload(&request.text, request.clip_type == "image", ready)
     }
 }
 
@@ -177,7 +247,7 @@ fn read_image_file_list(
     match clipboard.get().file_list() {
         Ok(paths) => captured_item_from_file_list(&paths),
         Err(err) if format_not_available(&err) => Ok(None),
-        Err(ClipboardError::ClipboardOccupied) => Ok(None),
+        Err(ClipboardError::ClipboardOccupied) => Err(AppError::ClipboardBusy),
         Err(err) => Err(AppError::internal(format!("读取剪贴板文件列表失败：{err}"))),
     }
 }

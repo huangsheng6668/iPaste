@@ -40,6 +40,12 @@ pub enum LanAction {
     Delete(String),
 }
 
+pub struct JoinConfirmation {
+    pub endpoint_id: String,
+    pub pin: String,
+    pub fingerprint: String,
+}
+
 /// 窗口的界面状态：来自同步的最新快照，加上用户正在输入的内容。
 pub struct LanView {
     pub state: LanState,
@@ -51,7 +57,7 @@ pub struct LanView {
     /// 第一次点「撤销」记下的设备；再点一次才真正撤销。
     pub confirm_revoke: Option<String>,
     /// 待确认的加入：显示对方指纹，用户确认后才真正发起配对。
-    pub confirm_join: Option<(String, String, String)>,
+    pub confirm_join: Option<JoinConfirmation>,
 }
 
 impl LanView {
@@ -367,6 +373,15 @@ fn render_join(
         t("加入对方", "Join a device"),
         theme,
     ));
+    if view.state.joining {
+        return card.child(body_text(
+            t(
+                "正在连接，等待对方确认配对…",
+                "Connecting and waiting for approval…",
+            ),
+            theme,
+        ));
+    }
     if view.state.nearby.is_empty() {
         card = card.child(body_text(
             t(
@@ -446,7 +461,12 @@ fn render_join(
                 )),
         );
     }
-    if let Some((endpoint_id, _name, fingerprint)) = &view.confirm_join {
+    if let Some(JoinConfirmation {
+        endpoint_id,
+        fingerprint,
+        ..
+    }) = &view.confirm_join
+    {
         card = card.child(
             div()
                 .px(px(14.))

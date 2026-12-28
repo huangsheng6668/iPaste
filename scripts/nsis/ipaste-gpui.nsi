@@ -16,7 +16,7 @@ RequestExecutionLevel user
   !define GPUI_EXE "target\x86_64-pc-windows-msvc\release\ipaste-gpui.exe"
 !endif
 !ifndef ICON_ICO
-  !define ICON_ICO "src-tauri\icons\icon.ico"
+  !define ICON_ICO "assets\icons\icon.ico"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "dist\release\iPaste_${VERSION}_x64-setup.exe"

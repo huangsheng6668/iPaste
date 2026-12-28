@@ -203,11 +203,23 @@ fn disposable_v1_12_1_fixture_handoff_and_backward_bridge_safety() {
     assert!(!settings_json.contains("CANARY_CLOUD_KEY_FIXTURE"));
     assert!(!settings_json.contains("CANARY_OCR_KEY_FIXTURE"));
 
-    // 原生 GPUI 写入新的分类条目，然后优雅关闭
+    // 同秒捕获时图片可能排在首行。只允许编辑文本，重新打开后还要能读到原图片路径。
+    let text = snap
+        .page
+        .clips
+        .iter()
+        .find(|c| c.clip_type == "text")
+        .unwrap();
+    let image = snap
+        .page
+        .clips
+        .iter()
+        .find(|c| c.clip_type == "image")
+        .unwrap();
     let new_item = ctx
         .commands()
         .update_clip_content(
-            snap.page.clips[0].id.clone(),
+            text.id.clone(),
             ipaste_core::model::CollectionKind::History,
             "native-gpui-updated-content".into(),
         )
@@ -229,7 +241,8 @@ fn disposable_v1_12_1_fixture_handoff_and_backward_bridge_safety() {
     assert!(bridge_page
         .clips
         .iter()
-        .any(|c| c.text == "native-gpui-updated-content"));
+        .any(|c| c.id == text.id && c.text == "native-gpui-updated-content"));
+    assert!(bridge_page.clips.iter().any(|c| c == image));
 
     let conn = bridge_store.connect().unwrap();
     let (status, stdout, started_at): (String, String, String) = conn

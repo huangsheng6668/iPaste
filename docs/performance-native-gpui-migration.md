@@ -1,5 +1,7 @@
 # iPaste 原生 GPUI 迁移性能基线与测量协议
 
+> 下文的旧版路径和命令对应历史提交。当前实现位于 [ipaste-core 存储层](../crates/ipaste-core/src/store.rs)，原生构建及复测见[退役记录](gpui-1.0-rollout-and-retirement.md)。
+>
 > 日期：2026-12-20 · 分支：`gpui-migration`（基线对照 `main` @ `4919dc5` / v1.12.1）
 >
 > **重要声明**：本文当前仅包含隔离环境下可复现的**合成数据微基准与 SQLite 查询基线**（用于锚定数据层耗时与验证夹具脚本）。**端到端（E2E）A/B/C 性能数据尚未采集**（需在隔离的 Windows 沙盒/独立账号及 macOS Intel / Apple Silicon 真机上运行）。在真实端到端测量完成前，**不宣称 GPUI 带来任何性能提升**，亦不以微基准替代端到端验收。

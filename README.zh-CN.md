@@ -12,20 +12,21 @@ iPaste 常驻系统托盘，在本机记录剪贴板历史。你可以用全局�
 
 ## 特性
 
+> 当前桌面端使用 GPUI。截图和本地 OCR 目前仅支持 Windows。macOS Vision、Manga-OCR 和旧版快捷动作尚未接入。详见[稳定性优化计划](docs/gpui-stabilization-plan.md)。
+
 - 本地优先：剪贴板历史存储在当前设备的本地 SQLite 数据库中。
-- 快速唤出：默认使用 <kbd>Command</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd> 打开面板，按 <kbd>Command</kbd> + <kbd>Shift</kbd> + <kbd>O</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>O</kbd> 唤起截图 OCR（均可在设置中自定义）。
+- 使用 <kbd>Command</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd> 或 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd> 唤出面板。可在设置里自定义快捷键。
 - 多类型记录：支持文本、链接、颜色、HTML 片段、图片和文件类剪贴板内容。
 - 搜索与键盘操作：面板为快速查找和回车粘贴优化，适合高频使用。
 - 保存分类：把常用片段保存为分类条目，用于代码片段、命令、地址、回复模板和提示词。
-- 截图 OCR：使用全局快捷键跨多显示器快速框选屏幕任意区域，自动提取文字并复制到剪贴板，弹出独立结果窗口查看分词与切换引擎。
+- 在 Windows 上按 `Ctrl+Shift+O` 框选屏幕区域，识别结果会在独立窗口中显示。
 - 图片查看：支持图片预览、缩放、旋转、复制回剪贴板，以及 OCR 文本提取。
-- 多 OCR 引擎：支持本地引擎（macOS Vision、Windows PaddleOCR 快速/精确模式，以及日漫专用的 Manga-OCR 本地 ONNX sidecar）与 OpenAI 兼容云端端点（GPT-4o、GLM-4V、Qwen-VL、本地 Ollama/vLLM，支持自定义 System / User 提示词列表及语言占位符动态插值），可在结果窗与查看器中无缝直切。
+- Windows 支持本地 PaddleOCR 和 OpenAI 兼容的识别服务。
 - 追加复制：可把多次文本复制临时合并为一个片段，适合收集多段资料。
 - 跨设备同步：两台设备交换一次性邀请票据即可跨互联网互信，剪贴板内容端到端加密直传（QUIC + NAT 打洞，打洞失败经中继转发密文），无需云账号；支持多设备管理、撤销与自动重连。
-- 快捷动作：把 shell 命令保存为一键执行的面板动作，支持可选确认、输出流式展示和 JSON 导入导出。
 - 可配置偏好：支持历史保留时长、面板布局、打开行为、全局快捷键（面板与 OCR）、语言和 OCR 引擎配置。
 - 可选自托管同步：只同步保存分类和已保存的类文本内容，原始剪贴板历史始终留在本机。
-- 签名更新：内置 Tauri 更新器支持，发布产物可通过 GitHub Releases 或 Cloudflare R2 分发。
+- 应用会校验更新包的签名和版本。发布产物通过 GitHub Releases 或 Cloudflare R2 分发。
 
 ## 下载
 
@@ -35,11 +36,11 @@ iPaste 常驻系统托盘，在本机记录剪贴板历史。你可以用全局�
 
 | 平台 | 架构 | 说明 |
 | --- | --- | --- |
-| Windows | x64 | 使用系统 WebView2 Runtime；没有时需要先安装。 |
+| Windows | x64 | 原生 GPUI 安装包，无需 WebView2。 |
 | macOS | Apple Silicon | 自动粘贴需要授予辅助功能权限。 |
 | macOS | Intel | 自动粘贴需要授予辅助功能权限。 |
 
-Linux 暂未作为正式目标平台。Tauri 具备跨平台能力，但当前仓库主要验证 macOS 和 Windows。
+当前发布目标为 macOS 和 Windows。
 
 ### macOS：提示「已损坏，无法打开」
 
@@ -61,12 +62,7 @@ xattr -dr com.apple.quarantine /Applications/iPaste.app
 
 ### macOS 权限说明
 
-iPaste 在 macOS 上需要两个不同的权限，请在「系统设置 → 隐私与安全性」中分别授予：
-
-- **辅助功能**：用于自动粘贴（模拟按键）。
-- **屏幕录制**：用于截图识别文字（OCR）。注意它与辅助功能是两个独立权限，只勾辅助功能时截图 OCR 无法使用。
-
-勾选权限后需要**完全退出并重启 iPaste** 才会生效。由于安装包未做签名，**每次升级 iPaste 后权限可能会失效**（表现为设置里勾选着但应用提示未授权）：请在对应权限列表中先移除 iPaste，再重新添加并勾选，然后重启应用。
+自动粘贴需要「辅助功能」权限。在「系统设置 → 隐私与安全性 → 辅助功能」中启用 iPaste，再完全退出并重新启动应用。如果升级后权限失效，可以先移除 iPaste，再重新添加并启用。
 
 ## 快速上手
 
@@ -74,16 +70,18 @@ iPaste 在 macOS 上需要两个不同的权限，请在「系统设置 → 隐�
 2. 像平时一样复制文本、链接、颜色或图片。
 3. 按 <kbd>Command</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd> 或 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>V</kbd> 唤出面板。
 4. 搜索、选择条目，然后按回车粘贴回当前应用。
-5. 随时按 <kbd>Command</kbd> + <kbd>Shift</kbd> + <kbd>O</kbd> 或 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>O</kbd> 框选屏幕进行截图 OCR，识别文字将自动复制到剪贴板。
+5. 在 Windows 上按 `Ctrl+Shift+O` 框选截图，识别成功后可从结果窗口复制文字。
 6. 对长期复用的内容，保存到分类并按自己的工作流整理。
 
-macOS 上的自动粘贴需要辅助功能权限，截图 OCR 需要屏幕录制权限。Windows 上的图片 OCR 需要在设置中下载 PaddleOCR 模型（日漫识别亦可下载专用的 Manga-OCR 模型）。
+Windows 本地图片识别需要先在设置中下载 PaddleOCR 模型。
+
+Windows GPUI 版在「设置 → OCR」中分别管理快速和精确模式的模型。下载时可以点「取消下载」。切换精度或关闭设置窗口也会请求取消，正在等待网络响应时可能需要等到请求返回或超时。删除只影响当前模式，按 Esc 可退出确认。
 
 ## 隐私与数据
 
 iPaste 的默认模型是本地优先。
 
-- 自动捕获的剪贴板历史不会被上传或同步。
+- 自托管云同步不包含自动捕获的历史。已配对设备间可单独开启自动推送。
 - 本地数据保存在系统应用数据目录下的 SQLite 数据库中。
 - 跨设备同步在你自己的设备间跨互联网直接传输内容。互信由一次性邀请票据建立，传输由 QUIC TLS 端到端加密（NAT 打洞失败时中继仅转发密文），无需云账号。
 - 启用云同步时，只同步分类和已保存的文本、链接、颜色、HTML 内容。
@@ -97,122 +95,76 @@ iPaste 的默认模型是本地优先。
 
 | 平台 | 状态 | 备注 |
 | --- | --- | --- |
-| macOS | 已支持 | OCR 使用系统 Vision 框架；Apple Silicon 支持 Manga-OCR 本地 ONNX sidecar；自动粘贴需要辅助功能权限；截图 OCR 需要屏幕录制权限。 |
-| Windows | 已支持 | OCR 使用可下载的 PaddleOCR 模型（支持快速与精确模式）；支持 Manga-OCR 本地 ONNX sidecar。 |
+| macOS | 已支持 | 自动粘贴需要辅助功能权限。 |
+| Windows | 已支持 | 本地 OCR 可下载快速或精确模型。 |
 | Linux | 暂未支持 | 当前没有正式发布和完整验证。 |
-
-## 技术栈
-
-- Tauri 2：桌面外壳、托盘、窗口、更新器和系统集成。
-- Rust：剪贴板捕获、SQLite 存储、全局快捷键、粘贴自动化、OCR 管线和同步编排。
-- Vue 3、TypeScript、Pinia、Vite、Tailwind CSS 4：应用界面。
-- `rusqlite`：本地 SQLite 持久化。
-- Cloudflare Pages/Workers 兼容 API：可选同步服务。
 
 ## 开发
 
-### 环境要求
+桌面应用使用 Rust、GPUI 和 SQLite。[CI](.github/workflows/ci.yml) 使用 Rust 1.95.0。Windows 需要 MSVC 构建工具、Windows SDK 和 LLVM，macOS 需要 Xcode Command Line Tools。首次构建可能需要下载原生依赖。
 
-- Node.js 22 或更高版本。
-- npm 10 或更高版本。
-- Rust stable 工具链。
-- 当前操作系统所需的 Tauri 2 平台依赖。
-
-macOS 开发需要 Xcode Command Line Tools。Windows 开发需要 Microsoft C++ Build Tools；如果系统没有 WebView2 Runtime，也需要一并安装。
-
-### 安装依赖
+在仓库根目录执行以下命令。预览使用隔离数据，不占用全局快捷键，也不访问生产凭据或剪贴板。无参数启动会打开正式用户数据目录。
 
 ```bash
-npm install
+cargo run --locked -p ipaste-gpui --bin ipaste-gpui -- --preview --seed-demo
+cargo build --locked --release -p ipaste-gpui --bin ipaste-gpui
 ```
 
-### Web 预览
+发布工具、脚本测试和性能夹具使用 Node.js 22 和 npm。运行 `npm ci` 后，`npm run dev` 启动隔离预览，`npm run build` 构建发布版可执行文件。正式安装包由发布工作流生成。为兼容已安装客户端，稳定版沿用原有签名工具和清单格式。
 
-```bash
-npm run dev
-```
-
-浏览器预览会在原生 Tauri API 不可用时使用模拟数据，适合做界面开发，但不会捕获真实系统剪贴板。
-
-### 桌面开发
-
-```bash
-npm run tauri dev
-```
-
-### 构建
-
-```bash
-npm run lint        # ESLint 检查
-npm test            # Vitest 前端单测
-npm run build       # 类型检查（vue-tsc）+ Vite 生产构建
-npm run tauri build # 桌面安装包
-```
-
-快速检查原生编译：
-
-```bash
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo test --manifest-path src-tauri/Cargo.toml
-```
-
-### 共享类型
-
-`src/types/generated/` 中的 TypeScript 绑定由 ts-rs 从 Rust 生成。修改 `models.rs` 共享模型或 `events.rs` 事件定义后，请重新生成并提交——CI 会校验新鲜度。
-
-```bash
-npm run gen:types
-```
-
-## 项目结构
-
-```text
-.
-├── src/                  # Vue 应用：组件、composables、Pinia store 与前端 API 封装
-├── src-tauri/            # Tauri 配置和 Rust 桌面后端
-│   └── src/              # Rust 后端模块（见下表）
-├── scripts/              # 发布、版本和更新器分发工具
-├── docs/                 # 运维文档和项目笔记
-├── key/                  # 公开更新器公钥；私钥不得进入 git
-└── .github/workflows/    # CI 与已签名桌面构建的发布工作流
-```
-
-`src-tauri/src/` 下的 Rust 后端按领域拆分为小模块：
-
-| 模块 | 职责 |
+| 路径 | 职责 |
 | --- | --- |
-| `lib.rs` | Tauri 构建入口（`run()` 组合根）与共享常量 |
-| `models.rs` | 命令和模块共享的结构化 serde 数据模型（经 ts-rs 导出为 TypeScript） |
-| `error.rs` | `AppError`：统一的命令错误契约（`{code, message, params}`） |
-| `events.rs` | 前后端事件名与 payload 的唯一来源；生成 `src/types/generated/events.ts` |
-| `util.rs` | 共享纯函数：哈希、剪贴板类型检测、`clean_*` 校验清理、本地化文案 |
-| `store.rs` + `store/` | SQLite 持久化，按域拆分子模块（clips/categories/settings/automations/sync/migrations/secrets） |
-| `capture/` | 截图 OCR：截图会话编排、多显示器全屏冻结、遮罩窗口与选区几何计算 |
-| `clipboard.rs` | 剪贴板捕获、规范化和写回 |
-| `cloud.rs` | 自托管同步 API 客户端 |
-| `lan_sync/` | 跨设备同步（v5）：iroh QUIC 传输、一次性邀请票据、设备身份与信任表、多设备会话注册、配对防护 |
-| `ocr/` | 图片与截图 OCR：调度与状态、PaddleOCR 执行与资源下载（Windows）、Vision 管线（macOS）、Manga-OCR（原生 ONNX sidecar / Python 回退）、OpenAI 兼容端点（跨平台） |
-| `bin/mocr_engine.rs` | Manga-OCR 独立 ONNX 推理 sidecar 进程（Windows x64 与 macOS Apple Silicon） |
-| `window.rs` | 主面板/设置/放大/同步/OCR 结果/OCR 遮罩窗口、原生面板行为和窗口定位 |
-| `tray.rs` | 系统托盘、菜单文案与菜单事件处理 |
-| `shortcut.rs` | 全局快捷键注册与更新（面板唤出与截图 OCR） |
-| `paste.rs` | 目标应用激活与触发粘贴 |
-| `automation.rs` | 快捷动作的进程执行与事件流 |
-| `commands.rs` | 向 UI 暴露域模块的薄 Tauri 命令层 |
+| [apps/ipaste-gpui](apps/ipaste-gpui/) | 桌面窗口、键盘交互、状态管理与系统服务编排 |
+| [apps/mocr-engine](apps/mocr-engine/) | 独立 Manga-OCR 进程，显式启用 `onnx` 时构建 |
+| [crates](crates/) | 核心模型与存储、平台集成、OCR、同步和签名更新 |
+| [assets/icons](assets/icons/) | 应用、托盘和安装器共用图标 |
+| [scripts](scripts/) | 发布、模型资源与性能测量工具 |
+
+### 控制 Rust 构建占用
+
+从仓库根目录构建，桌面端和独立推理程序共用根目录的 `target/`。相同命令会复用已编译的依赖。切换工具链、目标平台或包的功能组合可能产生另一组文件。
+
+```bash
+cargo build --locked -p ipaste-gpui --bin ipaste-gpui
+cargo test --locked --workspace
+```
+
+开发与测试默认关闭增量编译，只为工作区代码保留调试行号。修改代码后重编译可能稍慢。需要查看局部变量时，可在当前终端临时设置 `CARGO_PROFILE_DEV_DEBUG=2`。Release 配置独立。
+
+切换分支或工具链后，如需回收开发和测试缓存，可在停止构建后用 `cargo clean --profile dev --dry-run` 预览，去掉 `--dry-run` 才会执行清理。这会清除 Debug 可执行文件和构建脚本下载的依赖，Windows 上下次构建可能要重新下载 MNN。离线时请保留这些缓存。
 
 ## 工作原理
 
 ### 剪贴板捕获
 
-Rust 后端在后台监听系统剪贴板，对受支持的内容进行规范化，写入 SQLite，并把更新事件发送给 Vue 面板。类文本片段会按内容哈希去重。图片片段会作为本地应用数据资源保存，并通过 Tauri 资源协议渲染。
+Rust 服务监听系统剪贴板，将内容规范化后写入 SQLite，通知 GPUI 面板刷新。文本按内容哈希去重，图片保存在本地应用数据目录。
 
 ### 应用片段
 
 从 iPaste 粘贴时，应用会先把选中的片段写回系统剪贴板，再触发平台粘贴快捷键。macOS 上的直接粘贴步骤需要辅助功能权限。
 
+### GPUI 主面板与窗口
+
+- 面板在前台时，按全局热键可隐藏。面板在后台时，热键会调回原窗口，保留搜索词和当前选择。直接点回失焦的窗口后，如无法确认粘贴目标，操作会退回到仅复制。
+- 在「设置 → 通用 → 唤起默认页签」选择「记忆上次」，关闭面板后再打开会回到上次分类。记忆只在本次运行期间有效。分类已移除时回到历史。
+- 重复打开设置、设备同步或更新窗口会调回已打开的窗口。录制快捷键时切走窗口会取消录制并恢复全局热键。如果系统托盘创建失败，关闭所有窗口会退出 iPaste。
+
+### GPUI 捕获与登录启动
+
+- 点主面板「暂停捕获」、使用托盘菜单，或按 `Ctrl/Cmd+Shift+P` 暂停和恢复。暂停会结束追加复制，关闭再打开面板仍保持暂停。恢复时跳过暂停期间的剪贴板内容。检测到新的复制之前，已配对设备也无法索取当前内容。重新启动应用后恢复捕获。
+- 在「设置 → 通用 → 登录时启动」中开启或关闭登录启动。启用后，登录时 iPaste 会在托盘运行。隔离预览不会修改系统启动项。
+
+### GPUI 图片识别
+
+Windows 上在图片查看器点「本地识别」或按 `O`，可识别当前方向的整张图片。缩放和平移不影响识别区域。选择「云端识别」会把图片发给设置中已配置的 OCR 服务。结果在独立窗口中显示，点击「复制」才会写入剪贴板。
+
 ### 保存分类
 
-历史片段和保存分类条目是两个不同概念。历史条目会根据保留策略过期；保存分类条目是用户明确保存的快照，会一直保留到用户删除为止。
+在 GPUI 主面板选中历史片段，点「存入分类」或按 `Ctrl/Cmd+S`，再选择已有分类或新建分类。同一分类中的相同内容只保存一次。保存的快照独立于原记录，删除历史或历史过期后仍可使用。「移出分类」只移除当前分类中的快照。
+
+- 点「管理分类」或按 `Ctrl/Cmd+Shift+M` 查看全部分类。用 ↑ ↓ 选择，Enter 打开，E 编辑名称和颜色，`Ctrl/Cmd+↑ ↓` 调整顺序。
+- 按 `Ctrl/Cmd+N` 新建分类。编辑时用 Tab 切换颜色，Enter 保存，Esc 返回。
+- 按 `Ctrl/Cmd+P` 切换选中条目的置顶状态。置顶的历史记录不会自动过期，分类快照可单独置顶。
 
 ### 云同步
 
@@ -220,51 +172,27 @@ Rust 后端在后台监听系统剪贴板，对受支持的内容进行规范化
 
 ### 跨设备同步
 
-两台 iPaste 通过一次性邀请票据配对：一台生成邀请，另一台凭票据加入，双方确认后互信。设备间经 QUIC 跨互联网直连（NAT 打洞失败时由中继转发密文），片段与整组分类在设备间端到端加密直传，接收端不存在的分类会自动创建。已配对设备可随时管理或撤销，断线后会自动退避重连。支持捕获即自动同步：文本类自动推送、图片与文件手动发送，可按设备调整或全局关闭。同一局域网下无需复制长票据：一台设备显示 6 位 PIN，另一台从自动发现的「附近的设备」列表点选后输入 PIN 即可完成配对；跨网络配对仍使用完整邀请票据。
+GPUI 主面板中，选中历史片段或分类快照，点击「发送…」或按 `Ctrl/Cmd+Shift+S`。选择一台在线的已配对设备，按 Enter 或点「发送」。按 R 可刷新设备列表。加入发送队列后，仍需在接收端确认是否收到。当前 GPUI 入口一次发送一个片段。等待对方确认配对时仍可管理已有设备，配对完成后即可继续操作。
 
-### 快捷动作
-
-快捷动作是保存的 shell 命令，显示在独立的面板分类里。一键执行、可选先确认、在详情窗格查看流式输出，并可通过 JSON 导入导出在机器间分享。
+配对时一台设备生成邀请，另一台设备凭邀请加入。双方确认后建立信任。可随时撤销配对，自动推送可按设备或全局关闭。
 
 ### 截图 OCR
 
-按全局 OCR 快捷键（<kbd>Command</kbd> + <kbd>Shift</kbd> + <kbd>O</kbd> / <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>O</kbd>）进入选区截图模式。iPaste 会在多显示器上展开半透明遮罩并冻结当前画面，拖拽鼠标选定矩形区域后：
-- 裁剪后的图片立即传入当前配置的 OCR 引擎进行识别。
-- 识别出的文本会自动写回系统剪贴板。
-- 弹出独立的浮动 OCR 结果窗口，展示分行文本与可交互分词（支持点击分词与快速复制）。
-- 截取的图片与识别文本会自动存入剪贴板历史记录中。
-
-### 图片 OCR 与识别引擎
-
-在「设置 → 图片 OCR」中可选择本地或云端引擎，也可在 OCR 结果窗口或图片查看器顶部工具栏中直接无缝切换：
-
-- **本地引擎**：
-  - **macOS**：使用系统原生 Apple Vision 框架（快速、精准、离线）。
-  - **Windows**：使用可下载的 PaddleOCR 模型（支持快速与精确两种模式）。
-  - **日语·漫画 OCR (Manga-OCR)**：专用于日文漫画文字的高精度识别模型。在 Windows x64 和 macOS Apple Silicon (arm64) 上通过独立的原生 ONNX Runtime sidecar 进程（`mocr_engine`）运行，完全无需 Python 环境；可在设置中一键下载模型，并在环境缺失时自动回退至 Python 服务或系统 OCR。
-- **OpenAI 兼容接口**：
-  - 支持将图片发送至任意支持视觉的大模型端点（如 GPT-4o、GLM-4V、Qwen-VL、本地 Ollama / vLLM 等）。
-  - 支持在设置中配置 Base URL、模型名称，API Key 安全保存在操作系统凭据管理器中。
-- **界面内快速切换与自动复制**：
-  - OCR 结果窗口和图片查看器工具栏均内置引擎下拉切换器，切换引擎后无需重开设置即可直接重新识别。
-  - 截图识别与图片查看器 OCR 均在识别完成后自动将文本复制到剪贴板。
+Windows 上按 `Ctrl+Shift+O`，拖动选择识别区域。截图识别成功后会自动复制文本。如果期间已复制其他内容，新内容会保留。可以在结果窗口切换语言或引擎，重新识别同一张截图。使用云端引擎时，图片会发送至你配置的服务。
 
 ## 贡献
 
-欢迎提交 Issue、讨论想法或发起 Pull Request。
-
-提交 Pull Request 前请至少运行：
+提交前请运行以下检查。
 
 ```bash
+cargo fmt --all -- --check
+cargo check --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+npm ci
 npm run lint
-npm test
-npm run build
-cargo check --manifest-path src-tauri/Cargo.toml
+npm run test:scripts
 ```
-
-在 Windows 上构建 Rust 后端需要 bindgen 所需的 libclang（PaddleOCR 引擎依赖）。可用 `choco install llvm` 安装，或 `pip install libclang` 并把 `LIBCLANG_PATH` 指向 Python site-packages 下的 `clang/native` 目录。
-
-如果改动涉及共享 Rust 模型或事件，还需要运行 `npm run gen:types` 并把再生成的绑定一并提交。
 
 请保持项目本地优先、尊重隐私，并谨慎处理任何会同步用户数据的改动。较大的功能建议先开 Issue 讨论边界和交互。
 

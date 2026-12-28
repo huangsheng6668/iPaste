@@ -185,6 +185,99 @@ fn fts_history_then_category_fallback_is_stable() {
 }
 
 #[test]
+fn history_search_counts_and_filters_share_a_deduplicated_match_set() {
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open_isolated_store(&dir);
+    for (kind, body, label) in [
+        ("text", "IMAGE alpha 中文", None),
+        ("link", "https://example.test", Some("Alpha")),
+        ("image", "invisible-file-path", Some("image alpha")),
+        ("color", "#ffffff", None),
+    ] {
+        let mut clip = text_clip(body);
+        clip.clip_type = kind.into();
+        clip.display_name = label.map(str::to_owned);
+        if kind == "image" {
+            clip.preview_text = "preview".into();
+        }
+        store.insert_captured_item(clip).unwrap();
+    }
+    for (query, text_count, image_count) in [
+        ("", 3, 1),
+        ("aLpHa", 2, 1),
+        ("al", 2, 1),
+        ("中文", 1, 0),
+        ("image", 1, 1),
+        ("图片", 0, 1),
+        ("图片 im", 0, 1),
+        ("color", 1, 0),
+        ("lin", 1, 0),
+        ("invisible", 0, 0),
+        ("t_xt", 0, 0),
+        ("i%e", 0, 0),
+        ("not present", 0, 0),
+    ] {
+        for (filter, expected) in [
+            ("all", text_count + image_count),
+            ("text", text_count),
+            ("image", image_count),
+        ] {
+            let page = store.list_clips_page(0, 100, query, filter).unwrap();
+            assert_eq!(
+                (page.all_count, page.text_count, page.image_count),
+                (4, text_count, image_count),
+                "{query} / {filter}"
+            );
+            assert_eq!(
+                (page.total_count, page.clips.len()),
+                (expected, expected),
+                "{query} / {filter}"
+            );
+            assert!(!page.has_more);
+            let single = store.list_clips_page(0, 1, query, filter).unwrap();
+            assert_eq!(single.has_more, expected > 1);
+            assert_eq!(single.clips.first(), page.clips.first());
+            let empty = store.list_clips_page(expected, 1, query, filter).unwrap();
+            assert!(empty.clips.is_empty() && !empty.has_more);
+        }
+    }
+}
+
+#[test]
+fn refresh_keeps_the_previous_tail_after_insertions_without_changing_normal_page_limits() {
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open_isolated_store(&dir);
+    store.connect().unwrap().execute_batch(
+        "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<240)
+         INSERT INTO clips(id,clip_type,content_hash,preview_text,text,last_captured_at)
+         SELECT printf('id-%03d',i), 'text', 'hash-'||i, 'marker','marker '||i,'2025-01-01T00:00:00Z' FROM seq"
+    ).unwrap();
+    let normal = store.list_clips_page(0, 240, "marker", "all").unwrap();
+    assert_eq!(normal.clips.len(), 100);
+    let tail = store
+        .list_clips_page(129, 1, "marker", "all")
+        .unwrap()
+        .clips
+        .pop()
+        .unwrap();
+    for text in ["marker one", "marker two"] {
+        store.insert_captured_item(text_clip(text)).unwrap();
+    }
+    let SearchResult::History { page } = store.refresh_history(130, 240, "marker", "all").unwrap()
+    else {
+        panic!("history expected")
+    };
+    assert_eq!(page.total_count, 242);
+    assert_eq!(page.clips.len(), 132);
+    assert_eq!(page.clips.last(), Some(&tail));
+    assert!(page.has_more);
+    let SearchResult::History { page } = store.refresh_history(80, 0, "", "image").unwrap() else {
+        panic!("empty type filter must stay in history")
+    };
+    assert!(page.clips.is_empty() && !page.has_more);
+}
+
+#[test]
 fn theme_and_ocr_language_preferences_import_once() {
     let dir = TempDir::new().unwrap();
     let (store, _) = open_isolated_store(&dir);
@@ -293,4 +386,100 @@ fn legacy_v1_12_1_action_tables_preserved_and_verified_backup_restores_cleanly()
         )
         .unwrap();
     assert_eq!(clip_count, 1);
+}
+
+#[test]
+fn searches_treat_sql_wildcards_as_literal_text_in_history_and_saved_items() {
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open_isolated_store(&dir);
+    let category = store
+        .create_category("Saved".into(), "#112233".into())
+        .unwrap();
+    let (ordinary, _, _) = store
+        .insert_captured_item(text_clip("ordinary abcXdef"))
+        .unwrap();
+    store
+        .save_clip_to_category(&ordinary.id, &category.id)
+        .unwrap();
+    let (special, _, _) = store
+        .insert_captured_item(text_clip(r"50% a_b abc_def !% C:\x"))
+        .unwrap();
+    store
+        .save_clip_to_category(&special.id, &category.id)
+        .unwrap();
+    for query in ["%", "_", "0%", "!%", "!", "_b", "abc_def", r"\x"] {
+        let page = store.list_clips_page(0, 20, query, "all").unwrap();
+        assert_eq!(
+            (page.total_count, page.text_count, page.image_count),
+            (1, 1, 0),
+            "{query}"
+        );
+        assert_eq!(page.clips[0].id, special.id);
+    }
+    store.delete_clip(&special.id).unwrap();
+    for query in ["%", "_", "0%", "!%", "!", "_b", "abc_def", r"\x"] {
+        let SearchResult::CategoryHits { groups } =
+            store.search_with_fallback(0, 20, query, "all").unwrap()
+        else {
+            panic!("expected saved result for {query}");
+        };
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].items.len(), 1, "{query}");
+        assert_eq!(groups[0].items[0].text, special.text);
+    }
+}
+
+#[test]
+fn pages_near_the_end_preserve_filter_pin_order_and_partial_last_page() {
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open_isolated_store(&dir);
+    let conn = store.connect().unwrap();
+    conn.execute_batch("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<87)
+        INSERT INTO clips(id,clip_type,content_hash,preview_text,text,last_captured_at,is_pinned)
+        SELECT printf('id%02d',n),CASE WHEN n%3=0 THEN 'image' ELSE 'text' END,printf('%064d',n),
+        CASE WHEN n%4=0 THEN '普通' ELSE '中文 needle' END,'body','2026-01-01T00:00:00Z',n%5=1 FROM seq;").unwrap();
+    for filter in ["all", "text", "image"] {
+        for q in ["", "中文", "needle", "text", "图片"] {
+            let expected = store.list_clips_page(0, 100, q, filter).unwrap();
+            for offset in [0, 12, 38, 44, 55, 75, 83, 86, 87, 88] {
+                let actual = store.list_clips_page(offset, 13, q, filter).unwrap();
+                let want: Vec<_> = expected.clips.iter().skip(offset).take(13).collect();
+                assert_eq!(
+                    actual.clips.iter().collect::<Vec<_>>(),
+                    want,
+                    "{filter}/{q}/{offset}"
+                );
+                assert_eq!(actual.total_count, expected.total_count);
+                assert_eq!(actual.has_more, offset + want.len() < expected.total_count);
+            }
+        }
+    }
+}
+
+#[test]
+fn interrupting_a_panel_read_does_not_retry_fts_or_cancel_later_reads() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open_isolated_store(&dir);
+    store
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<2000)
+         INSERT INTO clips(id,clip_type,content_hash,preview_text,text,last_captured_at)
+         SELECT n,'text',printf('%064d',n),'needle','中文','2026-01-01T00:00:00Z' FROM seq;",
+        )
+        .unwrap();
+    for query in ["needle", "中文"] {
+        let reader = store.panel_read().unwrap();
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let progress = calls.clone();
+        // A one-shot interrupt exposes accidental retries via the LIKE fallback.
+        reader.cancel_when(move || progress.fetch_add(1, Ordering::Relaxed) == 1);
+        assert!(reader.search_with_fallback(0, 20, query, "all").is_err());
+        assert!(calls.load(Ordering::Relaxed) >= 2);
+        let page = store.list_clips_page(0, 20, query, "all").unwrap();
+        assert_eq!(page.total_count, 2000);
+        assert_eq!(page.clips.len(), 20);
+    }
 }
