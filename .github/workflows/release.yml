@@ -49,46 +49,17 @@ jobs:
           set -euo pipefail
           version="${{ steps.meta.outputs.version }}"
           tag="${{ steps.meta.outputs.tag }}"
-          notes_file="$(mktemp)"
-          cat > "$notes_file" <<'EOF'
-          ## 原生 GPUI 桌面架构升级 / Native GPUI desktop architecture
-
-          iPaste 已全面升级为原生 Rust + GPUI 桌面应用（零 WebView2 / 零浏览器内核开销），保留原有本地剪贴板历史数据库、分类快照、系统凭据与设置，并支持从旧版应用内无缝升级。
-
-          iPaste now runs as a native Rust + GPUI desktop app with zero WebView2 overhead. Existing local history, saved categories, credentials, and preferences are preserved across in-app upgrades.
-
-          ## 设备同步兼容性 / Device sync compatibility
-
-          设备同步协议已升级到 v6，v5 与 v6 不能互连。请升级同步双方；现有设备身份、配对记录和同步偏好将保留。升级后若双方都无法重连，请用新邀请恢复连接。
-
-          Device sync uses protocol v6. v5 and v6 cannot connect to each other. Update both devices. Existing identities, pairings, and sync preferences are retained. If neither device can reconnect after updating, use a new invitation.
-
-          ## macOS 首次安装提示
-
-          iPaste 的 macOS 安装包目前未经 Apple 公证，从浏览器下载后可能被 Gatekeeper 拦截并提示「已损坏，无法打开」。这不是文件损坏，可正常使用。
-
-          一键安装脚本（自动安装并清除隔离标记）：
-
-          ```bash
-          bash <(curl -fsSL https://github.com/huangsheng6668/iPaste/releases/latest/download/install-macos.sh)
-          ```
-
-          或手动清除隔离标记：`xattr -dr com.apple.quarantine /Applications/iPaste.app`
-
-          已安装的用户建议使用应用内的「检查更新」，更新包不受 Gatekeeper 限制。
-
-          ## macOS 权限提示
-
-          截图识别文字需要「屏幕录制」权限（与「辅助功能」是两个不同的权限），请在 系统设置 → 隐私与安全性 中开启，并完全重启 iPaste。
-
-          升级 iPaste 后若提示权限未授权，请在对应权限列表中先移除 iPaste 再重新添加并开启，然后重启应用。
-          EOF
+          notes_file="docs/releases/v${version}.md"
+          notes_args=(--generate-notes)
+          if [[ -s "$notes_file" ]]; then
+            notes_args=(--notes-file "$notes_file")
+          fi
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" \
               --target "${{ github.sha }}" \
               --draft \
               --title "iPaste v${version}" \
-              --notes-file "$notes_file"
+              "${notes_args[@]}"
           fi
 
   release:

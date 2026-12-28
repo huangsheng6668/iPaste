@@ -1,6 +1,6 @@
 [package]
 name = "mocr-engine"
-version = "1.14.6"
+version = "1.14.7"
 edition = "2021"
 publish = false
 license = "Apache-2.0"
